@@ -7,6 +7,15 @@ export function normalizeCellId(raw: string | undefined | null): string | null {
   return CELL_ID_RE.test(candidate) ? candidate : null;
 }
 
+export function isProtectedRootCell(
+  cellId: string | undefined | null,
+  rootCellId: string | undefined | null,
+): boolean {
+  const target = normalizeCellId(cellId);
+  const root = normalizeCellId(rootCellId);
+  return Boolean(target && root && target === root);
+}
+
 export interface ParsedSurfacePath {
   prefix: string;
   cellId: string;

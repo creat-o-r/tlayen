@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { injectSiteHtmlMeta, normalizeCellId, parseSitePath } from "../src/runtime/routing";
+import { injectSiteHtmlMeta, isProtectedRootCell, normalizeCellId, parseSitePath } from "../src/runtime/routing";
 
 describe("Worker cellId normalization", () => {
   it("accepts valid lowercase cell ids and rejects invalid ones", () => {
@@ -38,5 +38,13 @@ describe("Worker cellId normalization", () => {
     expect(lockedOut).toContain('data-site-visitor="1"');
     expect(lockedOut).toContain("<title>Open Space</title>");
     expect(lockedOut).not.toContain("og:title");
+  });
+
+  it("protects the configured ROOT_CELL_ID from deletion (case-insensitive)", () => {
+    expect(isProtectedRootCell("root-space", "root-space")).toBe(true);
+    expect(isProtectedRootCell("  Root-Space ", "root-space")).toBe(true);
+    expect(isProtectedRootCell("other-space", "root-space")).toBe(false);
+    expect(isProtectedRootCell("root-space", "")).toBe(false);
+    expect(isProtectedRootCell("root-space", undefined)).toBe(false);
   });
 });

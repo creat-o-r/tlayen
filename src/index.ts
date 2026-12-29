@@ -9,6 +9,7 @@ import { composeApps } from "./kernel/compose";
 import { SovereignCellDO } from "./runtime/cell-do";
 import {
   injectSiteHtmlMeta,
+  isProtectedRootCell,
   normalizeCellId,
   parseSurfacePath,
   renderSiteJsonFeed,
@@ -575,6 +576,12 @@ export default {
             400,
           );
         }
+        if (isProtectedRootCell(cellId, (env as unknown as { ROOT_CELL_ID?: string }).ROOT_CELL_ID)) {
+          return jsonResponse(
+            { ok: false, error: "The configured root Space is protected from deletion." },
+            403,
+          );
+        }
         const stub = env.SOVEREIGN_CELL.getByName(cellId);
         const rawToken = extractBearerToken(
           request.headers.get("Authorization"),
@@ -583,6 +590,12 @@ export default {
         );
         const auth = await stub.authorize(cellId, "admin", rawToken);
         if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+        if (!auth.authenticated) {
+          return jsonResponse(
+            { ok: false, error: "Deleting a Space requires an authenticated admin token or grant." },
+            403,
+          );
+        }
         const result = await stub.deleteCell(cellId);
         return rawJsonResponse(result.body, result.status);
       }

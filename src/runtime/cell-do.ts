@@ -2561,6 +2561,18 @@ export class SovereignCellDO extends DurableObject<Env> {
 
   async deleteCell(cellId: string): Promise<{ ok: boolean; status: number; body: string }> {
     const id = this.resolveCellId(cellId);
+    const rootCell = (this.env as unknown as { ROOT_CELL_ID?: string }).ROOT_CELL_ID;
+    const normRoot = rootCell ? rootCell.trim().toLowerCase() : "";
+    if (normRoot && id === normRoot) {
+      return {
+        ok: false,
+        status: 403,
+        body: JSON.stringify({
+          ok: false,
+          error: "The configured root Space is protected from deletion.",
+        }),
+      };
+    }
     this.broadcast({ type: "cell:deleted", cellId: id });
     for (const ws of this.ctx.getWebSockets()) {
       try {
