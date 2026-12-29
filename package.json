@@ -1,0 +1,25 @@
+{
+  "name": "tlayen-sovereign-cell",
+  "private": true,
+  "type": "module",
+  "version": "0.1.0",
+  "description": "Open 7-layer Sovereign Cell Protocol on Cloudflare Workers + SQLite Durable Objects with Scope Lenses and Streamable Push MCP",
+  "scripts": {
+    "dev": "wrangler dev",
+    "dev:local": "node scripts/dev-local.mjs",
+    "deploy": "wrangler deploy",
+    "verify": "npm run typecheck && npm test",
+    "release": "node scripts/release.mjs",
+    "types": "wrangler types --include-runtime=false",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "check": "tsc --noEmit && vitest run",
+    "check:all": "wrangler types --include-runtime=false && tsc --noEmit && vitest run"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261223.1",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.177.0"
+  }
+}

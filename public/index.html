@@ -1,0 +1,464 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="color-scheme" content="light dark">
+    <script>
+      try {
+        var s = localStorage.getItem("color-scheme");
+        if (s === "light" || s === "dark") {
+          document.querySelector('meta[name="color-scheme"]').content = s;
+        }
+      } catch (e) {}
+    </script>
+    <title>Open Space</title>
+    <link rel="stylesheet" href="/styles.css">
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">Skip to main content</a>
+    <div id="spatial-live-announcer" class="visually-hidden" aria-live="polite"></div>
+
+    <div class="app-shell">
+      <header class="topbar" id="spatial-topbar">
+        <div class="topbar-left">
+          <button type="button" class="brand-group" data-nav="overview" aria-label="Space home" title="Space home">
+            <span class="brand-mark" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+                <circle cx="12" cy="12" r="8.5" />
+                <circle cx="12" cy="12" r="3" fill="currentColor" stroke="none" />
+              </svg>
+            </span>
+            <span class="brand-title"></span>
+          </button>
+
+          <button
+            id="switch-workspace-btn"
+            type="button"
+            class="workspace-pill"
+            popovertarget="workspace-popover"
+            aria-expanded="false"
+            aria-label="Workspace menu"
+            title="Spaces &amp; settings"
+          >
+            <span id="workspace-pill-alias">@demo</span>
+            <span aria-hidden="true" class="caret-glyph">▾</span>
+          </button>
+          <div id="workspace-popover" popover="auto" class="workspace-popover">
+            <div class="workspace-popover-head-row">
+              <span class="workspace-popover-header">Spaces</span>
+              <button type="button" id="workspace-mount-all-btn" class="workspace-mount-all-btn" hidden>Mount all</button>
+            </div>
+            <div id="workspace-dropdown-list" class="workspace-dropdown-list"></div>
+            <div class="workspace-popover-actions">
+              <button type="button" id="dropdown-open-dialog-btn" class="workspace-menu-item workspace-menu-action">
+                <span class="workspace-item-icon" aria-hidden="true">+</span>
+                <span>New or open space…</span>
+              </button>
+            </div>
+
+            <div id="workspace-mode-section" hidden>
+              <div id="workspace-mode-switcher" class="mode-switcher popover-mode-switcher" role="group" aria-label="Layout">
+                <button type="button" class="mode-btn" data-workspace-mode="standard" aria-pressed="true">Standard</button>
+                <button type="button" class="mode-btn" data-workspace-mode="chat-first" aria-pressed="false">Chat</button>
+                <button type="button" class="mode-btn" data-workspace-mode="workbench" aria-pressed="false">Split</button>
+              </div>
+            </div>
+
+            <hr class="workspace-popover-sep" aria-hidden="true">
+            <div id="workspace-stack-section" class="cell-pop-section"></div>
+            <hr class="workspace-popover-sep" aria-hidden="true">
+            <div id="workspace-cross-space-section" class="cell-pop-section"></div>
+
+            <hr class="workspace-popover-sep" aria-hidden="true">
+            <div class="workspace-popover-footer" role="group" aria-label="Space utilities">
+              <button type="button" id="popover-alias-btn" class="workspace-footer-pill mono" title="Change your handle">
+                <span id="popover-alias-label">@guest</span>
+              </button>
+              <button type="button" id="share-link-btn" class="workspace-footer-pill" title="Copy link to this view">Share</button>
+              <button type="button" class="workspace-footer-pill" data-nav="events" title="Fact log &amp; audit history">
+                <span>Log</span>
+                <span class="nav-count" id="nav-count-events">0</span>
+              </button>
+              <button type="button" class="workspace-footer-pill" data-nav="schema" title="Space settings &amp; access tokens">Settings</button>
+            </div>
+          </div>
+
+          <button
+            id="cell-alert-btn"
+            type="button"
+            class="cell-alert-pill"
+            popovertarget="cell-alert-popover"
+            aria-controls="cell-alert-popover"
+            aria-expanded="false"
+            aria-label="Cross-space and stack alerts"
+            hidden
+          >
+            <span id="cell-alert-dot" class="cell-alert-dot" aria-hidden="true"></span>
+            <span id="cell-alert-label"></span>
+          </button>
+          <div id="cell-alert-popover" popover="auto" class="workspace-popover cell-alert-popover"></div>
+
+          <button
+            id="shell-switcher-btn"
+            type="button"
+            class="workspace-pill shell-switcher-pill"
+            popovertarget="shell-switcher-popover"
+            aria-controls="shell-switcher-popover"
+            aria-expanded="false"
+            aria-label="Switch app experience"
+            title="Switch whole-UI experience"
+            hidden
+          >
+            <span id="shell-switcher-dot" class="shell-switcher-dot" aria-hidden="true"></span>
+            <span id="shell-switcher-label">Experience</span>
+            <span aria-hidden="true" class="caret-glyph">▾</span>
+          </button>
+          <div id="shell-switcher-popover" popover="auto" class="workspace-popover shell-switcher-popover"></div>
+
+          <button type="button" id="shell-return-btn" class="context-pill system-back-pill" hidden></button>
+
+          <nav id="context-nav" class="context-nav" aria-label="Workspace navigation" hidden>
+            <button type="button" id="context-inbox-btn" class="context-pill context-canvas-pill" data-nav="overview" title="Prioritized inbox &amp; to-dos">
+              <svg viewBox="0 0 24 24" class="nav-pill-icon" aria-hidden="true"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
+              <span>Inbox</span>
+              <span id="inbox-nav-count" class="nav-count" hidden>0</span>
+            </button>
+            <div id="context-domain-strip" class="context-domain-strip" role="group" aria-label="Views"></div>
+            <button
+              type="button"
+              id="domain-switcher-btn"
+              class="context-pill context-switcher"
+              popovertarget="domain-switcher-popover"
+              aria-expanded="false"
+              aria-label="More views"
+              hidden
+            >
+              <span id="domain-switcher-label">More</span>
+              <span aria-hidden="true" class="caret-glyph">▾</span>
+            </button>
+            <div id="domain-switcher-popover" popover="auto" class="workspace-popover context-popover"></div>
+          </nav>
+        </div>
+
+        <div class="header-peers-wrap">
+          <div class="header-peers" id="presence-list" aria-label="Peers in this space"></div>
+          <button
+            id="presence-overflow-btn"
+            type="button"
+            class="badge presence-overflow-btn"
+            popovertarget="presence-popover"
+            aria-expanded="false"
+            aria-label="Show all online peers"
+            hidden
+          >+0</button>
+          <div id="presence-popover" popover="auto" class="workspace-popover presence-popover"></div>
+        </div>
+
+        <div class="topbar-right">
+          <div id="topbar-widgets" class="topbar-widgets"></div>
+          <button id="topbar-account-btn" type="button" class="btn btn-secondary btn-sm account-pill" title="Handle, passkey &amp; devices">
+            <span id="topbar-account-dot" class="account-dot" aria-hidden="true"></span>
+            <span id="topbar-account-label">Sign in</span>
+          </button>
+          <button id="toggle-dock-btn" type="button" class="btn btn-secondary btn-sm dock-trigger" aria-pressed="false" title="Toggle chat" hidden>
+            <svg viewBox="0 0 24 24" class="cmd-icon" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+            <span id="dock-trigger-label">Chat</span>
+            <span id="dock-count" class="nav-count" hidden>0</span>
+          </button>
+          <button
+            id="quick-create-btn"
+            type="button"
+            class="btn btn-primary btn-sm quick-create-btn"
+            popovertarget="quick-create-popover"
+            aria-expanded="false"
+            aria-label="Quick create"
+            hidden
+          >
+            <svg viewBox="0 0 24 24" class="cmd-icon" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
+          <div id="quick-create-popover" popover="auto" class="workspace-popover quick-create-popover"></div>
+          <button id="open-command-btn" type="button" class="btn btn-secondary btn-sm command-trigger" aria-label="Search and jump" aria-controls="command-dialog" title="Search &amp; jump (Ctrl/Cmd+K)">
+            <svg viewBox="0 0 24 24" class="cmd-icon" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+            <kbd id="command-shortcut-kbd" class="kbd">Ctrl K</kbd>
+          </button>
+          <button id="offline-queue-btn" type="button" class="btn btn-secondary btn-sm offline-queue-pill" title="Pending offline changes — click to sync" hidden>
+            <span id="offline-queue-label">Queued (0)</span>
+          </button>
+          <div id="conn-badge" class="status-pill status-connecting" role="status" aria-live="polite" hidden>
+            <span class="dot" aria-hidden="true"></span>
+            <span id="conn-label">Connecting</span>
+          </div>
+        </div>
+      </header>
+
+      <div id="layout-body" class="layout-body">
+        <main id="main-content" class="main-content" tabindex="-1">
+          <div id="view-root" class="view-root">
+            <div class="empty-state">
+              <p>Opening space…</p>
+            </div>
+          </div>
+        </main>
+        <aside id="workspace-dock" class="workspace-dock" aria-label="Chat" hidden></aside>
+      </div>
+    </div>
+
+    <!-- Clean Single-Scroll Detail Sheet -->
+    <dialog id="record-drawer" class="record-drawer dock-right" popover="manual" aria-labelledby="record-drawer-title">
+      <div class="record-drawer-header">
+        <div class="record-drawer-heading">
+          <div class="record-drawer-kicker">
+            <button type="button" id="record-drawer-back" class="link-btn" hidden>← Back</button>
+            <span id="record-drawer-badge" class="badge"></span>
+          </div>
+          <h2 id="record-drawer-title" class="mono">Record</h2>
+        </div>
+        <button type="button" id="record-drawer-close" class="icon-btn icon-btn-sm" aria-label="Close details">✕</button>
+      </div>
+      <div id="record-drawer-actions" class="record-drawer-actions"></div>
+      <div class="record-drawer-body">
+        <div id="record-panel-details"></div>
+        <div id="record-panel-activities"></div>
+        <div id="record-panel-discussion"></div>
+      </div>
+    </dialog>
+
+    <!-- Clean Action Form Sheet -->
+    <dialog id="intent-dialog" class="intent-composer-sheet" popover="manual" aria-labelledby="intent-dialog-title">
+      <div class="dialog-header">
+        <div class="composer-title-group">
+          <h2 id="intent-dialog-title">New</h2>
+          <p id="intent-dialog-desc" class="dialog-desc"></p>
+        </div>
+        <div class="dialog-header-actions">
+          <button type="button" id="intent-pane-toggle-btn" class="btn btn-secondary btn-sm" aria-pressed="false" hidden>
+            <svg viewBox="0 0 24 24" class="cmd-icon" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>
+            <span id="intent-pane-toggle-label">Chat</span>
+          </button>
+          <button type="button" id="intent-dialog-close" class="icon-btn icon-btn-sm" aria-label="Close">✕</button>
+        </div>
+      </div>
+      <div class="intent-dialog-body">
+        <div class="intent-dialog-form-pane">
+          <div id="intent-dialog-helper" class="dialog-helper" hidden></div>
+          <form id="intent-form" novalidate>
+            <div id="intent-form-fields" class="form-fields"></div>
+            <div id="intent-form-server-error" class="server-error" role="alert" hidden></div>
+            <div class="dialog-actions">
+              <button type="button" id="intent-cancel-btn" class="btn btn-secondary btn-sm">Cancel</button>
+              <button type="submit" id="intent-submit-btn" class="btn btn-primary btn-sm" autofocus>Save</button>
+            </div>
+          </form>
+        </div>
+        <aside id="intent-form-side-pane" class="intent-form-side-pane" aria-label="Form side pane" hidden></aside>
+      </div>
+    </dialog>
+
+    <!-- Workspace Switcher Modal -->
+    <dialog id="workspace-dialog" closedby="any" aria-labelledby="workspace-dialog-title">
+      <div class="dialog-header">
+        <div>
+          <h1 id="workspace-dialog-title">New or Open Space</h1>
+          <p class="dialog-desc">Each space is an isolated data shard. Enter an existing handle to open it, or pick a starting setup.</p>
+        </div>
+        <button type="button" id="workspace-dialog-close" class="icon-btn" aria-label="Close dialog">✕</button>
+      </div>
+      <form id="workspace-form">
+        <div class="field">
+          <label for="workspace-alias-input">Space handle <span class="hint" style="display:inline">(optional — blank auto-generates)</span></label>
+          <span id="workspace-alias-hint" class="hint">Example: "roastery", "kin-north", or "studio-4"</span>
+          <input
+            id="workspace-alias-input"
+            type="text"
+            autofocus
+            maxlength="48"
+            autocomplete="off"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            aria-describedby="workspace-alias-hint"
+            data-error="workspace-alias-error"
+            placeholder="e.g. studio-4 (or leave blank)"
+          >
+          <div id="workspace-alias-error" class="error-msg">
+            <span role="img" aria-label="Error">⚠</span> Enter a handle using letters or numbers.
+          </div>
+          <div class="workspace-preview mono" id="workspace-slug-preview"></div>
+        </div>
+        <div class="field">
+          <span class="hint" style="font-weight:700;color:var(--text)">Starting setup (for new spaces)</span>
+          <div id="workspace-template-grid" class="workspace-template-grid" role="group" aria-label="Starting setup">
+            <button type="button" class="workspace-template-chip" data-space-template="social" aria-pressed="true"><span aria-hidden="true">♥</span><span>Social Feed</span></button>
+            <button type="button" class="workspace-template-chip" data-space-template="projects" aria-pressed="false"><span aria-hidden="true">⌘</span><span>Projects &amp; Deploys</span></button>
+            <button type="button" class="workspace-template-chip" data-space-template="friends" aria-pressed="false"><span aria-hidden="true">🟣</span><span>Friends &amp; Projects</span></button>
+            <button type="button" class="workspace-template-chip" data-space-template="business" aria-pressed="false"><span aria-hidden="true">⚡</span><span>Operations</span></button>
+            <button type="button" class="workspace-template-chip" data-space-template="family" aria-pressed="false"><span aria-hidden="true">🏡</span><span>Family Hearth</span></button>
+            <button type="button" class="workspace-template-chip" data-space-template="trade" aria-pressed="false"><span aria-hidden="true">⚖</span><span>Marketplace</span></button>
+            <button type="button" class="workspace-template-chip" data-space-template="tribal" aria-pressed="false"><span aria-hidden="true">🏛</span><span>Civic Assembly</span></button>
+            <button type="button" class="workspace-template-chip" data-space-template="tour" aria-pressed="false"><span aria-hidden="true">🌿</span><span>Permaculture Tour</span></button>
+            <button type="button" class="workspace-template-chip" data-space-template="blank" aria-pressed="false"><span aria-hidden="true">◎</span><span>Blank Space</span></button>
+          </div>
+        </div>
+        <div class="dialog-actions" style="justify-content:space-between">
+          <button type="button" class="btn btn-secondary btn-sm" id="quick-demo-btn">Open @demo</button>
+          <div class="row-actions-cell">
+            <button type="button" id="workspace-cancel-btn" class="btn btn-secondary">Cancel</button>
+            <button type="submit" id="workspace-submit-btn" class="btn btn-primary">Create Space</button>
+          </div>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Unified Account, Handle & Devices Sheet (keeps legacy #alias-* IDs intact) -->
+    <dialog id="alias-dialog" closedby="any" aria-labelledby="alias-dialog-title">
+      <div class="dialog-header">
+        <div>
+          <h1 id="alias-dialog-title">Account, Handle &amp; Devices</h1>
+          <p id="alias-dialog-desc" class="dialog-desc">Passwordless @handle with your browser's local P-256 key. Bind a passkey, manage devices, or paste an invite link.</p>
+        </div>
+        <button type="button" id="alias-dialog-close" class="icon-btn" aria-label="Close dialog">✕</button>
+      </div>
+      <div class="sc-join-tabs" role="tablist" aria-label="Account options">
+        <button type="button" role="tab" class="filter-pill" data-join-tab="join" aria-selected="true">Handle &amp; Sign In</button>
+        <button type="button" role="tab" class="filter-pill" data-join-tab="devices" aria-selected="false">This Device &amp; Pairing</button>
+        <button type="button" role="tab" class="filter-pill" data-join-tab="signin" aria-selected="false">Invite / Token</button>
+      </div>
+      <div class="sc-join-panel" data-join-panel="join">
+        <div id="alias-saved-handles-wrap" class="field" hidden>
+          <span class="hint" style="font-weight:700;color:var(--text)">Switch saved handle</span>
+          <div id="alias-saved-handles" class="sc-saved-handles"></div>
+        </div>
+        <form id="alias-form">
+          <div class="field">
+            <label for="alias-input">Handle *</label>
+            <span id="alias-hint" class="hint">Short handle like @alex or @steward (up to 32 chars).</span>
+            <input
+              id="alias-input"
+              name="alias"
+              type="text"
+              maxlength="32"
+              required
+              autofocus
+              autocomplete="username"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+              aria-describedby="alias-hint"
+              data-error="alias-error"
+              placeholder="e.g. @steward"
+            >
+            <div id="alias-live-status" class="sc-handle-status" aria-live="polite" hidden></div>
+            <div id="alias-error" class="error-msg">
+              <span role="img" aria-label="Error">⚠</span> Enter a short handle.
+            </div>
+          </div>
+          <div class="field" id="alias-sync-crm-row" hidden>
+            <label class="handle-claim-check" for="alias-sync-crm">
+              <input id="alias-sync-crm" name="syncCrm" type="checkbox" checked>
+              <span>Sync &amp; claim this @handle in Directory &amp; Handles</span>
+            </label>
+          </div>
+          <div class="field" id="alias-register-device-row" hidden>
+            <label class="handle-claim-check" for="alias-register-device">
+              <input id="alias-register-device" name="registerDevice" type="checkbox" checked>
+              <span>Register this browser as a trusted device for this @handle</span>
+            </label>
+          </div>
+          <div class="field" id="alias-passkey-row" hidden>
+            <div class="sc-passkey-bar">
+              <button type="button" id="alias-signin-passkey-btn" class="btn btn-secondary btn-sm" hidden>Sign in with Passkey</button>
+              <button type="button" id="alias-bind-passkey-btn" class="btn btn-secondary btn-sm">Bind Passkey</button>
+              <span id="alias-passkey-status" class="hint">Optional biometric or device-PIN lock for this handle.</span>
+            </div>
+          </div>
+          <div class="dialog-actions" style="justify-content:space-between;flex-wrap:wrap;gap:0.45rem">
+            <div style="display:flex;gap:0.4rem;flex-wrap:wrap">
+              <button type="button" id="alias-signout-btn" class="btn btn-secondary btn-sm" hidden>Sign out</button>
+              <button type="button" id="alias-open-crm-btn" class="btn btn-secondary btn-sm" hidden>My 360° Profile</button>
+            </div>
+            <div style="display:flex;gap:0.45rem">
+              <button type="button" id="alias-cancel-btn" class="btn btn-secondary">Cancel</button>
+              <button type="submit" id="alias-submit-btn" class="btn btn-primary">Continue</button>
+            </div>
+          </div>
+        </form>
+      </div>
+      <div class="sc-join-panel" data-join-panel="devices" hidden>
+        <div id="join-device-summary" class="sc-device-summary"></div>
+        <form id="join-pair-form" class="sc-join-pair-section" hidden>
+          <div class="field">
+            <label for="join-pair-handle-input">Pair an existing @handle from another device</label>
+            <span class="hint">Sends a pending pairing request you can approve from a trusted browser.</span>
+            <input
+              id="join-pair-handle-input"
+              type="text"
+              maxlength="32"
+              autocomplete="username"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+              placeholder="@existing-handle"
+            >
+          </div>
+          <div class="dialog-actions">
+            <button type="submit" class="btn btn-secondary btn-sm">Request Device Pairing</button>
+          </div>
+          <div id="join-pair-result" class="sc-join-pair-result" hidden></div>
+        </form>
+      </div>
+      <div class="sc-join-panel" data-join-panel="signin" hidden>
+        <form id="join-token-form">
+          <div class="field">
+            <label for="join-token-input">Invite link or access token</label>
+            <span class="hint">Paste a full Space invite/visitor URL or a raw <code>sc_</code> / <code>scgrant_</code> token.</span>
+            <input
+              id="join-token-input"
+              type="text"
+              class="mono"
+              autocomplete="off"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+              placeholder="https://…#token=scgrant_… or sc_…"
+            >
+          </div>
+          <div class="dialog-actions">
+            <button type="submit" class="btn btn-primary btn-sm">Unlock &amp; Continue</button>
+          </div>
+        </form>
+      </div>
+    </dialog>
+
+    <!-- Search & Jump Palette -->
+    <dialog id="command-dialog" class="command-dialog" closedby="any" aria-labelledby="command-dialog-title">
+      <h1 id="command-dialog-title" class="visually-hidden">Search &amp; Jump</h1>
+      <div class="command-search-row">
+        <svg viewBox="0 0 24 24" class="cmd-icon" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        <input
+          id="command-input"
+          type="text"
+          role="combobox"
+          aria-expanded="true"
+          aria-controls="command-results"
+          aria-autocomplete="list"
+          autocomplete="off"
+          autofocus
+          placeholder="Search views, records, actions, or spaces…"
+        >
+        <button type="button" id="command-dialog-close" class="kbd-btn" aria-label="Close">
+          <kbd class="kbd">Esc</kbd>
+        </button>
+      </div>
+      <div id="command-results" class="command-results" role="listbox" aria-label="Search results"></div>
+      <div class="command-footer">
+        <span><kbd class="kbd">↑↓</kbd> Navigate</span>
+        <span><kbd class="kbd">↵</kbd> Open</span>
+      </div>
+    </dialog>
+
+    <div id="handle-mention-popover" popover="manual" class="workspace-popover handle-mention-popover" role="listbox" aria-label="Matching handles"></div>
+    <div id="toast-region" class="toast-region" role="status" aria-live="polite" aria-atomic="true"></div>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

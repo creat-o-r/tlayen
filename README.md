@@ -1,0 +1,56 @@
+# Sovereign Cell Protocol
+
+An open, brand-free, 7-layer operational protocol built with plain TypeScript, append-only hash-chained logs, deterministic registers, composable apps, and portable web surfaces.
+
+This repository is intentionally host-agnostic:
+- **Git is the source of truth** — no required dependency on any single Git host, CI vendor, or proprietary issue tracker. Any host (GitHub, Codeberg, GitLab, self-hosted Forgejo/Gitea, SSH bare repo, or offline `git bundle`) works identically as a mirror.
+- **Deployment is a swappable adapter** — run entirely locally on Node.js (`scripts/dev-local.mjs`) or deploy to edge Workers (`wrangler.jsonc` + `scripts/release.mjs`).
+
+## Quick Start
+
+```sh
+npm ci
+npm run check      # TypeScript typecheck + full Vitest suite (purity & congruency guards)
+npm run dev:local  # Local Node.js runtime (no cloud account required)
+```
+
+## Common Commands
+
+| Command | Purpose |
+| :--- | :--- |
+| `npm run check` | Run `tsc --noEmit` and `vitest run` |
+| `npm run check:all` | Regenerate Worker binding types, typecheck, and test |
+| `npm run dev:local` | Run locally with zero external cloud dependencies |
+| `npm run dev` | Run local edge Worker simulation (`wrangler dev`) |
+| `npm run deploy` | Deploy Worker + static assets + Durable Object migration |
+| `npm run release` | Verify → deploy → smoke-check → idempotently sync target Cell |
+
+## Distributed Git & Mirrors
+
+Enable the portable local pre-push check hook (optional, zero cloud CI needed):
+
+```sh
+git config core.hooksPath .githooks
+```
+
+Create a single-file offline backup of the entire repository history:
+
+```sh
+git bundle create sovereign-cell.bundle --all
+```
+
+Add additional mirrors at any time:
+
+```sh
+git remote add mirror <git-url>
+git push mirror main
+```
+
+## Architecture & Docs
+
+- [`WHITEPAPER.md`](WHITEPAPER.md) — Protocol overview, 7-layer separation, dual-consistency model, and roadmap
+- [`CORE_NOTES.md`](CORE_NOTES.md) — Non-negotiable Core Boundary Invariant (opaque IDs and `@alias` / `#handle` only)
+- [`ARCHITECTURE_RULES.md`](ARCHITECTURE_RULES.md) — Machine-enforced app-first delivery and host-freeze rules
+- [`docs/SCOPES.md`](docs/SCOPES.md) — Scope layers and abstraction leak register
+- [`docs/UX_CONGRUENCY.md`](docs/UX_CONGRUENCY.md) — All-device UX congruency standards
+- [`docs/WEB_MIGRATION.md`](docs/WEB_MIGRATION.md) — Living web surface and migration blueprint
