@@ -14,6 +14,7 @@ import {
   normalizeCellId,
   resolvePublicOrigin,
 } from "./runtime/routing";
+import { parseFederationConfigFromEnv } from "./runtime/federation";
 import { handleSurfaceRequest } from "./runtime/surface-router";
 import { hasDataRestrictionOnLens } from "./kernel/lens";
 import type { CellProjection, CompiledCellSchema } from "./kernel/ir";
@@ -403,12 +404,52 @@ export default {
         if (!prepared.ok || !prepared.toCell || !prepared.wireJson) {
           return rawJsonResponse(prepared.body, prepared.status);
         }
+        if (prepared.targetOrigin) {
+          const fedRes = await stub.enqueueAndDeliverFederationEnvelope(
+            cellId,
+            prepared.targetOrigin,
+            prepared.wireJson,
+          );
+          const merged = {
+            ...JSON.parse(prepared.body),
+            federation: JSON.parse(fedRes.body),
+          };
+          return jsonResponse(merged, fedRes.status);
+        }
         const targetStub = env.SOVEREIGN_CELL.getByName(prepared.toCell);
         const delivered = await targetStub.receiveEnvelope(prepared.toCell, prepared.wireJson);
         if (!delivered.ok) {
           return rawJsonResponse(delivered.body, delivered.status);
         }
         return rawJsonResponse(prepared.body, prepared.status);
+      }
+
+      // Cross-Host Federation Outbox & Retry Drain: GET /federation/outbox | POST /federation/drain
+      const fedMatch = /^\/api\/cells\/([^/]+)\/federation\/(outbox|drain)$/.exec(pathname);
+      if (fedMatch) {
+        const cellId = normalizeCellId(decodeURIComponent(fedMatch[1]));
+        if (!cellId) {
+          return jsonResponse(
+            { error: "Invalid cellId. Use lowercase letters, numbers, '-' or '_' (max 48 chars)." },
+            400,
+          );
+        }
+        const fedAction = fedMatch[2];
+        const stub = env.SOVEREIGN_CELL.getByName(cellId);
+        const rawToken = extractBearerToken(
+          request.headers.get("Authorization"),
+          request.headers.get("X-Cell-Token"),
+          url.searchParams.get("token"),
+        );
+        const auth = await stub.authorize(cellId, "admin", rawToken);
+        if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 403);
+        if (fedAction === "outbox" && request.method === "GET") {
+          return jsonResponse(await stub.getFederationOutbox(cellId));
+        }
+        if (fedAction === "drain" && request.method === "POST") {
+          return jsonResponse(await stub.drainFederationOutboxNow(cellId));
+        }
+        return jsonResponse({ error: "Method not allowed." }, 405);
       }
 
       // Generic App-Scoped Binary Blobs (Layer 6 Primitive): /api/cells/:cellId/apps/:appId/blobs(/:blobKey)
@@ -1146,6 +1187,8 @@ export default {
         ROOT_CELL_ID?: string;
         CUSTOM_DOMAINS_JSON?: string;
         TRUST_PROXY?: string;
+        FEDERATION_ALLOWLIST?: string;
+        FEDERATION_ALLOW_LOCALHOST?: string;
       };
       const registeredAdapters = APP_REGISTRY.listPackages()
         .map((p) => ({ appId: p.def.id, adapter: p.surfaceAdapter }))
@@ -1160,6 +1203,7 @@ export default {
           trustProxy: envVars.TRUST_PROXY === "1",
           domainResolver: createJsonDomainResolver(envVars.CUSTOM_DOMAINS_JSON),
           rootCellId: envVars.ROOT_CELL_ID ?? null,
+          federationConfig: parseFederationConfigFromEnv(envVars),
           adapters: registeredAdapters,
           loadCellSurface: async (targetCellId) => {
             const stub = env.SOVEREIGN_CELL.getByName(targetCellId);

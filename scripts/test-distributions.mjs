@@ -1425,7 +1425,32 @@ async function main() {
     }
     console.log("  ✓ 3-Host /.well-known/sovereign-cell.json federation manifests verified (Cloudflare DO + Node 22 + Bun 1.2)");
 
-    console.log("\n🎉 ALL 3-HOST DISTRIBUTION MATRIX + MILESTONE 2 CHAOS + MILESTONE 3 PROXY/SSR/IDENTITY + MILESTONE 4 DISCOVERY TESTS PASSED!");
+    // 8f. Fail-closed SSRF federation guard & outbox endpoint parity across all 3 hosts
+    const fedCellId = `fed-ssrf-${Date.now().toString(36)}`;
+    for (const [label, baseUrl] of [
+      ["Cloudflare DO", cfUrl],
+      ["Node 22", nodeUrl],
+      ["Bun 1.2", bunUrl],
+    ]) {
+      const seedRes = await apiJson(baseUrl, `/api/cells/${fedCellId}/seed`, { method: "POST" });
+      assert.equal(seedRes.status, 200, `[${label}] seed failed for ${fedCellId}`);
+      const outboxRes = await apiJson(baseUrl, `/api/cells/${fedCellId}/federation/outbox`);
+      assert.equal(outboxRes.status, 200, `[${label}] GET /federation/outbox failed: ${outboxRes.status}`);
+      assert.ok(Array.isArray(outboxRes.json?.jobs), `[${label}] outbox jobs must be an array`);
+      const ssrfRes = await apiJson(baseUrl, `/api/cells/${fedCellId}/envelopes/send`, {
+        method: "POST",
+        body: JSON.stringify({
+          toCell: "remote-target",
+          targetOrigin: "http://127.0.0.1:1",
+          kind: "message",
+          message: "SSRF probe",
+        }),
+      });
+      assert.equal(ssrfRes.status, 400, `[${label}] must reject loopback HTTP federation origin (got ${ssrfRes.status})`);
+    }
+    console.log("  ✓ 3-Host federation outbox parity & fail-closed SSRF rejection verified (Cloudflare DO + Node 22 + Bun 1.2)");
+
+    console.log("\n🎉 ALL 3-HOST DISTRIBUTION MATRIX + MILESTONE 2 CHAOS + MILESTONE 3 PROXY/SSR/IDENTITY + MILESTONE 4 FEDERATION TESTS PASSED!");
   } catch (err) {
     console.error("\n❌ Distribution Matrix E2E failed:", err);
     if (wranglerProc.logs.length > 0) {

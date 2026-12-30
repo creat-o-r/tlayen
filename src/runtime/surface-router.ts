@@ -9,6 +9,8 @@ import type { CellProjection, CompiledCellSchema } from "../kernel/ir";
 import type { ExperienceViewSpec, MountedCellSnapshot } from "../kernel/mount-graph";
 import type { AppSurfaceAdapter } from "../kernel/registry";
 import { composeMountedView } from "../kernel/view-kernel";
+import type { FederationConfig } from "./federation";
+import { fetchRemoteMountSnapshot } from "./federation";
 import {
   buildSiteJsonLd,
   injectSiteHtmlMeta,
@@ -39,31 +41,62 @@ export interface SurfaceRouterRequest {
   trustProxy?: boolean;
   domainResolver?: DomainResolver;
   rootCellId?: string | null;
+  federationConfig?: FederationConfig;
   adapters: ReadonlyArray<{ appId: string; adapter: AppSurfaceAdapter }>;
   loadCellSurface: (cellId: string) => Promise<SurfaceCellLoadResult>;
   readBaseHtml: () => Promise<string | null>;
 }
 
+interface MountRefEntry {
+  cellId: string;
+  origin?: string;
+  alias?: string;
+  mode?: "full" | "projection-only" | "register-only" | "window";
+}
+
+function collectMountEntry(
+  raw: unknown,
+  primaryCellId: string,
+  out: Map<string, MountRefEntry>,
+): void {
+  const cid = normalizeCellId(
+    typeof raw === "string" ? raw : (raw as { cellId?: string })?.cellId,
+  );
+  if (!cid || cid === primaryCellId) return;
+  const obj = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
+  const origin = typeof obj?.origin === "string" && obj.origin.trim() ? obj.origin.trim() : undefined;
+  const alias = typeof obj?.alias === "string" && obj.alias.trim() ? obj.alias.trim() : undefined;
+  const mode =
+    obj?.mode === "full" ||
+    obj?.mode === "projection-only" ||
+    obj?.mode === "register-only" ||
+    obj?.mode === "window"
+      ? obj.mode
+      : undefined;
+  const key = origin ? `${origin}::${cid}` : cid;
+  if (!out.has(key)) out.set(key, { cellId: cid, origin, alias, mode });
+}
+
 /**
  * Extracts optional multi-Cell `ExperienceViewSpec` mounts declared via `cell_ui_config.mountedCells`
- * or any entity record carrying `mountedCellsJson`, composing them through the pure Circle-0
- * `ViewKernel` during Edge SSR with zero app-specific schema coupling.
+ * or any entity record carrying `mountedCellsJson`, composing local and federated remote mounts
+ * through the pure Circle-0 `ViewKernel` during Edge SSR with zero app-specific schema coupling.
  */
 async function resolveOptionalMountedView(
   primaryCellId: string,
   primaryState: Record<string, unknown> & { schema?: CompiledCellSchema; projection?: CellProjection },
   loadCellSurface: (cellId: string) => Promise<SurfaceCellLoadResult>,
+  federationConfig?: FederationConfig,
 ): Promise<Record<string, unknown> | undefined> {
   const proj = primaryState.projection;
   const schema = primaryState.schema;
   if (!proj || !schema) return undefined;
 
-  const mountedIds = new Set<string>();
+  const mountedEntries = new Map<string, MountRefEntry>();
   const uiConfig = primaryState.uiConfig as { mountedCells?: unknown } | undefined;
   if (Array.isArray(uiConfig?.mountedCells)) {
     for (const raw of uiConfig.mountedCells) {
-      const cid = normalizeCellId(typeof raw === "string" ? raw : (raw as { cellId?: string })?.cellId);
-      if (cid && cid !== primaryCellId) mountedIds.add(cid);
+      collectMountEntry(raw, primaryCellId, mountedEntries);
     }
   }
   for (const bucket of Object.values(proj.entities ?? {})) {
@@ -73,10 +106,7 @@ async function resolveOptionalMountedView(
         try {
           const list = JSON.parse(rawMount) as unknown[];
           for (const entry of list) {
-            const cid = normalizeCellId(
-              typeof entry === "string" ? entry : (entry as { cellId?: string })?.cellId,
-            );
-            if (cid && cid !== primaryCellId) mountedIds.add(cid);
+            collectMountEntry(entry, primaryCellId, mountedEntries);
           }
         } catch {
           // ignore malformed mount list
@@ -84,46 +114,64 @@ async function resolveOptionalMountedView(
       }
     }
   }
-  if (mountedIds.size === 0) return undefined;
+  if (mountedEntries.size === 0) return undefined;
 
   const snapshots = new Map<string, MountedCellSnapshot>();
-  snapshots.set(primaryCellId, {
+  snapshots.set("primary", {
     alias: "primary",
     cellId: primaryCellId,
     schema,
     projection: proj,
     status: "live",
   });
-  const mounts: Array<{ alias: string; cellId: string; mode: "full" }> = [
-    { alias: "primary", cellId: primaryCellId, mode: "full" },
-  ];
+  const mounts: Array<{
+    alias: string;
+    cellId: string;
+    origin?: string;
+    mode: "full" | "projection-only" | "register-only" | "window";
+  }> = [{ alias: "primary", cellId: primaryCellId, mode: "full" }];
 
-  const targets = Array.from(mountedIds).slice(0, 8);
+  const targets = Array.from(mountedEntries.values()).slice(0, 8);
   await Promise.all(
-    targets.map(async (cid) => {
-      mounts.push({ alias: cid, cellId: cid, mode: "full" });
+    targets.map(async (entry) => {
+      const alias = entry.alias || entry.cellId;
+      const mode = entry.mode || "full";
+      mounts.push({
+        alias,
+        cellId: entry.cellId,
+        ...(entry.origin ? { origin: entry.origin } : {}),
+        mode,
+      });
+      if (entry.origin) {
+        const remoteSnap = await fetchRemoteMountSnapshot(
+          { alias, cellId: entry.cellId, origin: entry.origin, mode },
+          federationConfig,
+        );
+        snapshots.set(alias, remoteSnap);
+        return;
+      }
       try {
-        const loaded = await loadCellSurface(cid);
+        const loaded = await loadCellSurface(entry.cellId);
         if (loaded.authorized && loaded.state?.schema && loaded.state?.projection) {
-          snapshots.set(cid, {
-            alias: cid,
-            cellId: cid,
+          snapshots.set(alias, {
+            alias,
+            cellId: entry.cellId,
             schema: loaded.state.schema,
             projection: loaded.state.projection,
             status: "live",
           });
         } else {
-          snapshots.set(cid, {
-            alias: cid,
-            cellId: cid,
+          snapshots.set(alias, {
+            alias,
+            cellId: entry.cellId,
             status: "restricted",
             error: loaded.error ?? "Access denied",
           });
         }
       } catch (err) {
-        snapshots.set(cid, {
-          alias: cid,
-          cellId: cid,
+        snapshots.set(alias, {
+          alias,
+          cellId: entry.cellId,
           status: "unreachable",
           error: err instanceof Error ? err.message : String(err),
         });
@@ -303,6 +351,7 @@ export async function handleSurfaceRequest(input: SurfaceRouterRequest): Promise
       surfaceRoute.cellId,
       rawState,
       input.loadCellSurface,
+      input.federationConfig,
     );
     const slimMountedView = mountedView
       ? {

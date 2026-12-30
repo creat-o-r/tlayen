@@ -78,8 +78,20 @@ import type { AppCatalogEntry } from "../kernel/registry";
 import type { EventCausality, StoredEvent } from "../kernel/storage";
 import { R2ArchiveSink } from "./archive-sinks/r2-sink";
 import { S3ArchiveSink, type S3ArchiveSinkConfig } from "./archive-sinks/s3-sink";
+import { validateFederationOrigin } from "../kernel/e2ee";
+import { parseCellUri } from "../kernel/mount-graph";
 import { getCellAuthStatus, handleCellAuthOperation } from "./auth-routes";
 import { materializeAcceptedEnvelope } from "./envelope-resolver";
+import {
+  deliverEnvelopeCrossHost,
+  drainFederationOutbox,
+  enqueueOutboundFederationJob,
+  loadFederationOutbox,
+  parseFederationConfigFromEnv,
+  saveFederationOutbox,
+  type FederationConfig,
+  type OutboundFederationJob,
+} from "./federation";
 import { SqliteFactLogStore } from "./sqlite-store";
 import {
   classifyAccessTier,
@@ -2727,6 +2739,19 @@ export class SovereignCellDO extends DurableObject<Env> {
     return sinks;
   }
 
+  private resolveFederationConfig(): FederationConfig {
+    const envRec = this.env as unknown as {
+      FEDERATION_ALLOWLIST?: string;
+      FEDERATION_ALLOW_LOCALHOST?: string;
+    };
+    return parseFederationConfigFromEnv(envRec);
+  }
+
+  private scheduleFederationAlarm(nextDueAt?: string | null): void {
+    const targetMs = nextDueAt ? Math.max(Date.now() + 1_000, Date.parse(nextDueAt)) : Date.now() + 5_000;
+    void this.ctx.storage.setAlarm(Number.isFinite(targetMs) ? targetMs : Date.now() + 5_000).catch(() => {});
+  }
+
   private scheduleArchiveAlarmIfConfigured(): void {
     if (this.resolveArchiveSinks().length === 0) return;
     // Debounce async segment replication by 15s so hot writes incur zero storage-fabric latency
@@ -2735,6 +2760,18 @@ export class SovereignCellDO extends DurableObject<Env> {
 
   async alarm(): Promise<void> {
     const id = this.resolveCellId();
+
+    // 1. Drain any due outbound cross-host federation envelope retries
+    const fedOutbox = loadFederationOutbox(this.store);
+    if (fedOutbox.some((j) => j.status === "pending")) {
+      const drained = await drainFederationOutbox(fedOutbox, this.resolveFederationConfig());
+      saveFederationOutbox(this.store, drained.updatedQueue);
+      if (drained.nextDueAt) {
+        this.scheduleFederationAlarm(drained.nextDueAt);
+      }
+    }
+
+    // 2. Async archive segment replication & scheduled bit-rot scrub
     const sinks = this.resolveArchiveSinks();
     if (sinks.length === 0) return;
 
@@ -3021,7 +3058,14 @@ export class SovereignCellDO extends DurableObject<Env> {
     cellId: string,
     inputJson: string,
     authJson?: string,
-  ): Promise<{ ok: boolean; status: number; toCell?: string; wireJson?: string; body: string }> {
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    toCell?: string;
+    targetOrigin?: string;
+    wireJson?: string;
+    body: string;
+  }> {
     const id = this.resolveCellId(cellId);
 
     let callerLens: ScopeLensSpec | undefined;
@@ -3037,6 +3081,7 @@ export class SovereignCellDO extends DurableObject<Env> {
     let parsed: {
       wire?: SignedEnvelopeWire;
       toCell?: string;
+      targetOrigin?: string;
       toAlias?: string;
       kind?: EnvelopeKind;
       message?: string;
@@ -3050,6 +3095,29 @@ export class SovereignCellDO extends DurableObject<Env> {
       parsed = JSON.parse(inputJson) as typeof parsed;
     } catch {
       return { ok: false, status: 400, body: JSON.stringify({ ok: false, error: "Invalid JSON body." }) };
+    }
+
+    const parsedUri = typeof parsed.toCell === "string" ? parseCellUri(parsed.toCell) : null;
+    const rawTargetOrigin =
+      typeof parsed.targetOrigin === "string" && parsed.targetOrigin.trim()
+        ? parsed.targetOrigin.trim()
+        : parsedUri?.origin
+          ? parsedUri.origin.startsWith("http://") || parsedUri.origin.startsWith("https://")
+            ? parsedUri.origin
+            : `https://${parsedUri.origin}`
+          : undefined;
+
+    let validatedTargetOrigin: string | undefined;
+    if (rawTargetOrigin) {
+      const fedCfg = this.resolveFederationConfig();
+      const check = validateFederationOrigin(rawTargetOrigin, {
+        allowLocalhost: fedCfg.allowLocalhost,
+        allowlist: fedCfg.allowlist,
+      });
+      if (!check.ok) {
+        return { ok: false, status: 400, body: JSON.stringify({ ok: false, error: check.error }) };
+      }
+      validatedTargetOrigin = check.origin;
     }
 
     const engine = createCellEngine(id, this.store);
@@ -3081,7 +3149,7 @@ export class SovereignCellDO extends DurableObject<Env> {
         }
       }
     } else {
-      const toCell = normalizeTargetCellSlug(parsed.toCell);
+      const toCell = normalizeTargetCellSlug(parsedUri?.cellId ?? parsed.toCell);
       if (!toCell) {
         return {
           ok: false,
@@ -3191,8 +3259,74 @@ export class SovereignCellDO extends DurableObject<Env> {
       ok: true,
       status: 201,
       toCell: wire.toCell,
+      ...(validatedTargetOrigin ? { targetOrigin: validatedTargetOrigin } : {}),
       wireJson: JSON.stringify(wire),
       body: JSON.stringify({ ok: true, envelope: outbound, envelopes: state.envelopes }),
+    };
+  }
+
+  async enqueueAndDeliverFederationEnvelope(
+    cellId: string,
+    targetOrigin: string,
+    wireJson: string,
+  ): Promise<{ ok: boolean; status: number; body: string }> {
+    this.resolveCellId(cellId);
+    let wire: SignedEnvelopeWire;
+    try {
+      wire = JSON.parse(wireJson) as SignedEnvelopeWire;
+    } catch {
+      return { ok: false, status: 400, body: JSON.stringify({ ok: false, error: "Invalid wire JSON." }) };
+    }
+    const existing = loadFederationOutbox(this.store);
+    const { jobs, job } = enqueueOutboundFederationJob(existing, { targetOrigin, wire });
+    const attempted = await deliverEnvelopeCrossHost(job, this.resolveFederationConfig());
+    const nextQueue = [...jobs.filter((j) => j.id !== attempted.id), attempted];
+    saveFederationOutbox(this.store, nextQueue);
+    if (attempted.status === "pending") {
+      this.scheduleFederationAlarm(attempted.nextRetryAt);
+    }
+    const httpStatus =
+      attempted.status === "delivered" ? 201 : attempted.status === "pending" ? 202 : 502;
+    return {
+      ok: attempted.status !== "dead-letter",
+      status: httpStatus,
+      body: JSON.stringify({
+        ok: attempted.status !== "dead-letter",
+        deliveryStatus: attempted.status,
+        job: attempted,
+        ...(attempted.receipt ? { receipt: attempted.receipt } : {}),
+        ...(attempted.lastError ? { error: attempted.lastError } : {}),
+      }),
+    };
+  }
+
+  async getFederationOutbox(cellId: string): Promise<{ ok: true; jobs: OutboundFederationJob[] }> {
+    this.resolveCellId(cellId);
+    return { ok: true, jobs: loadFederationOutbox(this.store) };
+  }
+
+  async drainFederationOutboxNow(cellId: string): Promise<{
+    ok: true;
+    delivered: number;
+    retried: number;
+    deadLettered: number;
+    nextDueAt: string | null;
+    jobs: OutboundFederationJob[];
+  }> {
+    this.resolveCellId(cellId);
+    const existing = loadFederationOutbox(this.store);
+    const drained = await drainFederationOutbox(existing, this.resolveFederationConfig());
+    saveFederationOutbox(this.store, drained.updatedQueue);
+    if (drained.nextDueAt) {
+      this.scheduleFederationAlarm(drained.nextDueAt);
+    }
+    return {
+      ok: true,
+      delivered: drained.delivered,
+      retried: drained.retried,
+      deadLettered: drained.deadLettered,
+      nextDueAt: drained.nextDueAt,
+      jobs: drained.updatedQueue,
     };
   }
 

@@ -83,8 +83,19 @@ import {
   type AppStreamItemRecord,
   type AppStreamRecord,
 } from "./app-storage";
+import { validateFederationOrigin } from "../kernel/e2ee";
+import { parseCellUri } from "../kernel/mount-graph";
 import { getCellAuthStatus, handleCellAuthOperation } from "./auth-routes";
 import { materializeAcceptedEnvelope } from "./envelope-resolver";
+import {
+  deliverEnvelopeCrossHost,
+  drainFederationOutbox,
+  enqueueOutboundFederationJob,
+  loadFederationOutbox,
+  parseFederationConfigFromEnv,
+  saveFederationOutbox,
+  type FederationConfig,
+} from "./federation";
 import {
   createJsonDomainResolver,
   isProtectedRootCell,
@@ -258,6 +269,7 @@ export interface StandaloneHostOptions {
   customDomainsJson?: string | null;
   trustProxy?: boolean;
   rootCellId?: string | null;
+  federationConfig?: FederationConfig;
   archiveSinks?: readonly ArchiveSink[];
   allowSandboxOtp?: boolean;
   queueOtpEmail?: (spec: { toAddress: string; subject: string; body: string }) => Promise<boolean>;
@@ -297,6 +309,12 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
     opts.domainResolver ?? createJsonDomainResolver(opts.customDomainsJson ?? null);
   const archiveSinks = opts.archiveSinks ? [...opts.archiveSinks] : [];
   const trustProxy = opts.trustProxy === true;
+  const federationConfig: FederationConfig =
+    opts.federationConfig ??
+    parseFederationConfigFromEnv(
+      ((globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ??
+        {}) as { FEDERATION_ALLOWLIST?: string; FEDERATION_ALLOW_LOCALHOST?: string },
+    );
 
   function persistCellSecurity(cell: LiveCellRecord): void {
     cell.store.setMeta("access_mode", cell.accessMode);
@@ -1260,10 +1278,31 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
           err instanceof RequestBodyError ? err.status : 400,
         );
       }
+      const parsedUri = typeof input.toCell === "string" ? parseCellUri(input.toCell) : null;
+      const rawTargetOrigin =
+        typeof input.targetOrigin === "string" && input.targetOrigin.trim()
+          ? input.targetOrigin.trim()
+          : parsedUri?.origin
+            ? parsedUri.origin.startsWith("http://") || parsedUri.origin.startsWith("https://")
+              ? parsedUri.origin
+              : `https://${parsedUri.origin}`
+            : undefined;
+      let validatedTargetOrigin: string | undefined;
+      if (rawTargetOrigin) {
+        const originCheck = validateFederationOrigin(rawTargetOrigin, {
+          allowLocalhost: federationConfig.allowLocalhost,
+          allowlist: federationConfig.allowlist,
+        });
+        if (!originCheck.ok) {
+          return jsonResponse({ ok: false, error: originCheck.error }, 400);
+        }
+        validatedTargetOrigin = originCheck.origin;
+      }
+
       const rawProj = cell.engine.computeProjection();
       let wire = input.wire as StoredEnvelope | undefined;
       if (!wire) {
-        const toCell = normalizeCellId(String(input.toCell ?? ""));
+        const toCell = normalizeCellId(parsedUri?.cellId ?? String(input.toCell ?? ""));
         if (!toCell || toCell === cell.id) {
           return jsonResponse({ ok: false, error: "Valid target toCell different from source is required." }, 400);
         }
@@ -1317,9 +1356,53 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       const check = await verifyEnvelopeIntegrity(wire);
       if (!check.valid) return jsonResponse({ ok: false, error: check.reason ?? "Invalid envelope." }, 400);
       const targetId = normalizeCellId(wire.toCell);
-      if (!targetId || targetId === cell.id) {
+      if (!targetId || (!validatedTargetOrigin && targetId === cell.id)) {
         return jsonResponse({ ok: false, error: "Invalid destination cell." }, 400);
       }
+
+      const outbound: StoredEnvelope = {
+        ...wire,
+        direction: "outbound",
+        status: "pending",
+        verifiedSignature: check.verifiedSignature,
+        acceptedEventId: null,
+        resolvedAt: null,
+      };
+      if (validatedTargetOrigin) {
+        await runSerializedWrite(cell, async () => {
+          cell.envelopes.push(outbound);
+          persistCellSecurity(cell);
+          broadcastCellSync(cell);
+        });
+        const existing = loadFederationOutbox(cell.store);
+        const { jobs, job } = enqueueOutboundFederationJob(existing, {
+          targetOrigin: validatedTargetOrigin,
+          wire,
+        });
+        const attempted = await deliverEnvelopeCrossHost(job, federationConfig);
+        saveFederationOutbox(
+          cell.store,
+          [...jobs.filter((j) => j.id !== attempted.id), attempted],
+        );
+        const status =
+          attempted.status === "delivered" ? 201 : attempted.status === "pending" ? 202 : 502;
+        return jsonResponse(
+          {
+            ok: attempted.status !== "dead-letter",
+            envelope: outbound,
+            envelopes: cell.envelopes,
+            federation: {
+              ok: attempted.status !== "dead-letter",
+              deliveryStatus: attempted.status,
+              job: attempted,
+              ...(attempted.receipt ? { receipt: attempted.receipt } : {}),
+              ...(attempted.lastError ? { error: attempted.lastError } : {}),
+            },
+          },
+          status,
+        );
+      }
+
       const targetCell = getCell(targetId);
       const pendingInbound = targetCell.envelopes.filter(
         (e) => e.direction === "inbound" && e.status === "pending",
@@ -1333,14 +1416,6 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
           return jsonResponse({ ok: false, error: "Target unsigned inbound envelope queue is full." }, 429);
         }
       }
-      const outbound: StoredEnvelope = {
-        ...wire,
-        direction: "outbound",
-        status: "pending",
-        verifiedSignature: check.verifiedSignature,
-        acceptedEventId: null,
-        resolvedAt: null,
-      };
       const inbound: StoredEnvelope = {
         ...wire,
         direction: "inbound",
@@ -1360,6 +1435,33 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
         broadcastCellSync(targetCell);
       });
       return jsonResponse({ ok: true, envelope: outbound, envelopes: cell.envelopes }, 201);
+    }
+
+    const fedMatch = /^\/api\/cells\/([^/]+)\/federation\/(outbox|drain)$/.exec(pathname);
+    if (fedMatch) {
+      const cellId = normalizeCellId(decodeURIComponent(fedMatch[1]));
+      if (!cellId) return jsonResponse({ error: "Invalid cellId." }, 400);
+      if (!cellExistsOnHost(cellId)) return jsonResponse({ ok: false, error: "Space not found." }, 404);
+      const cell = getCell(cellId);
+      const auth = await authorizeCell(cell, "admin", request.headers, url);
+      if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 403);
+      if (fedMatch[2] === "outbox" && request.method === "GET") {
+        return jsonResponse({ ok: true, jobs: loadFederationOutbox(cell.store) });
+      }
+      if (fedMatch[2] === "drain" && request.method === "POST") {
+        const existing = loadFederationOutbox(cell.store);
+        const drained = await drainFederationOutbox(existing, federationConfig);
+        saveFederationOutbox(cell.store, drained.updatedQueue);
+        return jsonResponse({
+          ok: true,
+          delivered: drained.delivered,
+          retried: drained.retried,
+          deadLettered: drained.deadLettered,
+          nextDueAt: drained.nextDueAt,
+          jobs: drained.updatedQueue,
+        });
+      }
+      return jsonResponse({ error: "Method not allowed." }, 405);
     }
 
     const deleteMatch = /^\/api\/cells\/([^/]+)$/.exec(pathname);
@@ -2388,6 +2490,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       trustProxy,
       domainResolver,
       rootCellId: opts.rootCellId ?? null,
+      federationConfig,
       adapters: registeredAdapters,
       loadCellSurface: async (targetCellId) => {
         const cell = getCell(targetCellId);
