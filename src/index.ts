@@ -978,6 +978,30 @@ export default {
           return rawJsonResponse(resultJson);
         }
 
+        if (action === "events" && request.method === "GET") {
+          const auth = await stub.authorize(cellId, "read", rawToken);
+          if (!auth.ok) {
+            return jsonResponse(
+              { ok: false, error: auth.error, ...(auth.pendingApproval ? { pendingApproval: true } : {}) },
+              auth.status ?? 401,
+            );
+          }
+          const afterSeqRaw = url.searchParams.get("afterSeq");
+          const beforeSeqRaw = url.searchParams.get("beforeSeq");
+          const limitRaw = url.searchParams.get("limit");
+          const opts = {
+            ...(afterSeqRaw !== null && afterSeqRaw !== "" ? { afterSeq: Number(afterSeqRaw) } : {}),
+            ...(beforeSeqRaw !== null && beforeSeqRaw !== "" ? { beforeSeq: Number(beforeSeqRaw) } : {}),
+            ...(limitRaw !== null && limitRaw !== "" ? { limit: Number(limitRaw) } : {}),
+          };
+          const eventsJson = await stub.getEvents(
+            cellId,
+            JSON.stringify(opts),
+            auth.lens ? JSON.stringify(auth.lens) : undefined,
+          );
+          return rawJsonResponse(eventsJson);
+        }
+
         if (action === "export" && request.method === "GET") {
           const auth = await stub.authorize(
             cellId,
@@ -1002,6 +1026,19 @@ export default {
           return rawJsonResponse(bundleJson, 200, {
             "Content-Disposition": `attachment; filename="sovereign-cell-${cellId}.json"`,
           });
+        }
+
+        if (action === "import" && request.method === "POST") {
+          const auth = await stub.authorize(cellId, "admin", rawToken);
+          if (!auth.ok) {
+            return jsonResponse(
+              { ok: false, error: auth.error, ...(auth.pendingApproval ? { pendingApproval: true } : {}) },
+              auth.status ?? 401,
+            );
+          }
+          const rawBody = await request.text();
+          const result = await stub.importBundle(cellId, rawBody);
+          return rawJsonResponse(result.body, result.status);
         }
 
         return jsonResponse({ error: "Method not allowed." }, 405);

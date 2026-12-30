@@ -13,6 +13,7 @@ import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { WebSocketServer } from "ws";
+import { NodeSqliteFactLogStore } from "./node-sqlite-store.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -56,7 +57,7 @@ async function loadProtocolBundle() {
       requiredScopeForIntent,
       toPublicAccessToken,
     } from "./src/kernel/access.ts";
-    export { projectCellThroughLens } from "./src/kernel/lens.ts";
+    export { filterEventsThroughLens, hasDataRestrictionOnLens, projectCellThroughLens } from "./src/kernel/lens.ts";
     export { applyTextPatch, transformPatch } from "./src/kernel/collab-text.ts";
     export {
       createSignedEnvelope,
@@ -139,23 +140,43 @@ function readBinaryBody(req, limitBytes = 4 * 1024 * 1024) {
   });
 }
 
-export async function createLocalDevServer({ port = Number(process.env.PORT || 8787), host = "127.0.0.1" } = {}) {
+export async function createLocalDevServer({
+  port = Number(process.env.PORT || 8787),
+  host = "127.0.0.1",
+  dataDir = process.env.TLAYEN_DATA_DIR || path.join(ROOT, ".tlayen-data"),
+} = {}) {
   const proto = await loadProtocolBundle();
   const cells = new Map();
+
+  function runSerializedWrite(cell, fn) {
+    const prev = cell.writeTail;
+    let release;
+    cell.writeTail = new Promise((resolve) => {
+      release = resolve;
+    });
+    return prev.then(fn).finally(() => release());
+  }
 
   function getCell(cellId) {
     let cell = cells.get(cellId);
     if (!cell) {
+      const dbPath =
+        dataDir === ":memory:" ? ":memory:" : path.join(dataDir, `${cellId}.sqlite`);
+      const store = new NodeSqliteFactLogStore(dbPath);
+      const savedMode = store.getMeta("accessMode");
+      const accessMode =
+        savedMode === "token-required" || savedMode === "public-read" ? savedMode : "open";
       cell = {
         id: cellId,
-        store: new proto.MemoryFactLogStore(),
+        store,
+        writeTail: Promise.resolve(),
         sockets: new Set(),
         mcpClients: new Set(),
         sseResponses: new Set(),
         presence: new Map(),
         liveDrafts: {},
         recentOps: new Map(),
-        accessMode: "open",
+        accessMode,
         tokens: [],
         revokedGrants: [],
         envelopes: [],
@@ -715,6 +736,7 @@ export async function createLocalDevServer({ port = Number(process.env.PORT || 8
             });
           }
           cell.accessMode = mode;
+          cell.store.setMeta("accessMode", mode);
           return sendJson(res, 200, {
             ok: true,
             accessMode: cell.accessMode,
@@ -943,19 +965,21 @@ export async function createLocalDevServer({ port = Number(process.env.PORT || 8
             return sendJson(res, sim.ok ? 200 : sim.conflict ? 409 : 400, sim);
           }
           try {
-            const resEv = await engine.dispatchIntent({
-              intentId,
-              payload: input.payload ?? {},
-              actor,
-              effectiveDate: input.effectiveDate,
-              idempotencyKey,
-              expectedSeq,
-              expectedHeadHash,
-              causality: input.causality,
-              lens: auth.lens,
-              maxAgentHops: auth.lens?.maxHops,
-              allowExplicitEventId: false,
-            });
+            const resEv = await runSerializedWrite(cell, () =>
+              engine.dispatchIntent({
+                intentId,
+                payload: input.payload ?? {},
+                actor,
+                effectiveDate: input.effectiveDate,
+                idempotencyKey,
+                expectedSeq,
+                expectedHeadHash,
+                causality: input.causality,
+                lens: auth.lens,
+                maxAgentHops: auth.lens?.maxHops,
+                allowExplicitEventId: false,
+              }),
+            );
             const st = await buildState(cell, auth);
             if (!resEv.deduplicated) {
               const fullSt = await buildState(cell);
@@ -994,18 +1018,80 @@ export async function createLocalDevServer({ port = Number(process.env.PORT || 8
             throw err;
           }
         }
+        if (action === "events" && req.method === "GET") {
+          const auth = await authorizeCell(cell, "read", req, url);
+          if (!auth.ok) return sendJson(res, auth.status || 401, { ok: false, error: auth.error });
+          const afterSeqRaw = url.searchParams.get("afterSeq");
+          const beforeSeqRaw = url.searchParams.get("beforeSeq");
+          const limitRaw = url.searchParams.get("limit");
+          const page = cell.store.getEventsPaginated({
+            ...(afterSeqRaw !== null && afterSeqRaw !== "" ? { afterSeq: Number(afterSeqRaw) } : {}),
+            ...(beforeSeqRaw !== null && beforeSeqRaw !== "" ? { beforeSeq: Number(beforeSeqRaw) } : {}),
+            ...(limitRaw !== null && limitRaw !== "" ? { limit: Number(limitRaw) } : {}),
+          });
+          let events = page.events;
+          if (auth.lens && proto.hasDataRestrictionOnLens(auth.lens)) {
+            const fullSchema = engine.schema;
+            const fullProj = engine.computeProjection();
+            const lensed = proto.projectCellThroughLens({
+              schema: fullSchema,
+              projection: fullProj,
+              lens: auth.lens,
+            });
+            events = proto.filterEventsThroughLens(page.events, {
+              fullSchema,
+              lensedSchema: lensed.schema,
+              lensedProjection: lensed.projection,
+              lens: auth.lens,
+            });
+          }
+          return sendJson(res, 200, {
+            ok: true,
+            cellId: cell.id,
+            events,
+            hasMore: page.hasMore,
+            nextAfterSeq: page.nextAfterSeq,
+            totalCount: page.totalCount,
+          });
+        }
+        if (action === "import" && req.method === "POST") {
+          const auth = await authorizeCell(cell, "admin", req, url);
+          if (!auth.ok) return sendJson(res, auth.status || 401, { ok: false, error: auth.error });
+          const rawBody = await readBody(req);
+          let bundle;
+          try {
+            bundle = JSON.parse(rawBody);
+          } catch {
+            return sendJson(res, 400, { ok: false, error: "Invalid JSON bundle payload." });
+          }
+          const result = await runSerializedWrite(cell, () => engine.importBundle(bundle));
+          if (!result.ok) {
+            return sendJson(res, 400, result);
+          }
+          const st = await buildState(cell);
+          if (result.importedCount > 0) {
+            broadcastWs(cell, { type: "cell:sync", ...st });
+            emitMcpUpdate(cell, {
+              seq: st.projection.lastSeq,
+              headHash: st.chain.headHash,
+              schemaChanged: true,
+            });
+          }
+          return sendJson(res, 200, { ...result, state: st });
+        }
         if ((action === "demo-suite" || action === "family-suite" || action === "seed") && req.method === "POST") {
           const auth = await authorizeCell(cell, "admin", req, url);
           if (!auth.ok) return sendJson(res, auth.status || 401, { ok: false, error: auth.error });
           const rawBody = await readBody(req);
           const body = rawBody.trim() ? JSON.parse(rawBody) : {};
           const actor = { id: body.actor?.id || "system:local", alias: body.actor?.alias || "@local", role: "owner" };
-          const result =
+          const result = await runSerializedWrite(cell, () =>
             action === "demo-suite"
-              ? await proto.installDemoSuite(engine, actor, body.includeSampleData !== false)
+              ? proto.installDemoSuite(engine, actor, body.includeSampleData !== false)
               : action === "family-suite"
-                ? await proto.installFamilySuite(engine, actor, body.includeSampleData !== false)
-                : { seeded: await proto.seedInstalledApps(engine, actor) };
+                ? proto.installFamilySuite(engine, actor, body.includeSampleData !== false)
+                : proto.seedInstalledApps(engine, actor).then((seeded) => ({ seeded })),
+          );
           const st = await buildState(cell);
           broadcastWs(cell, { type: "cell:sync", ...st });
           emitMcpUpdate(cell, {

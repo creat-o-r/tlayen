@@ -140,6 +140,7 @@ interface DraftRow extends Record<string, SqlStorageValue> {
   rev: number;
   updated_by: string;
   updated_at: string;
+  recent_ops_json: string | null;
 }
 
 interface PragmaColRow extends Record<string, SqlStorageValue> {
@@ -407,6 +408,15 @@ function mapEnvelopeRow(row: EnvelopeRow): StoredEnvelope {
 }
 
 function mapDraftRow(row: DraftRow): LiveDraftRecord {
+  let recentOps: LiveDraftRecord["recentOps"];
+  if (row.recent_ops_json) {
+    try {
+      const parsed = JSON.parse(String(row.recent_ops_json));
+      if (Array.isArray(parsed)) recentOps = parsed as LiveDraftRecord["recentOps"];
+    } catch {
+      recentOps = undefined;
+    }
+  }
   return {
     noteId: String(row.note_id),
     alias: String(row.alias),
@@ -414,6 +424,7 @@ function mapDraftRow(row: DraftRow): LiveDraftRecord {
     rev: Number(row.rev),
     updatedBy: String(row.updated_by),
     updatedAt: String(row.updated_at),
+    ...(recentOps ? { recentOps } : {}),
   };
 }
 
@@ -481,7 +492,8 @@ export class SqliteFactLogStore implements FactLogStore, ShredKeyStore {
         content TEXT NOT NULL,
         rev INTEGER NOT NULL,
         updated_by TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        recent_ops_json TEXT
       );
       CREATE TABLE IF NOT EXISTS cell_tokens (
         id TEXT PRIMARY KEY,
@@ -831,21 +843,27 @@ export class SqliteFactLogStore implements FactLogStore, ShredKeyStore {
   }
 
   upsertLiveDraft(draft: LiveDraftRecord): LiveDraftRecord {
+    const recentOpsJson =
+      Array.isArray(draft.recentOps) && draft.recentOps.length > 0
+        ? JSON.stringify(draft.recentOps)
+        : null;
     this.sql.exec(
-      `INSERT INTO live_drafts (note_id, alias, content, rev, updated_by, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?)
+      `INSERT INTO live_drafts (note_id, alias, content, rev, updated_by, updated_at, recent_ops_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(note_id) DO UPDATE SET
          alias = excluded.alias,
          content = excluded.content,
          rev = excluded.rev,
          updated_by = excluded.updated_by,
-         updated_at = excluded.updated_at`,
+         updated_at = excluded.updated_at,
+         recent_ops_json = excluded.recent_ops_json`,
       draft.noteId,
       draft.alias,
       draft.content,
       draft.rev,
       draft.updatedBy,
       draft.updatedAt,
+      recentOpsJson,
     );
     return draft;
   }
@@ -1513,6 +1531,39 @@ export class SqliteFactLogStore implements FactLogStore, ShredKeyStore {
       .exec<EventRow>("SELECT * FROM events WHERE seq > ? ORDER BY seq ASC", afterSeq)
       .toArray();
     return rows.map(mapRow);
+  }
+
+  getEventsPaginated(opts?: {
+    afterSeq?: number;
+    beforeSeq?: number;
+    limit?: number;
+  }): {
+    events: StoredEvent[];
+    hasMore: boolean;
+    nextAfterSeq: number | null;
+    totalCount: number;
+  } {
+    const safeLimit = Math.max(1, Math.min(500, Math.floor(Number(opts?.limit) || 100)));
+    const totalCount = this.getEventCount();
+    const clauses: string[] = [];
+    const params: SqlStorageValue[] = [];
+    if (typeof opts?.afterSeq === "number" && Number.isFinite(opts.afterSeq)) {
+      clauses.push("seq > ?");
+      params.push(Math.floor(opts.afterSeq));
+    }
+    if (typeof opts?.beforeSeq === "number" && Number.isFinite(opts.beforeSeq)) {
+      clauses.push("seq < ?");
+      params.push(Math.floor(opts.beforeSeq));
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.sql
+      .exec<EventRow>(`SELECT * FROM events ${where} ORDER BY seq ASC LIMIT ?`, ...params, safeLimit + 1)
+      .toArray();
+    const hasMore = rows.length > safeLimit;
+    const sliced = hasMore ? rows.slice(0, safeLimit) : rows;
+    const events = sliced.map(mapRow);
+    const nextAfterSeq = hasMore && events.length > 0 ? events[events.length - 1].seq : null;
+    return { events, hasMore, nextAfterSeq, totalCount };
   }
 
   findEventById(eventId: string): StoredEvent | null {

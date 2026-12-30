@@ -2267,4 +2267,164 @@ export class CellEngine {
       events,
     };
   }
+
+  /**
+   * Cryptographically verifies an exported `sovereign-cell-bundle/v1` in a shadow store
+   * (format, sequence continuity, SHA-256 hashes, Merkle DAG parent links, payloadDigest,
+   * ECDSA signatures, and causal app install lifecycle) before committing to an empty store
+   * or fast-forwarding a strictly matching prefix. Never rewrites or rebases committed history.
+   */
+  async importBundle(bundle: CellExportBundle): Promise<{
+    ok: boolean;
+    importedCount: number;
+    skippedCount: number;
+    headHash: string;
+    lastSeq: number;
+    error?: string;
+    brokenAtSeq?: number;
+  }> {
+    if (!bundle || bundle.format !== "sovereign-cell-bundle/v1" || !Array.isArray(bundle.events)) {
+      return {
+        ok: false,
+        importedCount: 0,
+        skippedCount: 0,
+        headHash: this.store.getLastEvent()?.hash ?? GENESIS_HASH,
+        lastSeq: this.store.getLastEvent()?.seq ?? 0,
+        error: 'Unsupported bundle format. Expected "sovereign-cell-bundle/v1" with events[].',
+      };
+    }
+
+    const incoming = bundle.events;
+    const shadowStore = new MemoryFactLogStore();
+    for (let i = 0; i < incoming.length; i += 1) {
+      const ev = incoming[i];
+      if (!ev || ev.seq !== i + 1 || !ev.id || !ev.hash || !ev.prevHash) {
+        return {
+          ok: false,
+          importedCount: 0,
+          skippedCount: 0,
+          headHash: this.store.getLastEvent()?.hash ?? GENESIS_HASH,
+          lastSeq: this.store.getLastEvent()?.seq ?? 0,
+          brokenAtSeq: i + 1,
+          error: `Bundle event at index ${i} has invalid sequence or missing hash metadata.`,
+        };
+      }
+      shadowStore.appendEvent({
+        id: ev.id,
+        cellId: ev.cellId,
+        intentId: ev.intentId,
+        appId: ev.appId,
+        schemaVersion: ev.schemaVersion ?? 1,
+        effectiveDate: ev.effectiveDate,
+        createdAt: ev.createdAt,
+        actorId: ev.actorId,
+        actorAlias: ev.actorAlias,
+        ...(ev.actorPubKey ? { actorPubKey: ev.actorPubKey } : {}),
+        ...(ev.actorSig ? { actorSig: ev.actorSig } : {}),
+        ...(ev.signedPayload ? { signedPayload: ev.signedPayload } : {}),
+        ...(ev.idempotencyKey ? { idempotencyKey: ev.idempotencyKey } : {}),
+        ...(ev.causality ? { causality: ev.causality } : {}),
+        ...(ev.encryption ? { encryption: ev.encryption } : {}),
+        payloadDigest: ev.payloadDigest,
+        ...(ev.payloadDetached ? { payloadDetached: true } : {}),
+        payload: ev.payload ?? {},
+        parents: Array.isArray(ev.parents) && ev.parents.length > 0 ? [...ev.parents] : [ev.prevHash],
+        prevHash: ev.prevHash,
+        hash: ev.hash,
+      });
+    }
+
+    const shadowEngine = new CellEngine(bundle.cellId || this.cellId, shadowStore, this.registry, this.options);
+    const verification = await shadowEngine.verifyChain();
+    if (!verification.valid) {
+      return {
+        ok: false,
+        importedCount: 0,
+        skippedCount: 0,
+        headHash: this.store.getLastEvent()?.hash ?? GENESIS_HASH,
+        lastSeq: this.store.getLastEvent()?.seq ?? 0,
+        brokenAtSeq: verification.brokenAtSeq,
+        error: verification.reason ?? "Bundle cryptographic verification failed.",
+      };
+    }
+
+    if (bundle.headHash && verification.headHash !== bundle.headHash) {
+      return {
+        ok: false,
+        importedCount: 0,
+        skippedCount: 0,
+        headHash: this.store.getLastEvent()?.hash ?? GENESIS_HASH,
+        lastSeq: this.store.getLastEvent()?.seq ?? 0,
+        error: "Bundle headHash does not match computed tip hash.",
+      };
+    }
+
+    const existing = this.store.getAllEvents();
+    if (existing.length > incoming.length) {
+      return {
+        ok: false,
+        importedCount: 0,
+        skippedCount: 0,
+        headHash: this.store.getLastEvent()?.hash ?? GENESIS_HASH,
+        lastSeq: this.store.getLastEvent()?.seq ?? 0,
+        error: "Cannot import: target Cell already has more events than the bundle.",
+      };
+    }
+    for (let i = 0; i < existing.length; i += 1) {
+      if (existing[i].id !== incoming[i].id || existing[i].hash !== incoming[i].hash) {
+        return {
+          ok: false,
+          importedCount: 0,
+          skippedCount: 0,
+          headHash: this.store.getLastEvent()?.hash ?? GENESIS_HASH,
+          lastSeq: this.store.getLastEvent()?.seq ?? 0,
+          brokenAtSeq: i + 1,
+          error: `Cannot import: target Cell history diverges from bundle at seq #${i + 1}.`,
+        };
+      }
+    }
+
+    let importedCount = 0;
+    for (let i = existing.length; i < incoming.length; i += 1) {
+      const ev = incoming[i];
+      this.store.appendEvent({
+        id: ev.id,
+        cellId: ev.cellId,
+        intentId: ev.intentId,
+        appId: ev.appId,
+        schemaVersion: ev.schemaVersion ?? 1,
+        effectiveDate: ev.effectiveDate,
+        createdAt: ev.createdAt,
+        actorId: ev.actorId,
+        actorAlias: ev.actorAlias,
+        ...(ev.actorPubKey ? { actorPubKey: ev.actorPubKey } : {}),
+        ...(ev.actorSig ? { actorSig: ev.actorSig } : {}),
+        ...(ev.signedPayload ? { signedPayload: ev.signedPayload } : {}),
+        ...(ev.idempotencyKey ? { idempotencyKey: ev.idempotencyKey } : {}),
+        ...(ev.causality ? { causality: ev.causality } : {}),
+        ...(ev.encryption ? { encryption: ev.encryption } : {}),
+        payloadDigest: ev.payloadDigest,
+        ...(ev.payloadDetached ? { payloadDetached: true } : {}),
+        payload: ev.payload ?? {},
+        parents: Array.isArray(ev.parents) && ev.parents.length > 0 ? [...ev.parents] : [ev.prevHash],
+        prevHash: ev.prevHash,
+        hash: ev.hash,
+      });
+      importedCount += 1;
+    }
+
+    if (importedCount > 0) {
+      this.store.clearCheckpoint?.();
+      this.cachedSchema = null;
+    }
+
+    const last = this.store.getLastEvent();
+    return {
+      ok: true,
+      importedCount,
+      skippedCount: existing.length,
+      headHash: last ? last.hash : GENESIS_HASH,
+      lastSeq: last ? last.seq : 0,
+    };
+  }
 }

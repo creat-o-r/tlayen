@@ -252,6 +252,18 @@ export class SovereignCellDO extends DurableObject<Env> {
     string,
     Array<{ rev: number; field: "alias" | "content"; op: TextPatchOp; sessionId?: string }>
   >();
+  private writeTail: Promise<void> = Promise.resolve();
+
+  private runSerializedWrite<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.writeTail;
+    let release!: () => void;
+    this.writeTail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return prev.then(fn).finally(() => {
+      release();
+    });
+  }
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -1894,10 +1906,11 @@ export class SovereignCellDO extends DurableObject<Env> {
     error?: string;
     issues?: Record<string, string>;
   }> {
-    const id = this.resolveCellId(cellId);
-    const engine = createCellEngine(id, this.store);
-    const accessMode = this.store.getAccessMode();
-    const lockedWorkspaceNonAdmin = accessMode !== "open" && !input.callerIsAdmin;
+    return this.runSerializedWrite(async () => {
+      const id = this.resolveCellId(cellId);
+      const engine = createCellEngine(id, this.store);
+      const accessMode = this.store.getAccessMode();
+      const lockedWorkspaceNonAdmin = accessMode !== "open" && !input.callerIsAdmin;
 
     const actor: Principal = {
       id: input.actor?.id?.trim() || `peer:${crypto.randomUUID()}`,
@@ -2031,6 +2044,7 @@ export class SovereignCellDO extends DurableObject<Env> {
         error: err instanceof Error ? err.message : "Failed to dispatch intent.",
       };
     }
+    });
   }
 
   async dispatchIntent(
@@ -2297,30 +2311,32 @@ export class SovereignCellDO extends DurableObject<Env> {
   }
 
   async seedDemo(cellId: string, actorAlias?: string, actorId?: string): Promise<string> {
-    const id = this.resolveCellId(cellId);
-    const engine = createCellEngine(id, this.store);
-    const seeded = await seedInstalledApps(engine, {
-      id: actorId?.trim() || SYSTEM_ACTOR.id,
-      alias: sanitizeAlias(actorAlias ?? SYSTEM_ACTOR.alias),
-      role: "owner",
-    });
-    const state = JSON.parse(await this.getState(id)) as CellStateResponse;
-    if (seeded > 0) {
-      this.broadcastCellStateMessage(id, state.schema, state.projection, {
-        type: "cell:sync",
-        schema: state.schema,
-        installedAppIds: state.installedAppIds,
-        installedApps: state.installedApps,
-        missingAppIds: state.missingAppIds,
-        accessMode: state.accessMode,
-        tokens: state.tokens,
-        projection: state.projection,
-        events: state.events,
-        chain: state.chain,
-        liveDrafts: state.liveDrafts,
+    return this.runSerializedWrite(async () => {
+      const id = this.resolveCellId(cellId);
+      const engine = createCellEngine(id, this.store);
+      const seeded = await seedInstalledApps(engine, {
+        id: actorId?.trim() || SYSTEM_ACTOR.id,
+        alias: sanitizeAlias(actorAlias ?? SYSTEM_ACTOR.alias),
+        role: "owner",
       });
-    }
-    return JSON.stringify({ seeded, state });
+      const state = JSON.parse(await this.getState(id)) as CellStateResponse;
+      if (seeded > 0) {
+        this.broadcastCellStateMessage(id, state.schema, state.projection, {
+          type: "cell:sync",
+          schema: state.schema,
+          installedAppIds: state.installedAppIds,
+          installedApps: state.installedApps,
+          missingAppIds: state.missingAppIds,
+          accessMode: state.accessMode,
+          tokens: state.tokens,
+          projection: state.projection,
+          events: state.events,
+          chain: state.chain,
+          liveDrafts: state.liveDrafts,
+        });
+      }
+      return JSON.stringify({ seeded, state });
+    });
   }
 
   async installDemoSuite(
@@ -2329,90 +2345,11 @@ export class SovereignCellDO extends DurableObject<Env> {
     actorId?: string,
     includeSampleData = true,
   ): Promise<string> {
-    const id = this.resolveCellId(cellId);
-    const engine = createCellEngine(id, this.store);
-    const result = await installDemoSuite(
-      engine,
-      {
-        id: actorId?.trim() || SYSTEM_ACTOR.id,
-        alias: sanitizeAlias(actorAlias ?? SYSTEM_ACTOR.alias),
-        role: "owner",
-      },
-      includeSampleData,
-    );
-    const state = JSON.parse(await this.getState(id)) as CellStateResponse;
-    if (result.installed.length > 0 || result.seeded > 0) {
-      this.broadcastCellStateMessage(id, state.schema, state.projection, {
-        type: "cell:sync",
-        schema: state.schema,
-        installedAppIds: state.installedAppIds,
-        installedApps: state.installedApps,
-        missingAppIds: state.missingAppIds,
-        accessMode: state.accessMode,
-        tokens: state.tokens,
-        projection: state.projection,
-        events: state.events,
-        chain: state.chain,
-        liveDrafts: state.liveDrafts,
-      });
-    }
-    return JSON.stringify({ ...result, state });
-  }
-
-  async installFamilySuite(
-    cellId: string,
-    actorAlias?: string,
-    actorId?: string,
-    includeSampleData = true,
-  ): Promise<string> {
-    const id = this.resolveCellId(cellId);
-    const engine = createCellEngine(id, this.store);
-    const result = await installFamilySuite(
-      engine,
-      {
-        id: actorId?.trim() || SYSTEM_ACTOR.id,
-        alias: sanitizeAlias(actorAlias ?? SYSTEM_ACTOR.alias),
-        role: "owner",
-      },
-      includeSampleData,
-    );
-    const state = JSON.parse(await this.getState(id)) as CellStateResponse;
-    if (result.installed.length > 0 || result.seeded > 0) {
-      this.broadcastCellStateMessage(id, state.schema, state.projection, {
-        type: "cell:sync",
-        schema: state.schema,
-        installedAppIds: state.installedAppIds,
-        installedApps: state.installedApps,
-        missingAppIds: state.missingAppIds,
-        accessMode: state.accessMode,
-        tokens: state.tokens,
-        projection: state.projection,
-        events: state.events,
-        chain: state.chain,
-        liveDrafts: state.liveDrafts,
-      });
-      this.emitMcpCellChanges(id, {
-        seq: state.projection.lastSeq,
-        headHash: state.chain.headHash,
-        schemaChanged: result.installed.length > 0,
-      });
-    }
-    return JSON.stringify({ ...result, state });
-  }
-
-  async installPack(
-    cellId: string,
-    packId: string,
-    actorAlias?: string,
-    actorId?: string,
-    includeSampleData = true,
-  ): Promise<{ ok: boolean; status: number; body: string }> {
-    const id = this.resolveCellId(cellId);
-    const engine = createCellEngine(id, this.store);
-    try {
-      const result = await installAppPack(
+    return this.runSerializedWrite(async () => {
+      const id = this.resolveCellId(cellId);
+      const engine = createCellEngine(id, this.store);
+      const result = await installDemoSuite(
         engine,
-        packId,
         {
           id: actorId?.trim() || SYSTEM_ACTOR.id,
           alias: sanitizeAlias(actorAlias ?? SYSTEM_ACTOR.alias),
@@ -2425,8 +2362,44 @@ export class SovereignCellDO extends DurableObject<Env> {
         this.broadcastCellStateMessage(id, state.schema, state.projection, {
           type: "cell:sync",
           schema: state.schema,
-          catalog: state.catalog,
-          packs: state.packs,
+          installedAppIds: state.installedAppIds,
+          installedApps: state.installedApps,
+          missingAppIds: state.missingAppIds,
+          accessMode: state.accessMode,
+          tokens: state.tokens,
+          projection: state.projection,
+          events: state.events,
+          chain: state.chain,
+          liveDrafts: state.liveDrafts,
+        });
+      }
+      return JSON.stringify({ ...result, state });
+    });
+  }
+
+  async installFamilySuite(
+    cellId: string,
+    actorAlias?: string,
+    actorId?: string,
+    includeSampleData = true,
+  ): Promise<string> {
+    return this.runSerializedWrite(async () => {
+      const id = this.resolveCellId(cellId);
+      const engine = createCellEngine(id, this.store);
+      const result = await installFamilySuite(
+        engine,
+        {
+          id: actorId?.trim() || SYSTEM_ACTOR.id,
+          alias: sanitizeAlias(actorAlias ?? SYSTEM_ACTOR.alias),
+          role: "owner",
+        },
+        includeSampleData,
+      );
+      const state = JSON.parse(await this.getState(id)) as CellStateResponse;
+      if (result.installed.length > 0 || result.seeded > 0) {
+        this.broadcastCellStateMessage(id, state.schema, state.projection, {
+          type: "cell:sync",
+          schema: state.schema,
           installedAppIds: state.installedAppIds,
           installedApps: state.installedApps,
           missingAppIds: state.missingAppIds,
@@ -2443,14 +2416,63 @@ export class SovereignCellDO extends DurableObject<Env> {
           schemaChanged: result.installed.length > 0,
         });
       }
-      return { ok: true, status: 200, body: JSON.stringify({ ...result, state }) };
-    } catch (err) {
-      return {
-        ok: false,
-        status: 404,
-        body: JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }),
-      };
-    }
+      return JSON.stringify({ ...result, state });
+    });
+  }
+
+  async installPack(
+    cellId: string,
+    packId: string,
+    actorAlias?: string,
+    actorId?: string,
+    includeSampleData = true,
+  ): Promise<{ ok: boolean; status: number; body: string }> {
+    return this.runSerializedWrite(async () => {
+      const id = this.resolveCellId(cellId);
+      const engine = createCellEngine(id, this.store);
+      try {
+        const result = await installAppPack(
+          engine,
+          packId,
+          {
+            id: actorId?.trim() || SYSTEM_ACTOR.id,
+            alias: sanitizeAlias(actorAlias ?? SYSTEM_ACTOR.alias),
+            role: "owner",
+          },
+          includeSampleData,
+        );
+        const state = JSON.parse(await this.getState(id)) as CellStateResponse;
+        if (result.installed.length > 0 || result.seeded > 0) {
+          this.broadcastCellStateMessage(id, state.schema, state.projection, {
+            type: "cell:sync",
+            schema: state.schema,
+            catalog: state.catalog,
+            packs: state.packs,
+            installedAppIds: state.installedAppIds,
+            installedApps: state.installedApps,
+            missingAppIds: state.missingAppIds,
+            accessMode: state.accessMode,
+            tokens: state.tokens,
+            projection: state.projection,
+            events: state.events,
+            chain: state.chain,
+            liveDrafts: state.liveDrafts,
+          });
+          this.emitMcpCellChanges(id, {
+            seq: state.projection.lastSeq,
+            headHash: state.chain.headHash,
+            schemaChanged: result.installed.length > 0,
+          });
+        }
+        return { ok: true, status: 200, body: JSON.stringify({ ...result, state }) };
+      } catch (err) {
+        return {
+          ok: false,
+          status: 404,
+          body: JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }),
+        };
+      }
+    });
   }
 
   async replayRegisters(cellId: string): Promise<string> {
@@ -2500,6 +2522,114 @@ export class SovereignCellDO extends DurableObject<Env> {
     const engine = createCellEngine(id, this.store);
     const bundle: CellExportBundle = await engine.exportBundle();
     return JSON.stringify(bundle, null, 2);
+  }
+
+  async getEvents(
+    cellId: string,
+    optsJson?: string,
+    lensJson?: string,
+  ): Promise<string> {
+    const id = this.resolveCellId(cellId);
+    let opts: { afterSeq?: number; beforeSeq?: number; limit?: number } = {};
+    if (optsJson) {
+      try {
+        opts = JSON.parse(optsJson) as typeof opts;
+      } catch {
+        opts = {};
+      }
+    }
+    let lens: ScopeLensSpec | undefined;
+    if (lensJson) {
+      try {
+        lens = JSON.parse(lensJson) as ScopeLensSpec;
+      } catch {
+        lens = undefined;
+      }
+    }
+
+    const page = this.store.getEventsPaginated(opts);
+    if (!lens || !hasDataRestrictionOnLens(lens)) {
+      return JSON.stringify({
+        ok: true,
+        cellId: id,
+        ...page,
+      });
+    }
+
+    const engine = createCellEngine(id, this.store);
+    const fullSchema = engine.schema;
+    const fullProj = engine.computeProjection();
+    const lensed = projectCellThroughLens({ schema: fullSchema, projection: fullProj, lens });
+    const filteredEvents = filterEventsThroughLens(page.events, {
+      fullSchema,
+      lensedSchema: lensed.schema,
+      lensedProjection: lensed.projection,
+      lens,
+    });
+    return JSON.stringify({
+      ok: true,
+      cellId: id,
+      events: filteredEvents,
+      hasMore: page.hasMore,
+      nextAfterSeq: page.nextAfterSeq,
+      totalCount: page.totalCount,
+    });
+  }
+
+  async importBundle(
+    cellId: string,
+    bodyText: string,
+  ): Promise<{ ok: boolean; status: number; body: string }> {
+    return this.runSerializedWrite(async () => {
+      const id = this.resolveCellId(cellId);
+      let bundle: CellExportBundle;
+      try {
+        bundle = JSON.parse(bodyText) as CellExportBundle;
+      } catch {
+        return {
+          ok: false,
+          status: 400,
+          body: JSON.stringify({ ok: false, error: "Invalid JSON bundle payload." }),
+        };
+      }
+      const engine = createCellEngine(id, this.store);
+      const res = await engine.importBundle(bundle);
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: 400,
+          body: JSON.stringify(res),
+        };
+      }
+      const state = JSON.parse(await this.getState(id)) as CellStateResponse;
+      if (res.importedCount > 0) {
+        this.broadcastCellStateMessage(id, state.schema, state.projection, {
+          type: "cell:sync",
+          schema: state.schema,
+          catalog: state.catalog,
+          packs: state.packs,
+          installedAppIds: state.installedAppIds,
+          installedApps: state.installedApps,
+          missingAppIds: state.missingAppIds,
+          accessMode: state.accessMode,
+          tokens: state.tokens,
+          projection: state.projection,
+          events: state.events,
+          chain: state.chain,
+          liveDrafts: state.liveDrafts,
+        });
+        this.emitMcpCellChanges(id, {
+          seq: state.projection.lastSeq,
+          headHash: state.chain.headHash,
+          schemaChanged: true,
+        });
+      }
+      return {
+        ok: true,
+        status: 200,
+        body: JSON.stringify({ ...res, state }),
+      };
+    });
   }
 
   async deleteCell(cellId: string): Promise<{ ok: boolean; status: number; body: string }> {
@@ -2854,6 +2984,7 @@ export class SovereignCellDO extends DurableObject<Env> {
     envelopeId: string,
     inputJson: string,
   ): Promise<{ ok: boolean; status: number; body: string }> {
+    return this.runSerializedWrite(async () => {
     const id = this.resolveCellId(cellId);
 
     let parsed: {
@@ -3212,6 +3343,7 @@ export class SovereignCellDO extends DurableObject<Env> {
         }),
       };
     }
+    });
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -3777,7 +3909,7 @@ export class SovereignCellDO extends DurableObject<Env> {
         };
       }
 
-      const history = this.recentOps.get(noteId) ?? [];
+      const history = (this.recentOps.get(noteId) ?? draft.recentOps ?? []).slice();
       for (const item of history) {
         if (item.rev > baseRev && item.field === field) {
           op = transformPatch(op, item.op, att.sessionId < (item.sessionId ?? ""));
@@ -3788,22 +3920,25 @@ export class SovereignCellDO extends DurableObject<Env> {
       const rawNextText = applyTextPatch(draft[field], op);
       const nextText = rawNextText.slice(0, maxLen);
       const updatedAt = new Date().toISOString();
-      const nextDraft: LiveDraftRecord = {
-        noteId,
-        alias: field === "alias" ? nextText : draft.alias,
-        content: field === "content" ? nextText : draft.content,
-        rev: draft.rev + 1,
-        updatedBy: att.alias,
-        updatedAt,
-      };
+      const nextRev = draft.rev + 1;
 
-      this.store.upsertLiveDraft(nextDraft);
-
-      history.push({ rev: nextDraft.rev, field, op, sessionId: att.sessionId });
+      history.push({ rev: nextRev, field, op, sessionId: att.sessionId });
       if (history.length > MAX_RECENT_OPS) {
         history.splice(0, history.length - MAX_RECENT_OPS);
       }
       this.recentOps.set(noteId, history);
+
+      const nextDraft: LiveDraftRecord = {
+        noteId,
+        alias: field === "alias" ? nextText : draft.alias,
+        content: field === "content" ? nextText : draft.content,
+        rev: nextRev,
+        updatedBy: att.alias,
+        updatedAt,
+        recentOps: history,
+      };
+
+      this.store.upsertLiveDraft(nextDraft);
 
       const rawCaret = (msg.caret ?? null) as Record<string, unknown> | null;
       const caret = rawCaret

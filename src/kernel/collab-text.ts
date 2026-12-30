@@ -9,6 +9,13 @@ export interface TextPatchOp {
   ins: string;
 }
 
+export interface LiveDraftOpEntry {
+  rev: number;
+  field: "alias" | "content";
+  op: TextPatchOp;
+  sessionId?: string;
+}
+
 export interface LiveDraftRecord {
   noteId: string;
   alias: string;
@@ -16,6 +23,7 @@ export interface LiveDraftRecord {
   rev: number;
   updatedBy: string;
   updatedAt: string;
+  recentOps?: LiveDraftOpEntry[];
 }
 
 export function computeTextPatch(prev: string, next: string): TextPatchOp | null {
