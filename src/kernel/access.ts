@@ -25,7 +25,7 @@ import {
 } from "./lens";
 
 export type AccessScope = "read" | "write" | "admin";
-export type CellAccessMode = "open" | "token-required";
+export type CellAccessMode = "open" | "public-read" | "token-required";
 
 export const MAX_GRANT_DELEGATION_HOPS = 4;
 
@@ -766,6 +766,37 @@ export async function evaluateAccess(input: {
       },
       okResult,
     );
+  }
+
+  if (input.accessMode === "public-read") {
+    if (input.requiredScope === "read") {
+      const okResult: AccessCheckResult = {
+        ok: true,
+        authenticated: false,
+        scopes: ["read"],
+      };
+      return runConstraintHooks(
+        input.constraintHooks,
+        {
+          authKind: "open",
+          accessMode: input.accessMode,
+          requiredScope: input.requiredScope,
+          intentId: input.intentId,
+          cellId: input.cellId,
+          scopes: okResult.scopes,
+          nowIso,
+          attributes: input.attributes,
+        },
+        okResult,
+      );
+    }
+    return {
+      ok: false,
+      status: 401,
+      code: "token_required",
+      error: `Access token required for "${input.requiredScope}" scope on this public-read workspace.`,
+      scopes: ["read"],
+    };
   }
 
   return {

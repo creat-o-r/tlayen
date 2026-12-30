@@ -10,8 +10,32 @@ import type { EventCausality, StoredEvent } from "./storage";
 
 export type LensAccessScope = "read" | "write" | "admin";
 
+export type WherePrimitive = string | number | boolean;
+
+export interface WhereOp {
+  eq?: WherePrimitive;
+  ne?: WherePrimitive;
+  in?: readonly WherePrimitive[];
+  gt?: number | string;
+  gte?: number | string;
+  lt?: number | string;
+  lte?: number | string;
+  exists?: boolean;
+}
+
+export type WhereClause = readonly WherePrimitive[] | WhereOp;
+
+export type MountSliceMode = "full" | "window" | "projection-only" | "register-only";
+
+export interface LensTimeWindow {
+  sinceDate?: string;
+  untilDate?: string;
+  maxEvents?: number;
+}
+
 export interface ScopeLensSpec {
   origin?: string;
+  mode?: MountSliceMode;
   cells?: readonly string[];
   peers?: readonly string[];
   entities?: readonly string[];
@@ -19,7 +43,12 @@ export interface ScopeLensSpec {
   registers?: readonly string[];
   intents?: readonly string[];
   scopeRefs?: readonly string[];
-  where?: Readonly<Record<string, readonly (string | number | boolean)[]>>;
+  /** Per-entity field allowlists (supports "*" wildcard key). */
+  fields?: Readonly<Record<string, readonly string[]>>;
+  /** Per-entity field denylists (supports "*" wildcard key). */
+  excludeFields?: Readonly<Record<string, readonly string[]>>;
+  where?: Readonly<Record<string, WhereClause>>;
+  window?: LensTimeWindow;
   maxHops?: number;
 }
 
@@ -182,6 +211,108 @@ export function intersectScopePatterns(
   return result.size > 0 ? Array.from(result) : [EMPTY_SENTINEL];
 }
 
+const SLICE_MODE_RANK: Record<MountSliceMode, number> = {
+  full: 0,
+  window: 1,
+  "projection-only": 2,
+  "register-only": 3,
+};
+
+function moreRestrictiveMode(a?: MountSliceMode, b?: MountSliceMode): MountSliceMode | undefined {
+  if (!a && !b) return undefined;
+  if (!a) return b;
+  if (!b) return a;
+  return SLICE_MODE_RANK[a] >= SLICE_MODE_RANK[b] ? a : b;
+}
+
+function lessRestrictiveMode(a?: MountSliceMode, b?: MountSliceMode): MountSliceMode | undefined {
+  if (!a || !b) return undefined;
+  return SLICE_MODE_RANK[a] <= SLICE_MODE_RANK[b] ? a : b;
+}
+
+function cloneWhereClause(clause: WhereClause): WhereClause {
+  if (Array.isArray(clause)) return [...clause];
+  const op = clause as WhereOp;
+  return {
+    ...(op.eq !== undefined ? { eq: op.eq } : {}),
+    ...(op.ne !== undefined ? { ne: op.ne } : {}),
+    ...(op.in !== undefined ? { in: [...op.in] } : {}),
+    ...(op.gt !== undefined ? { gt: op.gt } : {}),
+    ...(op.gte !== undefined ? { gte: op.gte } : {}),
+    ...(op.lt !== undefined ? { lt: op.lt } : {}),
+    ...(op.lte !== undefined ? { lte: op.lte } : {}),
+    ...(op.exists !== undefined ? { exists: op.exists } : {}),
+  };
+}
+
+function toWhereOp(clause: WhereClause): WhereOp {
+  if (Array.isArray(clause)) return { in: [...clause] };
+  return cloneWhereClause(clause) as WhereOp;
+}
+
+function intersectWhereClauses(parent: WhereClause, child: WhereClause): WhereClause {
+  if (Array.isArray(parent) && Array.isArray(child)) {
+    const pSet = new Set(parent);
+    return child.filter((v) => pSet.has(v));
+  }
+  const p = toWhereOp(parent);
+  const c = toWhereOp(child);
+  const out: WhereOp = {};
+
+  if (p.eq !== undefined && c.eq !== undefined) {
+    if (p.eq !== c.eq) return { in: [] };
+    out.eq = p.eq;
+  } else if (p.eq !== undefined) {
+    out.eq = p.eq;
+  } else if (c.eq !== undefined) {
+    out.eq = c.eq;
+  }
+
+  if (p.in !== undefined && c.in !== undefined) {
+    const pSet = new Set(p.in);
+    out.in = c.in.filter((v) => pSet.has(v));
+  } else if (p.in !== undefined) {
+    out.in = [...p.in];
+  } else if (c.in !== undefined) {
+    out.in = [...c.in];
+  }
+
+  if (out.eq !== undefined && out.in !== undefined) {
+    if (!out.in.includes(out.eq)) return { in: [] };
+  }
+
+  if (p.ne !== undefined) out.ne = p.ne;
+  if (c.ne !== undefined) out.ne = c.ne;
+  if (out.eq !== undefined && (out.eq === p.ne || out.eq === c.ne)) return { in: [] };
+
+  if (p.gt !== undefined && c.gt !== undefined) out.gt = p.gt > c.gt ? p.gt : c.gt;
+  else if (p.gt !== undefined) out.gt = p.gt;
+  else if (c.gt !== undefined) out.gt = c.gt;
+
+  if (p.gte !== undefined && c.gte !== undefined) out.gte = p.gte > c.gte ? p.gte : c.gte;
+  else if (p.gte !== undefined) out.gte = p.gte;
+  else if (c.gte !== undefined) out.gte = c.gte;
+
+  if (p.lt !== undefined && c.lt !== undefined) out.lt = p.lt < c.lt ? p.lt : c.lt;
+  else if (p.lt !== undefined) out.lt = p.lt;
+  else if (c.lt !== undefined) out.lt = c.lt;
+
+  if (p.lte !== undefined && c.lte !== undefined) out.lte = p.lte < c.lte ? p.lte : c.lte;
+  else if (p.lte !== undefined) out.lte = p.lte;
+  else if (c.lte !== undefined) out.lte = c.lte;
+
+  if (p.exists !== undefined && c.exists !== undefined) {
+    if (p.exists !== c.exists) return { in: [] };
+    out.exists = p.exists;
+  } else if (p.exists !== undefined) {
+    out.exists = p.exists;
+  } else if (c.exists !== undefined) {
+    out.exists = c.exists;
+  }
+
+  return out;
+}
+
 export function narrowScopeLens(
   parent?: ScopeLensSpec,
   child?: ScopeLensSpec,
@@ -193,6 +324,9 @@ export function narrowScopeLens(
   const out: ScopeLensSpec = {};
   const origin = child.origin ?? parent.origin;
   if (origin) out.origin = origin;
+
+  const mode = moreRestrictiveMode(parent.mode, child.mode);
+  if (mode) out.mode = mode;
 
   const cells = intersectCellScopePatterns(parent.cells, child.cells);
   if (cells !== undefined) out.cells = cells;
@@ -224,8 +358,48 @@ export function narrowScopeLens(
     }
   }
 
+  if (parent.fields || child.fields) {
+    const mergedFields: Record<string, string[]> = {};
+    const keys = new Set([
+      ...Object.keys(parent.fields ?? {}),
+      ...Object.keys(child.fields ?? {}),
+    ]);
+    for (const k of keys) {
+      const pv = cleanStringList(parent.fields?.[k]);
+      const cv = cleanStringList(child.fields?.[k]);
+      if (pv && cv) {
+        const pSet = new Set(pv);
+        const inter = cv.filter((f) => pSet.has(f));
+        mergedFields[k] = inter.length > 0 ? inter : [EMPTY_SENTINEL];
+      } else if (pv) {
+        mergedFields[k] = pv;
+      } else if (cv) {
+        mergedFields[k] = cv;
+      }
+    }
+    out.fields = mergedFields;
+  }
+
+  if (parent.excludeFields || child.excludeFields) {
+    const mergedExclude: Record<string, string[]> = {};
+    const keys = new Set([
+      ...Object.keys(parent.excludeFields ?? {}),
+      ...Object.keys(child.excludeFields ?? {}),
+    ]);
+    for (const k of keys) {
+      const combined = Array.from(
+        new Set([
+          ...(cleanStringList(parent.excludeFields?.[k]) ?? []),
+          ...(cleanStringList(child.excludeFields?.[k]) ?? []),
+        ]),
+      );
+      if (combined.length > 0) mergedExclude[k] = combined;
+    }
+    if (Object.keys(mergedExclude).length > 0) out.excludeFields = mergedExclude;
+  }
+
   if (parent.where || child.where) {
-    const mergedWhere: Record<string, Array<string | number | boolean>> = {};
+    const mergedWhere: Record<string, WhereClause> = {};
     const keys = new Set([
       ...Object.keys(parent.where ?? {}),
       ...Object.keys(child.where ?? {}),
@@ -234,15 +408,39 @@ export function narrowScopeLens(
       const pv = parent.where?.[k];
       const cv = child.where?.[k];
       if (pv && cv) {
-        const pSet = new Set(pv);
-        mergedWhere[k] = cv.filter((v) => pSet.has(v));
+        mergedWhere[k] = intersectWhereClauses(pv, cv);
       } else if (pv) {
-        mergedWhere[k] = [...pv];
+        mergedWhere[k] = cloneWhereClause(pv);
       } else if (cv) {
-        mergedWhere[k] = [...cv];
+        mergedWhere[k] = cloneWhereClause(cv);
       }
     }
     out.where = mergedWhere;
+  }
+
+  if (parent.window || child.window) {
+    const w: LensTimeWindow = {};
+    const pSince = parent.window?.sinceDate;
+    const cSince = child.window?.sinceDate;
+    if (pSince && cSince) w.sinceDate = pSince > cSince ? pSince : cSince;
+    else if (pSince) w.sinceDate = pSince;
+    else if (cSince) w.sinceDate = cSince;
+
+    const pUntil = parent.window?.untilDate;
+    const cUntil = child.window?.untilDate;
+    if (pUntil && cUntil) w.untilDate = pUntil < cUntil ? pUntil : cUntil;
+    else if (pUntil) w.untilDate = pUntil;
+    else if (cUntil) w.untilDate = cUntil;
+
+    const pMax = parent.window?.maxEvents;
+    const cMax = child.window?.maxEvents;
+    if (typeof pMax === "number" && typeof cMax === "number") w.maxEvents = Math.min(pMax, cMax);
+    else if (typeof pMax === "number") w.maxEvents = pMax;
+    else if (typeof cMax === "number") w.maxEvents = cMax;
+
+    if (w.sinceDate !== undefined || w.untilDate !== undefined || w.maxEvents !== undefined) {
+      out.window = w;
+    }
   }
 
   if (typeof parent.maxHops === "number" && typeof child.maxHops === "number") {
@@ -260,6 +458,9 @@ export function unionScopeLenses(a: ScopeLensSpec, b: ScopeLensSpec): ScopeLensS
   const out: ScopeLensSpec = {};
   const origin = a.origin && b.origin ? `${a.origin}+${b.origin}` : a.origin ?? b.origin;
   if (origin) out.origin = origin;
+
+  const mode = lessRestrictiveMode(a.mode, b.mode);
+  if (mode) out.mode = mode;
 
   const unionList = (x?: readonly string[], y?: readonly string[]) => {
     if (x === undefined || y === undefined) return undefined;
@@ -281,11 +482,37 @@ export function unionScopeLenses(a: ScopeLensSpec, b: ScopeLensSpec): ScopeLensS
   const scopeRefs = unionList(a.scopeRefs, b.scopeRefs);
   if (scopeRefs !== undefined) out.scopeRefs = scopeRefs;
 
+  if (a.fields && b.fields) {
+    const mergedFields: Record<string, string[]> = {};
+    for (const k of Object.keys(a.fields)) {
+      if (k in b.fields) {
+        mergedFields[k] = Array.from(
+          new Set([...a.fields[k], ...b.fields[k]].filter((s) => s !== EMPTY_SENTINEL)),
+        );
+      }
+    }
+    if (Object.keys(mergedFields).length > 0) out.fields = mergedFields;
+  }
+
+  if (a.excludeFields && b.excludeFields) {
+    const mergedExclude: Record<string, string[]> = {};
+    for (const k of Object.keys(a.excludeFields)) {
+      if (k in b.excludeFields) {
+        const bSet = new Set(b.excludeFields[k]);
+        const inter = a.excludeFields[k].filter((f) => bSet.has(f));
+        if (inter.length > 0) mergedExclude[k] = inter;
+      }
+    }
+    if (Object.keys(mergedExclude).length > 0) out.excludeFields = mergedExclude;
+  }
+
   if (a.where && b.where) {
-    const mergedWhere: Record<string, Array<string | number | boolean>> = {};
+    const mergedWhere: Record<string, WhereClause> = {};
     for (const k of Object.keys(a.where)) {
-      if (k in b.where) {
-        mergedWhere[k] = Array.from(new Set([...a.where[k], ...b.where[k]]));
+      if (k in b.where && Array.isArray(a.where[k]) && Array.isArray(b.where[k])) {
+        mergedWhere[k] = Array.from(
+          new Set([...(a.where[k] as readonly WherePrimitive[]), ...(b.where[k] as readonly WherePrimitive[])]),
+        );
       }
     }
     if (Object.keys(mergedWhere).length > 0) out.where = mergedWhere;
@@ -301,6 +528,7 @@ export function cloneScopeLens(lens?: ScopeLensSpec): ScopeLensSpec | undefined 
   if (!lens) return undefined;
   const out: ScopeLensSpec = {};
   if (lens.origin) out.origin = lens.origin;
+  if (lens.mode) out.mode = lens.mode;
   if (lens.cells !== undefined) out.cells = [...lens.cells];
   if (lens.peers !== undefined) out.peers = [...lens.peers];
   if (lens.entities !== undefined) out.entities = [...lens.entities];
@@ -308,12 +536,33 @@ export function cloneScopeLens(lens?: ScopeLensSpec): ScopeLensSpec | undefined 
   if (lens.registers !== undefined) out.registers = [...lens.registers];
   if (lens.intents !== undefined) out.intents = [...lens.intents];
   if (lens.scopeRefs !== undefined) out.scopeRefs = [...lens.scopeRefs];
+  if (lens.fields) {
+    const f: Record<string, string[]> = {};
+    for (const [k, v] of Object.entries(lens.fields)) {
+      f[k] = [...v];
+    }
+    out.fields = f;
+  }
+  if (lens.excludeFields) {
+    const ef: Record<string, string[]> = {};
+    for (const [k, v] of Object.entries(lens.excludeFields)) {
+      ef[k] = [...v];
+    }
+    out.excludeFields = ef;
+  }
   if (lens.where) {
-    const w: Record<string, Array<string | number | boolean>> = {};
+    const w: Record<string, WhereClause> = {};
     for (const [k, v] of Object.entries(lens.where)) {
-      w[k] = [...v];
+      w[k] = cloneWhereClause(v);
     }
     out.where = w;
+  }
+  if (lens.window) {
+    out.window = {
+      ...(lens.window.sinceDate ? { sinceDate: lens.window.sinceDate } : {}),
+      ...(lens.window.untilDate ? { untilDate: lens.window.untilDate } : {}),
+      ...(typeof lens.window.maxEvents === "number" ? { maxEvents: lens.window.maxEvents } : {}),
+    };
   }
   if (typeof lens.maxHops === "number") out.maxHops = lens.maxHops;
   return out;
@@ -336,15 +585,50 @@ function recordMatchesScopeRefs(rec: EntityRecord, refSet: ReadonlySet<string>):
 export function hasDataRestrictionOnLens(lens?: ScopeLensSpec): boolean {
   return Boolean(
     lens &&
-      (lens.cells !== undefined ||
+      ((lens.mode !== undefined && lens.mode !== "full") ||
+        lens.cells !== undefined ||
         lens.peers !== undefined ||
         lens.entities !== undefined ||
         lens.withTraits !== undefined ||
         lens.registers !== undefined ||
         lens.intents !== undefined ||
         lens.scopeRefs !== undefined ||
-        lens.where !== undefined),
+        lens.fields !== undefined ||
+        lens.excludeFields !== undefined ||
+        lens.where !== undefined ||
+        lens.window !== undefined),
   );
+}
+
+function resolveEntityFieldFilter(
+  entityId: string | undefined,
+  lens?: ScopeLensSpec,
+): { allow: ReadonlySet<string> | null; deny: ReadonlySet<string> } {
+  const allowRaw =
+    entityId && lens?.fields?.[entityId] !== undefined
+      ? lens.fields[entityId]
+      : lens?.fields?.["*"];
+  const allow = allowRaw !== undefined ? new Set(allowRaw) : null;
+  const deny = new Set<string>([
+    ...(lens?.excludeFields?.["*"] ?? []),
+    ...(entityId ? lens?.excludeFields?.[entityId] ?? [] : []),
+  ]);
+  return { allow, deny };
+}
+
+function redactObjectFields(
+  obj: Record<string, unknown>,
+  allow: ReadonlySet<string> | null,
+  deny: ReadonlySet<string>,
+): Record<string, unknown> {
+  if (!allow && deny.size === 0) return obj;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (allow && !allow.has(k)) continue;
+    if (deny.has(k)) continue;
+    out[k] = v;
+  }
+  return out;
 }
 
 export function filterEventsThroughLens(
@@ -358,14 +642,22 @@ export function filterEventsThroughLens(
 ): StoredEvent[] {
   if (!hasDataRestrictionOnLens(input.lens)) return [...events];
   const { fullSchema, lensedSchema, lensedProjection, lens } = input;
+  // Projection-only and register-only slices NEVER expose raw event log entries.
+  if (lens?.mode === "projection-only" || lens?.mode === "register-only") {
+    return [];
+  }
   const hasRecordFilter = lens?.scopeRefs !== undefined || lens?.where !== undefined;
+  const hasFieldRedaction = lens?.fields !== undefined || lens?.excludeFields !== undefined;
   const visibleAppIds = new Set<string>([
     ...Object.values(lensedSchema.entities).map((e) => e.appId),
     ...Object.values(lensedSchema.registers).map((r) => r.appId),
     ...Object.values(lensedSchema.intents).map((i) => i.appId),
   ]);
 
-  return events.filter((ev) => {
+  let filtered = events.filter((ev) => {
+    if (lens?.window?.sinceDate && ev.effectiveDate < lens.window.sinceDate) return false;
+    if (lens?.window?.untilDate && ev.effectiveDate > lens.window.untilDate) return false;
+
     if (ev.appId === "kernel") {
       return (
         lens?.entities === undefined &&
@@ -393,6 +685,25 @@ export function filterEventsThroughLens(
     }
     return visibleAppIds.has(ev.appId);
   });
+
+  if (typeof lens?.window?.maxEvents === "number") {
+    const cap = Math.max(0, Math.floor(lens.window.maxEvents));
+    filtered = cap === 0 ? [] : filtered.slice(-cap);
+  }
+
+  if (hasFieldRedaction) {
+    filtered = filtered.map((ev) => {
+      const targetEntityId = fullSchema.intents[ev.intentId]?.targetEntityId;
+      const { allow, deny } = resolveEntityFieldFilter(targetEntityId, lens);
+      if (!allow && deny.size === 0) return ev;
+      return {
+        ...ev,
+        payload: redactObjectFields(ev.payload ?? {}, allow, deny),
+      };
+    });
+  }
+
+  return filtered;
 }
 
 export interface LensableEnvelopeLike {
@@ -703,13 +1014,39 @@ export function mergeFederatedCellViews(input: {
   };
 }
 
+function valueMatchesWhereClause(value: unknown, clause: WhereClause): boolean {
+  if (Array.isArray(clause)) {
+    return clause.includes(value as WherePrimitive);
+  }
+  const op = clause as WhereOp;
+  if (op.exists !== undefined) {
+    const present = value !== undefined && value !== null && value !== "";
+    if (present !== op.exists) return false;
+  }
+  if (op.eq !== undefined && value !== op.eq) return false;
+  if (op.ne !== undefined && value === op.ne) return false;
+  if (op.in !== undefined && !op.in.includes(value as WherePrimitive)) return false;
+  if (op.gt !== undefined && !(typeof value === typeof op.gt && (value as number | string) > op.gt)) {
+    return false;
+  }
+  if (op.gte !== undefined && !(typeof value === typeof op.gte && (value as number | string) >= op.gte)) {
+    return false;
+  }
+  if (op.lt !== undefined && !(typeof value === typeof op.lt && (value as number | string) < op.lt)) {
+    return false;
+  }
+  if (op.lte !== undefined && !(typeof value === typeof op.lte && (value as number | string) <= op.lte)) {
+    return false;
+  }
+  return true;
+}
+
 function recordMatchesWhere(
   rec: EntityRecord,
-  where: Readonly<Record<string, readonly (string | number | boolean)[]>>,
+  where: Readonly<Record<string, WhereClause>>,
 ): boolean {
-  for (const [field, allowed] of Object.entries(where)) {
-    const value = rec.data?.[field];
-    if (!allowed.includes(value as string | number | boolean)) {
+  for (const [field, clause] of Object.entries(where)) {
+    if (!valueMatchesWhereClause(rec.data?.[field], clause)) {
       return false;
     }
   }
@@ -724,29 +1061,45 @@ export function projectCellThroughLens(input: {
   allowedIntents?: readonly string[];
 }): { schema: CompiledCellSchema; projection: CellProjection } {
   const { schema, projection, lens, scopes, allowedIntents } = input;
-  const hasEntityFilter = lens?.entities !== undefined || lens?.withTraits !== undefined;
+  const isRegisterOnly = lens?.mode === "register-only";
+  const hasEntityFilter = isRegisterOnly || lens?.entities !== undefined || lens?.withTraits !== undefined;
   const hasRegisterFilter = lens?.registers !== undefined;
   const hasIntentFilter =
     lens?.intents !== undefined ||
     scopes !== undefined ||
     (Array.isArray(allowedIntents) && allowedIntents.length > 0);
-  const hasRecordFilter = lens?.scopeRefs !== undefined || lens?.where !== undefined;
+  const hasRecordFilter =
+    lens?.scopeRefs !== undefined ||
+    lens?.where !== undefined ||
+    lens?.window?.sinceDate !== undefined ||
+    lens?.window?.untilDate !== undefined;
+  const hasFieldRedaction = lens?.fields !== undefined || lens?.excludeFields !== undefined;
 
-  if (!hasEntityFilter && !hasRegisterFilter && !hasIntentFilter && !hasRecordFilter) {
+  if (!hasEntityFilter && !hasRegisterFilter && !hasIntentFilter && !hasRecordFilter && !hasFieldRedaction) {
     return { schema, projection };
   }
 
   const nextEntitiesSchema: CompiledCellSchema["entities"] = {};
-  for (const [eid, def] of Object.entries(schema.entities)) {
-    const matchName =
-      lens?.entities === undefined ? true : matchesScopePattern(lens.entities, eid);
-    const matchTrait =
-      lens?.withTraits === undefined
-        ? true
-        : def.traits.some((t) => matchesScopePattern(lens.withTraits, t)) ||
-          def.appliedTraits.some((t) => matchesScopePattern(lens.withTraits, t.traitId));
-    if (matchName && matchTrait) {
-      nextEntitiesSchema[eid] = def;
+  if (!isRegisterOnly) {
+    for (const [eid, def] of Object.entries(schema.entities)) {
+      const matchName =
+        lens?.entities === undefined ? true : matchesScopePattern(lens.entities, eid);
+      const matchTrait =
+        lens?.withTraits === undefined
+          ? true
+          : def.traits.some((t) => matchesScopePattern(lens.withTraits, t)) ||
+            def.appliedTraits.some((t) => matchesScopePattern(lens.withTraits, t.traitId));
+      if (matchName && matchTrait) {
+        if (hasFieldRedaction) {
+          const { allow, deny } = resolveEntityFieldFilter(eid, lens);
+          const isAllowedField = (name: string) => (!allow || allow.has(name)) && !deny.has(name);
+          const visibleFields = def.fields.filter((f) => isAllowedField(f.name));
+          const visibleAllFields = (def.allFields ?? []).filter((f) => isAllowedField(f.name));
+          nextEntitiesSchema[eid] = { ...def, fields: visibleFields, allFields: visibleAllFields };
+        } else {
+          nextEntitiesSchema[eid] = def;
+        }
+      }
     }
   }
 
@@ -783,26 +1136,45 @@ export function projectCellThroughLens(input: {
       ? new Set(lens.scopeRefs.map((r) => r.trim().toLowerCase()))
       : null;
 
-  for (const eid of Object.keys(nextEntitiesSchema)) {
-    const bucket = projection.entities[eid] ?? {};
-    if (!hasRecordFilter) {
-      nextEntitiesProj[eid] = bucket;
-      continue;
+  if (!isRegisterOnly) {
+    for (const eid of Object.keys(nextEntitiesSchema)) {
+      const bucket = projection.entities[eid] ?? {};
+      const { allow, deny } = hasFieldRedaction
+        ? resolveEntityFieldFilter(eid, lens)
+        : { allow: null, deny: new Set<string>() };
+      const needsRedact = Boolean(allow) || deny.size > 0;
+
+      if (!hasRecordFilter && !needsRedact) {
+        nextEntitiesProj[eid] = bucket;
+        continue;
+      }
+      const filtered: Record<string, EntityRecord> = {};
+      for (const [rid, rec] of Object.entries(bucket)) {
+        if (refSet && !recordMatchesScopeRefs(rec, refSet)) continue;
+        if (lens?.where && !recordMatchesWhere(rec, lens.where)) continue;
+        if (lens?.window?.sinceDate && rec.updatedAt.slice(0, 10) < lens.window.sinceDate) continue;
+        if (lens?.window?.untilDate && rec.updatedAt.slice(0, 10) > lens.window.untilDate) continue;
+        filtered[rid] = needsRedact
+          ? { ...rec, data: redactObjectFields(rec.data ?? {}, allow, deny) }
+          : rec;
+      }
+      nextEntitiesProj[eid] = filtered;
     }
-    const filtered: Record<string, EntityRecord> = {};
-    for (const [rid, rec] of Object.entries(bucket)) {
-      if (refSet && !recordMatchesScopeRefs(rec, refSet)) continue;
-      if (lens?.where && !recordMatchesWhere(rec, lens.where)) continue;
-      filtered[rid] = rec;
-    }
-    nextEntitiesProj[eid] = filtered;
   }
 
   const nextRegistersProj: CellProjection["registers"] = {};
   const nextRegisterHistory: CellProjection["registerHistory"] = {};
   for (const rid of Object.keys(nextRegistersSchema)) {
     nextRegistersProj[rid] = projection.registers[rid] ?? [];
-    nextRegisterHistory[rid] = projection.registerHistory[rid] ?? [];
+    const hist = projection.registerHistory[rid] ?? [];
+    nextRegisterHistory[rid] =
+      lens?.window?.sinceDate || lens?.window?.untilDate
+        ? hist.filter((entry) => {
+            if (lens.window?.sinceDate && entry.effectiveDate < lens.window.sinceDate) return false;
+            if (lens.window?.untilDate && entry.effectiveDate > lens.window.untilDate) return false;
+            return true;
+          })
+        : hist;
   }
 
   return {
@@ -855,7 +1227,14 @@ export function checkIntentAgainstLens(
 
   const intentDef = schema.intents[input.intentId];
   const targetEid = intentDef?.targetEntityId;
-  if (targetEid && (lens.entities !== undefined || lens.withTraits !== undefined)) {
+  if (targetEid && (lens.mode === "register-only" || lens.entities !== undefined || lens.withTraits !== undefined)) {
+    if (lens.mode === "register-only") {
+      return {
+        ok: false,
+        message: `Scope lens in "register-only" mode does not permit entity intent "${input.intentId}".`,
+        issues: { entityId: `Entity "${targetEid}" is not accessible in register-only mode.` },
+      };
+    }
     const entDef = schema.entities[targetEid];
     if (entDef) {
       const matchName =
@@ -905,14 +1284,18 @@ export function checkIntentAgainstLens(
   }
 
   if (lens.where) {
-    for (const [field, allowed] of Object.entries(lens.where)) {
+    for (const [field, clause] of Object.entries(lens.where)) {
       if (Object.prototype.hasOwnProperty.call(input.payload ?? {}, field)) {
         const val = input.payload[field];
-        if (!allowed.includes(val as string | number | boolean)) {
+        if (!valueMatchesWhereClause(val, clause)) {
           return {
             ok: false,
             message: `Field "${field}" value is outside the active Scope Lens policy.`,
-            issues: { [field]: `Value must be one of [${allowed.join(", ")}].` },
+            issues: {
+              [field]: Array.isArray(clause)
+                ? `Value must be one of [${clause.join(", ")}].`
+                : `Value failed Scope Lens constraint on "${field}".`,
+            },
           };
         }
       }

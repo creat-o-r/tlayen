@@ -1657,7 +1657,7 @@ export class SovereignCellDO extends DurableObject<Env> {
       };
     }
 
-    if (accessMode === "token-required" && target.scopes.includes("admin")) {
+    if (accessMode !== "open" && target.scopes.includes("admin")) {
       const otherActiveAdmins = tokens.filter(
         (t) => t.id !== tokenId && t.revokedAt === null && t.scopes.includes("admin"),
       );
@@ -1712,16 +1712,19 @@ export class SovereignCellDO extends DurableObject<Env> {
 
   async setAccessMode(cellId: string, modeRaw: string): Promise<{ ok: boolean; status: number; body: string }> {
     const id = this.resolveCellId(cellId);
-    if (modeRaw !== "open" && modeRaw !== "token-required") {
+    if (modeRaw !== "open" && modeRaw !== "public-read" && modeRaw !== "token-required") {
       return {
         ok: false,
         status: 400,
-        body: JSON.stringify({ ok: false, error: 'Access mode must be "open" or "token-required".' }),
+        body: JSON.stringify({
+          ok: false,
+          error: 'Access mode must be "open", "public-read", or "token-required".',
+        }),
       };
     }
     const mode: CellAccessMode = modeRaw;
 
-    if (mode === "token-required") {
+    if (mode !== "open") {
       const activeAdmins = this.store
         .listAccessTokens()
         .filter((t) => t.revokedAt === null && t.scopes.includes("admin"));
@@ -1894,7 +1897,7 @@ export class SovereignCellDO extends DurableObject<Env> {
     const id = this.resolveCellId(cellId);
     const engine = createCellEngine(id, this.store);
     const accessMode = this.store.getAccessMode();
-    const lockedWorkspaceNonAdmin = accessMode === "token-required" && !input.callerIsAdmin;
+    const lockedWorkspaceNonAdmin = accessMode !== "open" && !input.callerIsAdmin;
 
     const actor: Principal = {
       id: input.actor?.id?.trim() || `peer:${crypto.randomUUID()}`,
@@ -2109,7 +2112,7 @@ export class SovereignCellDO extends DurableObject<Env> {
       return { ok: false, status: 400, body: JSON.stringify({ ok: false, error: "Invalid JSON body." }) };
     }
     const engine = createCellEngine(id, this.store);
-    const lockedWorkspaceNonAdmin = this.store.getAccessMode() === "token-required" && !parsed.callerIsAdmin;
+    const lockedWorkspaceNonAdmin = this.store.getAccessMode() !== "open" && !parsed.callerIsAdmin;
     const actor: Principal = {
       id: parsed.actor?.id?.trim() || `peer:dry-run`,
       alias: sanitizeAlias(parsed.actor?.alias ?? "@dry-run"),
@@ -2187,7 +2190,7 @@ export class SovereignCellDO extends DurableObject<Env> {
         allowedIntents: caller.allowedIntents,
         lens: caller.lens,
         actor,
-        lockedWorkspaceNonAdmin: this.store.getAccessMode() === "token-required" && !isAdmin,
+        lockedWorkspaceNonAdmin: this.store.getAccessMode() !== "open" && !isAdmin,
       },
       {
         dispatchIntent: async (req) =>

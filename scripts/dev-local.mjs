@@ -708,8 +708,11 @@ export async function createLocalDevServer({ port = Number(process.env.PORT || 8
           if (!auth.ok) return sendJson(res, auth.status || 401, { ok: false, error: auth.error });
           const body = JSON.parse((await readBody(req)).trim() || "{}");
           const mode = String(body.accessMode ?? body.mode ?? "");
-          if (mode !== "open" && mode !== "token-required") {
-            return sendJson(res, 400, { ok: false, error: 'accessMode must be "open" or "token-required".' });
+          if (mode !== "open" && mode !== "public-read" && mode !== "token-required") {
+            return sendJson(res, 400, {
+              ok: false,
+              error: 'accessMode must be "open", "public-read", or "token-required".',
+            });
           }
           cell.accessMode = mode;
           return sendJson(res, 200, {
@@ -803,7 +806,7 @@ export async function createLocalDevServer({ port = Number(process.env.PORT || 8
                 alias: auth.principalAlias || "@mcp",
                 role: isAdmin ? "owner" : "member",
               },
-              lockedWorkspaceNonAdmin: cell.accessMode === "token-required" && !isAdmin,
+              lockedWorkspaceNonAdmin: cell.accessMode !== "open" && !isAdmin,
             },
             {
               dispatchIntent: async (dispatchReq) => {

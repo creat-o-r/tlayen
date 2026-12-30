@@ -870,7 +870,9 @@ export class SqliteFactLogStore implements FactLogStore, ShredKeyStore {
   }
 
   getAccessMode(): CellAccessMode {
-    return this.getMeta("accessMode") === "token-required" ? "token-required" : "open";
+    const raw = this.getMeta("accessMode");
+    if (raw === "token-required" || raw === "public-read") return raw;
+    return "open";
   }
 
   setAccessMode(mode: CellAccessMode): void {
