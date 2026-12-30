@@ -171,4 +171,11 @@ export function createBunHostServer(opts?: {
 if (import.meta.main) {
   const srv = createBunHostServer();
   console.log(`Bun Sovereign Cell host listening at http://${process.env.HOST || "127.0.0.1"}:${srv.port}`);
+  const shutdown = (sig: string) => {
+    console.log(`Received ${sig}, closing Bun Sovereign Cell server...`);
+    srv.close();
+    process.exit(0);
+  };
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGINT", () => shutdown("SIGINT"));
 }

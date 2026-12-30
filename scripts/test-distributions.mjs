@@ -1410,7 +1410,22 @@ async function main() {
     assert.equal(afterDelState.json.events.length, 0, "Deleted Cell must not resurrect old events!");
     console.log("  ✓ Node 22 DELETE /api/cells/:id enforced admin auth and unlinked SQLite files from disk (zero resurrection)");
 
-    console.log("\n🎉 ALL 3-HOST DISTRIBUTION MATRIX + MILESTONE 2 CHAOS + MILESTONE 3 PROXY/SSR/IDENTITY + PASS 1 SECURITY TESTS PASSED!");
+    // 8e. Cross-Host Federation Discovery Manifest (/.well-known/sovereign-cell.json) parity across all 3 hosts
+    for (const [label, baseUrl] of [
+      ["Cloudflare DO", cfUrl],
+      ["Node 22", nodeUrl],
+      ["Bun 1.2", bunUrl],
+    ]) {
+      const wellKnown = await apiJson(baseUrl, "/.well-known/sovereign-cell.json");
+      assert.equal(wellKnown.status, 200, `[${label}] /.well-known/sovereign-cell.json failed: ${wellKnown.status}`);
+      assert.equal(wellKnown.json?.protocol, "sovereign-cell/v1", `[${label}] wrong federation protocol`);
+      assert.ok(wellKnown.json?.capabilities?.includes("crdt-hlc-rga"), `[${label}] missing crdt-hlc-rga capability`);
+      assert.ok(wellKnown.json?.capabilities?.includes("blind-relay-e2ee-v1"), `[${label}] missing blind-relay-e2ee-v1 capability`);
+      assert.ok(String(wellKnown.json?.endpoints?.cellWs || "").includes("/ws/cells/{cellId}"), `[${label}] missing cellWs template`);
+    }
+    console.log("  ✓ 3-Host /.well-known/sovereign-cell.json federation manifests verified (Cloudflare DO + Node 22 + Bun 1.2)");
+
+    console.log("\n🎉 ALL 3-HOST DISTRIBUTION MATRIX + MILESTONE 2 CHAOS + MILESTONE 3 PROXY/SSR/IDENTITY + MILESTONE 4 DISCOVERY TESTS PASSED!");
   } catch (err) {
     console.error("\n❌ Distribution Matrix E2E failed:", err);
     if (wranglerProc.logs.length > 0) {

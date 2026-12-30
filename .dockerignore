@@ -1,0 +1,17 @@
+.git
+.github
+.wrangler
+.tlayen-data
+.tlayen-bun-data
+.tlayen-deno-data
+.env
+.env.*
+node_modules
+test
+docs
+deploy
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.log
+*.md

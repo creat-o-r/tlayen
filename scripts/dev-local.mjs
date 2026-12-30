@@ -254,7 +254,16 @@ export async function createLocalDevServer({
 
 const isDirect = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isDirect) {
-  createLocalDevServer().then(({ port }) => {
-    console.log(`Node Sovereign Cell host listening at http://${process.env.HOST || "127.0.0.1"}:${port}`);
+  createLocalDevServer().then((srv) => {
+    console.log(`Node Sovereign Cell host listening at http://${process.env.HOST || "127.0.0.1"}:${srv.port}`);
+    let closing = false;
+    const shutdown = (sig) => {
+      if (closing) return;
+      closing = true;
+      console.log(`Received ${sig}, closing Sovereign Cell SQLite stores and HTTP/WS server...`);
+      srv.close().finally(() => process.exit(0));
+    };
+    process.on("SIGTERM", () => shutdown("SIGTERM"));
+    process.on("SIGINT", () => shutdown("SIGINT"));
   });
 }
