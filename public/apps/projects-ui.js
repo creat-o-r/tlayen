@@ -771,8 +771,14 @@ const PROJECTS_CSS = `
 }
 @media (max-width: 640px) {
   .proj-angle-pill-group {
-    flex-wrap: wrap;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    inline-size: 100%;
     border-radius: 16px;
+  }
+  .proj-angle-pill-btn {
+    text-align: center;
+    padding: 0.36rem 0.5rem;
   }
 }
 .proj-angle-pill-btn {
@@ -878,6 +884,11 @@ const PROJECTS_CSS = `
 @media (max-width: 640px) {
   .proj-goal-pill-strip {
     flex-wrap: wrap;
+    gap: 0.34rem;
+  }
+  .proj-goal-pill {
+    padding: 0.32rem 0.64rem;
+    font-size: 0.78rem;
   }
 }
 .proj-goal-pill {
@@ -915,7 +926,8 @@ const PROJECTS_CSS = `
   --exp-accent: var(--site-accent, #4338ca);
   background: var(--site-surface, var(--surface));
   border: 1px solid var(--site-border, var(--border));
-  border-inline-start: 4px solid var(--exp-accent);
+  box-shadow: inset 4px 0 0 var(--exp-accent);
+  overflow: hidden;
   border-radius: 14px;
   padding: 0.95rem 1.05rem;
   display: flex;
@@ -926,7 +938,7 @@ const PROJECTS_CSS = `
 }
 .proj-exp-card:hover {
   border-color: color-mix(in srgb, var(--exp-accent) 55%, var(--site-border, var(--border)));
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.05);
+  box-shadow: inset 4px 0 0 var(--exp-accent), 0 4px 14px rgba(0, 0, 0, 0.05);
 }
 .proj-exp-card-top {
   display: flex;
@@ -953,6 +965,8 @@ const PROJECTS_CSS = `
   border-radius: 999px;
   background: color-mix(in srgb, var(--exp-accent) 12%, var(--site-surface-alt, var(--surface-alt)));
   color: var(--exp-accent);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .proj-exp-card h3 {
   margin: 0;

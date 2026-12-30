@@ -13017,7 +13017,18 @@ attachAnimatedCancel(aliasDialog);
 aliasDialog.addEventListener("close", () => { aliasDialog.returnValue = ""; });
 aliasForm.addEventListener("submit", async (e) => {
   e.preventDefault();
-  if (!aliasForm.checkValidity()) return;
+  if (!aliasForm.checkValidity()) {
+    const inp = document.getElementById("alias-input");
+    if (inp) {
+      inp.classList.add("user-invalid-fallback");
+      inp.setAttribute("aria-invalid", "true");
+      inp.focus();
+    }
+    return;
+  }
+  const aliasInp = document.getElementById("alias-input");
+  aliasInp?.classList.remove("user-invalid-fallback");
+  aliasInp?.removeAttribute("aria-invalid");
   const prevAlias = normalizeAlias(state.alias, "");
   const cleaned = normalizeAlias(document.getElementById("alias-input").value);
   state.alias = cleaned;

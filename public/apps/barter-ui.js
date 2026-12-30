@@ -488,6 +488,12 @@ const BARTER_CSS = `
 .barter-cats-row::-webkit-scrollbar {
   display: none;
 }
+@media (max-width: 640px) {
+  .barter-cats-row {
+    flex-wrap: wrap;
+    overflow-x: visible;
+  }
+}
 .barter-cat-chip {
   flex: none;
   display: inline-flex;

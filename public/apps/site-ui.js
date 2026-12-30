@@ -45,6 +45,7 @@ html[data-site-visitor="1"] .sc-site-root {
   border: none;
   border-radius: 0;
   min-block-size: 100dvh;
+  padding-block-end: 4.5rem;
 }
 
 /* 5 Distinct Visual Theme Presets */
@@ -448,7 +449,7 @@ html[data-site-visitor="1"] .sc-site-root {
   position: fixed;
   inset-block-end: 1rem;
   inset-inline-end: 1rem;
-  z-index: 40;
+  z-index: var(--z-overlay, 40);
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
@@ -1661,6 +1662,13 @@ function wireSiteShell(root, ui) {
     });
   });
 
+  root.querySelectorAll("[data-site-open-studio]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      setVisitorMode(false, state.cellId);
+      ui.setShellTab("studio", "site");
+    });
+  });
+
   root.querySelectorAll("[data-site-ext-action]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const actionId = btn.getAttribute("data-site-ext-action") || "";
@@ -2213,7 +2221,7 @@ function registerSiteUI() {
                    </nav>`
                 : `<nav class="shell-bottom-nav" aria-label="Website mobile navigation">
                      <button type="button" data-shell-tab="home" aria-current="page"><span>Live Site</span></button>
-                     <button type="button" data-site-toggle-visitor><span>Studio</span></button>
+                     <button type="button" data-site-open-studio><span>Studio</span></button>
                    </nav>`
             }
           </div>`;
@@ -2308,7 +2316,7 @@ function registerSiteUI() {
                        return `<button type="button" data-shell-tab="page:${esc(slug)}"${isCurrent ? ' aria-current="page"' : ""}><span>${esc(shortLabel)}</span></button>`;
                      })
                      .join("")}
-                   <button type="button" data-site-toggle-visitor><span>Studio</span></button>
+                   <button type="button" data-site-open-studio><span>Studio</span></button>
                  </nav>`
           }
         </div>`;
