@@ -17,6 +17,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:distributions": "node scripts/test-distributions.mjs",
+    "test:ui": "node scripts/test-browser-invariants.mjs",
     "archive:shards": "node scripts/archive-shards.mjs",
     "archive:recover": "node scripts/recover-cell.mjs",
     "archive:scrub": "node scripts/scrub-archives.mjs",

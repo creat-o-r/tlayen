@@ -223,6 +223,7 @@ describe("Milestone 1 Slice 1A: Merkle DAG Fact Log, Crypto-Shredding & Sealed S
       try {
         // Second initSchema() call must remain completely idempotent
         store.initSchema();
+        expect(store.getSchemaVersion()).toBe(3);
 
         const migrated = store.getAllEvents();
         expect(migrated).toHaveLength(1);

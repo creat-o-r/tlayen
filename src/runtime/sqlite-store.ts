@@ -661,71 +661,101 @@ export class SqliteFactLogStore implements FactLogStore, ShredKeyStore {
       return true;
     };
 
-    // Safe additive column migrations for pre-existing events tables
-    const eventCols = new Set(
-      this.sql
-        .exec<PragmaColRow>("PRAGMA table_info(events)")
-        .toArray()
-        .map((c) => String(c.name)),
-    );
-    if (eventCols.has("actor_name") && !eventCols.has("actor_alias")) {
-      this.sql.exec("ALTER TABLE events RENAME COLUMN actor_name TO actor_alias");
-      eventCols.delete("actor_name");
-      eventCols.add("actor_alias");
-    }
-    ensureColumn("events", eventCols, "schema_version", "schema_version INTEGER NOT NULL DEFAULT 1");
-    ensureColumn("events", eventCols, "actor_pub_key", "actor_pub_key TEXT");
-    ensureColumn("events", eventCols, "actor_sig", "actor_sig TEXT");
-    ensureColumn("events", eventCols, "signed_payload_json", "signed_payload_json TEXT");
-    ensureColumn("events", eventCols, "idempotency_key", "idempotency_key TEXT");
-    ensureColumn("events", eventCols, "causality_json", "causality_json TEXT");
-    ensureColumn("events", eventCols, "encryption_json", "encryption_json TEXT");
-    ensureColumn("events", eventCols, "payload_digest", "payload_digest TEXT NOT NULL DEFAULT ''");
-    ensureColumn("events", eventCols, "payload_detached", "payload_detached INTEGER NOT NULL DEFAULT 0");
-    if (ensureColumn("events", eventCols, "parents_json", "parents_json TEXT NOT NULL DEFAULT '[]'")) {
-      this.sql.exec(
-        "UPDATE events SET parents_json = json_array(prev_hash) WHERE parents_json = '' OR parents_json = '[]'",
+    const readCols = (table: string): Set<string> =>
+      new Set(
+        this.sql
+          .exec<PragmaColRow>(`PRAGMA table_info(${table})`)
+          .toArray()
+          .map((c) => String(c.name)),
       );
-    }
-    this.sql.exec(`
-      CREATE INDEX IF NOT EXISTS idx_events_idempotency_key
-        ON events (idempotency_key)
-        WHERE idempotency_key IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS idx_events_actor_sig
-        ON events (actor_sig)
-        WHERE actor_sig IS NOT NULL;
-    `);
 
-    // Safe additive column migrations for pre-existing cell_tokens tables
-    const tokenCols = new Set(
-      this.sql
-        .exec<PragmaColRow>("PRAGMA table_info(cell_tokens)")
-        .toArray()
-        .map((c) => String(c.name)),
-    );
-    ensureColumn("cell_tokens", tokenCols, "expires_at", "expires_at TEXT");
-    ensureColumn("cell_tokens", tokenCols, "policy_json", "policy_json TEXT");
-    ensureColumn("cell_tokens", tokenCols, "use_count", "use_count INTEGER NOT NULL DEFAULT 0");
-    ensureColumn("cell_tokens", tokenCols, "bound_device_did", "bound_device_did TEXT");
-    ensureColumn("cell_tokens", tokenCols, "seen_devices_json", "seen_devices_json TEXT");
-    ensureColumn("cell_tokens", tokenCols, "approved_devices_json", "approved_devices_json TEXT");
-    ensureColumn("cell_tokens", tokenCols, "pending_devices_json", "pending_devices_json TEXT");
-    ensureColumn("cell_tokens", tokenCols, "last_used_at", "last_used_at TEXT");
-    ensureColumn("cell_tokens", tokenCols, "last_colo", "last_colo TEXT");
+    // Formal versioned migration registry (append-only; tracked via PRAGMA user_version).
+    // Every migration stays idempotent so pre-versioned DBs (user_version === 0) upgrade cleanly.
+    const migrations: Array<{ version: number; name: string; up: () => void }> = [
+      {
+        version: 1,
+        name: "events-v1-to-v2-merkle-dag-columns",
+        up: () => {
+          const eventCols = readCols("events");
+          if (eventCols.has("actor_name") && !eventCols.has("actor_alias")) {
+            this.sql.exec("ALTER TABLE events RENAME COLUMN actor_name TO actor_alias");
+            eventCols.delete("actor_name");
+            eventCols.add("actor_alias");
+          }
+          ensureColumn("events", eventCols, "schema_version", "schema_version INTEGER NOT NULL DEFAULT 1");
+          ensureColumn("events", eventCols, "actor_pub_key", "actor_pub_key TEXT");
+          ensureColumn("events", eventCols, "actor_sig", "actor_sig TEXT");
+          ensureColumn("events", eventCols, "signed_payload_json", "signed_payload_json TEXT");
+          ensureColumn("events", eventCols, "idempotency_key", "idempotency_key TEXT");
+          ensureColumn("events", eventCols, "causality_json", "causality_json TEXT");
+          ensureColumn("events", eventCols, "encryption_json", "encryption_json TEXT");
+          ensureColumn("events", eventCols, "payload_digest", "payload_digest TEXT NOT NULL DEFAULT ''");
+          ensureColumn("events", eventCols, "payload_detached", "payload_detached INTEGER NOT NULL DEFAULT 0");
+          if (ensureColumn("events", eventCols, "parents_json", "parents_json TEXT NOT NULL DEFAULT '[]'")) {
+            this.sql.exec(
+              "UPDATE events SET parents_json = json_array(prev_hash) WHERE parents_json = '' OR parents_json = '[]'",
+            );
+          }
+          this.sql.exec(`
+            CREATE INDEX IF NOT EXISTS idx_events_idempotency_key
+              ON events (idempotency_key)
+              WHERE idempotency_key IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_events_actor_sig
+              ON events (actor_sig)
+              WHERE actor_sig IS NOT NULL;
+          `);
+        },
+      },
+      {
+        version: 2,
+        name: "cell-tokens-policy-expiry-devices",
+        up: () => {
+          const tokenCols = readCols("cell_tokens");
+          ensureColumn("cell_tokens", tokenCols, "expires_at", "expires_at TEXT");
+          ensureColumn("cell_tokens", tokenCols, "policy_json", "policy_json TEXT");
+          ensureColumn("cell_tokens", tokenCols, "use_count", "use_count INTEGER NOT NULL DEFAULT 0");
+          ensureColumn("cell_tokens", tokenCols, "bound_device_did", "bound_device_did TEXT");
+          ensureColumn("cell_tokens", tokenCols, "seen_devices_json", "seen_devices_json TEXT");
+          ensureColumn("cell_tokens", tokenCols, "approved_devices_json", "approved_devices_json TEXT");
+          ensureColumn("cell_tokens", tokenCols, "pending_devices_json", "pending_devices_json TEXT");
+          ensureColumn("cell_tokens", tokenCols, "last_used_at", "last_used_at TEXT");
+          ensureColumn("cell_tokens", tokenCols, "last_colo", "last_colo TEXT");
+        },
+      },
+      {
+        version: 3,
+        name: "live-drafts-alias-and-recent-ops",
+        up: () => {
+          const draftCols = readCols("live_drafts");
+          if (draftCols.has("title") && !draftCols.has("alias")) {
+            this.sql.exec("ALTER TABLE live_drafts RENAME COLUMN title TO alias");
+            draftCols.delete("title");
+            draftCols.add("alias");
+          }
+          ensureColumn("live_drafts", draftCols, "recent_ops_json", "recent_ops_json TEXT");
+        },
+      },
+    ];
 
-    // Safe additive column migrations for pre-existing live_drafts tables
-    const draftCols = new Set(
-      this.sql
-        .exec<PragmaColRow>("PRAGMA table_info(live_drafts)")
-        .toArray()
-        .map((c) => String(c.name)),
-    );
-    if (draftCols.has("title") && !draftCols.has("alias")) {
-      this.sql.exec("ALTER TABLE live_drafts RENAME COLUMN title TO alias");
-      draftCols.delete("title");
-      draftCols.add("alias");
+    const latestVersion = migrations[migrations.length - 1].version;
+    const currentVersion = this.getSchemaVersion();
+    for (const migration of migrations) {
+      if (migration.version > currentVersion) {
+        migration.up();
+      }
     }
-    ensureColumn("live_drafts", draftCols, "recent_ops_json", "recent_ops_json TEXT");
+    if (currentVersion < latestVersion) {
+      this.sql.exec(`PRAGMA user_version = ${latestVersion}`);
+    }
+  }
+
+  getSchemaVersion(): number {
+    try {
+      const rows = this.sql.exec<Record<string, SqlParamValue>>("PRAGMA user_version").toArray();
+      return rows.length > 0 ? Number(rows[0].user_version ?? 0) : 0;
+    } catch {
+      return 0;
+    }
   }
 
   ensureKey(subjectRef: string, keyId?: string): ShredKeyRecord {

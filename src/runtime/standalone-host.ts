@@ -12,6 +12,7 @@
  * hooks, and strict security defaults (fail-closed `trustProxy` & `allowSandboxOtp`).
  */
 
+import { buildCellStateSnapshot, resolveTrustedIssuerPubKeys } from "./cell-coordinator";
 import {
   APP_PACKS,
   APP_REGISTRY,
@@ -256,7 +257,6 @@ export type SocketPayloadBuilder = (
 
 const MAX_PENDING_UNSIGNED_INBOUND_ENVELOPES = 100;
 const MAX_PENDING_INBOUND_ENVELOPES = 200;
-const STATE_EVENTS_TAIL_LIMIT = 120;
 const DEFAULT_MAX_LOADED_CELLS = 64;
 
 export interface StandaloneHostOptions {
@@ -724,9 +724,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
   }
 
   function getTrustedIssuerPubKeys(cell: LiveCellRecord): string[] {
-    const engine = cell.engine;
-    // Trust ONLY workspace grantIssuers (NEVER external customer/supplier/partner contacts!)
-    return [...new Set(engine.collectSigningKeyPosture().grantIssuers)];
+    return resolveTrustedIssuerPubKeys(cell.engine);
   }
 
   async function authorizeCell(
@@ -759,100 +757,29 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
   }
 
   async function buildState(cell: LiveCellRecord, auth?: AccessCheckResult) {
-    const engine = cell.engine;
-    const rawSchema = engine.schema;
-    const rawProjection = engine.computeProjection();
-    const chain = await engine.verifyChain({ fromCheckpoint: true });
-
-    let schema = rawSchema;
-    let projection = rawProjection;
-    const activeLens: ScopeLensSpec | undefined = auth?.lens;
-    const hasRestrictedLens = Boolean(activeLens && hasDataRestrictionOnLens(activeLens));
-    const hasIntentRestriction = Boolean(auth?.allowedIntents && auth.allowedIntents.length > 0);
-    const allEventsCount = cell.store.getEventCount();
-    const lastEv = cell.store.getLastEvent();
-    const unlensedTailStart =
-      lastEv && allEventsCount > STATE_EVENTS_TAIL_LIMIT
-        ? Math.max(0, lastEv.seq - STATE_EVENTS_TAIL_LIMIT)
-        : 0;
-    let events = hasRestrictedLens
-      ? cell.store.getAllEvents()
-      : unlensedTailStart > 0 && cell.store.getEventsAfter
-        ? cell.store.getEventsAfter(unlensedTailStart)
-        : cell.store.getAllEvents();
-    let eventsTotal = allEventsCount;
-
-    if (hasRestrictedLens || hasIntentRestriction) {
-      const projected = projectCellThroughLens({
-        schema: rawSchema,
-        projection: rawProjection,
-        lens: activeLens ?? {},
-        scopes: auth?.scopes,
-        allowedIntents: auth?.allowedIntents,
-      });
-      schema = projected.schema;
-      projection = projected.projection;
-      if (hasRestrictedLens && activeLens) {
-        events = filterEventsThroughLens(events, {
-          fullSchema: rawSchema,
-          lensedSchema: schema,
-          lensedProjection: projection,
-          lens: activeLens,
-        });
-        eventsTotal = events.length;
-      }
-    }
-
-    const eventsTruncated =
-      eventsTotal > STATE_EVENTS_TAIL_LIMIT || events.length > STATE_EVENTS_TAIL_LIMIT;
-    if (events.length > STATE_EVENTS_TAIL_LIMIT) {
-      events = events.slice(events.length - STATE_EVENTS_TAIL_LIMIT);
-    }
-    const eventsBeforeSeq = eventsTruncated && events.length > 0 ? events[0].seq : null;
-
-    const installedApps = engine.getInstalledApps();
-    const isAdmin =
-      !hasRestrictedLens &&
-      (cell.accessMode === "open" ||
-        Boolean(auth?.authenticated && auth.scopes?.includes("admin")));
-
     const liveDrafts: Record<string, LiveDraftRecord> = {};
-    const draftEntity = findLiveDraftEntity(schema);
-    if (draftEntity) {
-      for (const [noteId, draft] of cell.liveDrafts.entries()) {
-        if (
-          hasRestrictedLens &&
-          activeLens &&
-          (activeLens.scopeRefs !== undefined || activeLens.where !== undefined) &&
-          !projection.entities[draftEntity.entityId]?.[noteId]
-        ) {
-          continue;
-        }
-        liveDrafts[noteId] = draft;
-      }
+    for (const [noteId, draft] of cell.liveDrafts.entries()) {
+      liveDrafts[noteId] = draft;
     }
-
-    return {
+    return buildCellStateSnapshot({
       cellId: cell.id,
-      schema,
-      projection,
-      events,
-      eventsTotal,
-      eventsTruncated,
-      eventsBeforeSeq,
-      chain,
-      catalog: APP_REGISTRY.listCatalog(),
-      packs: APP_PACKS,
-      installedAppIds: installedApps.map((p) => p.appId),
-      installedApps,
-      missingAppIds: engine.getMissingAppIds(),
+      engine: cell.engine,
+      store: cell.store,
       accessMode: cell.accessMode,
-      tokens: isAdmin ? cell.tokens.map(toPublicAccessToken) : [],
-      envelopes: hasRestrictedLens ? [] : cell.envelopes,
-      presence: getCellPresenceList(cell),
+      lensAuth: auth
+        ? {
+            lens: auth.lens,
+            scopes: auth.scopes,
+            allowedIntents: auth.allowedIntents,
+            authenticated: auth.authenticated,
+          }
+        : null,
+      envelopes: cell.envelopes,
       liveDrafts,
-      ...(activeLens ? { activeLens } : {}),
-    };
+      presence: getCellPresenceList(cell),
+      getAdminTokens: () => cell.tokens.map(toPublicAccessToken),
+      includeActiveLensField: true,
+    });
   }
 
   async function mintSessionToken(

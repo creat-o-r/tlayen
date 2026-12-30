@@ -4,6 +4,7 @@
  */
 
 import { DurableObject } from "cloudflare:workers";
+import { buildCellStateSnapshot, resolveTrustedIssuerPubKeys } from "./cell-coordinator";
 import {
   APP_PACKS,
   APP_REGISTRY,
@@ -189,7 +190,6 @@ const SYSTEM_ACTOR: Principal = {
 
 const MAX_PENDING_UNSIGNED_INBOUND_ENVELOPES = 100;
 const MAX_PENDING_INBOUND_ENVELOPES = 200;
-const STATE_EVENTS_TAIL_LIMIT = 120;
 const ARCHIVE_SCRUB_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
 export class SovereignCellDO extends DurableObject<Env> {
@@ -711,7 +711,7 @@ export class SovereignCellDO extends DurableObject<Env> {
   }
 
   private getTrustedGrantIssuerPubKeys(cellId: string): string[] {
-    return createCellEngine(cellId, this.store).collectSigningKeyPosture().grantIssuers;
+    return resolveTrustedIssuerPubKeys(createCellEngine(cellId, this.store));
   }
 
   async listSessions(cellId: string): Promise<string> {
@@ -1806,14 +1806,6 @@ export class SovereignCellDO extends DurableObject<Env> {
   async getState(cellId: string, lensJson?: string): Promise<string> {
     const id = this.resolveCellId(cellId);
     const engine = this.getEngine(id);
-    const installedApps = engine.getInstalledApps();
-    const installedAppIds = installedApps.map((p) => p.appId);
-    const missingAppIds = engine.getMissingAppIds();
-    const fullSchema = engine.schema;
-    const fullProjection = engine.computeProjection();
-    const accessMode = this.store.getAccessMode();
-    let schema = fullSchema;
-    let projection = fullProjection;
     let parsedLensAuth: {
       lens?: ScopeLensSpec;
       scopes?: AccessScope[];
@@ -1830,95 +1822,25 @@ export class SovereignCellDO extends DurableObject<Env> {
         parsedLensAuth = null;
       }
     }
-    const isAdminCaller = accessMode === "open" || Boolean(parsedLensAuth?.scopes?.includes("admin"));
-    const allEventsCount = this.store.getEventCount();
-    const lastEv = this.store.getLastEvent();
-    const unlensedTailStart =
-      lastEv && allEventsCount > STATE_EVENTS_TAIL_LIMIT
-        ? Math.max(0, lastEv.seq - STATE_EVENTS_TAIL_LIMIT)
-        : 0;
-    let events =
-      parsedLensAuth?.lens && hasDataRestrictionOnLens(parsedLensAuth.lens)
-        ? this.store.getAllEvents()
-        : unlensedTailStart > 0 && this.store.getEventsAfter
-          ? this.store.getEventsAfter(unlensedTailStart)
-          : this.store.getAllEvents();
-    let eventsTotal = allEventsCount;
-    let envelopes = this.store.listEnvelopes();
-    let liveDrafts = this.store.getAllLiveDrafts();
-    let tokens = isAdminCaller ? this.getDecoratedTokens() : [];
-    let accessAlerts: AccessAlertSummary | undefined = isAdminCaller ? this.computeAccessAlerts() : undefined;
-    if (parsedLensAuth) {
-      const lensed = projectCellThroughLens({
-        schema: fullSchema,
-        projection: fullProjection,
-        lens: parsedLensAuth.lens,
-        scopes: parsedLensAuth.scopes,
-        allowedIntents: parsedLensAuth.allowedIntents,
-      });
-      schema = lensed.schema;
-      projection = lensed.projection;
-      events = filterEventsThroughLens(events, {
-        fullSchema,
-        lensedSchema: schema,
-        lensedProjection: projection,
-        lens: parsedLensAuth.lens,
-      });
-      if (parsedLensAuth.lens && hasDataRestrictionOnLens(parsedLensAuth.lens)) {
-        eventsTotal = events.length;
-      }
-      envelopes = filterEnvelopesThroughLens(envelopes, {
-        cellId: id,
-        lensedSchema: schema,
-        lensedProjection: projection,
-        lens: parsedLensAuth.lens,
-      });
-      if (hasDataRestrictionOnLens(parsedLensAuth.lens)) {
-        const draftEntity = findLiveDraftEntity(schema);
-        if (!draftEntity) {
-          liveDrafts = {};
-        } else if (parsedLensAuth.lens?.scopeRefs !== undefined || parsedLensAuth.lens?.where !== undefined) {
-          const noteBucket = projection.entities[draftEntity.entityId] ?? {};
-          const filteredDrafts: Record<string, LiveDraftRecord> = {};
-          for (const [nid, draft] of Object.entries(liveDrafts)) {
-            if (noteBucket[nid]) filteredDrafts[nid] = draft;
-          }
-          liveDrafts = filteredDrafts;
-        }
-        if (!parsedLensAuth.scopes?.includes("admin")) {
-          tokens = [];
-          accessAlerts = undefined;
-        }
-      }
-    }
-    const eventsTruncated = eventsTotal > STATE_EVENTS_TAIL_LIMIT || events.length > STATE_EVENTS_TAIL_LIMIT;
-    if (events.length > STATE_EVENTS_TAIL_LIMIT) {
-      events = events.slice(events.length - STATE_EVENTS_TAIL_LIMIT);
-    }
-    const eventsBeforeSeq = eventsTruncated && events.length > 0 ? events[0].seq : null;
-    const chain = await engine.verifyChain({ fromCheckpoint: true });
-
-    const state: CellStateResponse = {
+    const state = (await buildCellStateSnapshot({
       cellId: id,
-      schema,
-      catalog: APP_REGISTRY.listCatalog(),
-      packs: APP_PACKS,
-      installedAppIds,
-      installedApps,
-      missingAppIds,
-      accessMode,
-      tokens,
-      ...(accessAlerts ? { accessAlerts } : {}),
-      projection,
-      events,
-      eventsTotal,
-      eventsTruncated,
-      eventsBeforeSeq,
+      engine,
+      store: this.store,
+      accessMode: this.store.getAccessMode(),
+      lensAuth: parsedLensAuth
+        ? {
+            lens: parsedLensAuth.lens,
+            scopes: parsedLensAuth.scopes,
+            allowedIntents: parsedLensAuth.allowedIntents,
+            authenticated: true,
+          }
+        : null,
+      envelopes: this.store.listEnvelopes(),
+      liveDrafts: this.store.getAllLiveDrafts(),
       presence: this.getPresenceList(),
-      chain,
-      liveDrafts,
-      envelopes,
-    };
+      getAdminTokens: () => this.getDecoratedTokens(),
+      getAccessAlerts: () => this.computeAccessAlerts(),
+    })) as CellStateResponse;
     return JSON.stringify(state);
   }
 

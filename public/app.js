@@ -7497,7 +7497,8 @@ function connectWebSocket() {
         const challengeCell = String(msg.cellId || state.cellId).trim().toLowerCase();
         const material = `sovereign-cell-ws/v1\n${challengeCell}\n${String(msg.nonce).trim()}`;
         try {
-          const sig = await signClientMaterial(id.privateKey, material);
+          const cryptoMod = await loadCryptoClient();
+          const sig = await cryptoMod.signClientMaterial(id.privateKey, material);
           const h = getClientDeviceHints();
           ws.send(
             JSON.stringify({
@@ -7884,201 +7885,29 @@ function resolveTargetShardAndCleanPayload(intentId, rawPayload = {}) {
   return { targetCellId: targetCellId || state.cellId, cleanPayload };
 }
 
-// ---------- Browser WebCrypto Handle Keypair & Envelope Signing (ECDSA P-256) ----------
-let cryptoIdentityPromise = null;
+// ---------- Browser WebCrypto Handle Keypair & Envelope Signing (delegated to /core/crypto-client.js) ----------
+let cryptoClientModPromise = null;
 
-function canonicalJsonClient(value) {
-  if (value === null || typeof value !== "object") {
-    return JSON.stringify(value);
+function loadCryptoClient() {
+  if (!cryptoClientModPromise) {
+    cryptoClientModPromise = import("/core/crypto-client.js");
   }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => canonicalJsonClient(item)).join(",")}]`;
-  }
-  const keys = Object.keys(value)
-    .filter((k) => value[k] !== undefined)
-    .sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJsonClient(value[k])}`).join(",")}}`;
-}
-
-function bytesToBase64UrlClient(bytes) {
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += 1) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-}
-
-function base64UrlToBytesClient(b64url) {
-  const normalized = String(b64url || "").replace(/-/g, "+").replace(/_/g, "/");
-  const padLen = (4 - (normalized.length % 4)) % 4;
-  const padded = normalized + "=".repeat(padLen);
-  const binary = atob(padded);
-  const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    out[i] = binary.charCodeAt(i);
-  }
-  return out;
-}
-
-async function sha256HexClient(input) {
-  const bytes = new TextEncoder().encode(input);
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
-  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-function openKeystoreDb() {
-  return new Promise((resolve, reject) => {
-    if (typeof indexedDB === "undefined") {
-      reject(new Error("IndexedDB unavailable"));
-      return;
-    }
-    const req = indexedDB.open("sc_handle_keystore_v1", 1);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains("keys")) {
-        db.createObjectStore("keys");
-      }
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error("IndexedDB open failed"));
-  });
+  return cryptoClientModPromise;
 }
 
 async function ensureCryptoIdentity() {
   if (state.cryptoIdentity) return state.cryptoIdentity;
-  if (cryptoIdentityPromise) return cryptoIdentityPromise;
-  cryptoIdentityPromise = (async () => {
-    if (!globalThis.crypto?.subtle) return null;
-    let pair = null;
-    let encPair = null;
-    let db = null;
-    try {
-      db = await openKeystoreDb();
-      pair = await new Promise((resolve) => {
-        const tx = db.transaction("keys", "readonly");
-        const getReq = tx.objectStore("keys").get("primary_p256");
-        getReq.onsuccess = () => resolve(getReq.result || null);
-        getReq.onerror = () => resolve(null);
-      });
-      encPair = await new Promise((resolve) => {
-        const tx = db.transaction("keys", "readonly");
-        const getReq = tx.objectStore("keys").get("primary_ecdh_p256");
-        getReq.onsuccess = () => resolve(getReq.result || null);
-        getReq.onerror = () => resolve(null);
-      });
-    } catch { /* fallback to ephemeral session keypair */ }
-
-    if (!pair?.privateKey || !pair?.publicKey) {
-      pair = await crypto.subtle.generateKey(
-        { name: "ECDSA", namedCurve: "P-256" },
-        false,
-        ["sign", "verify"],
-      );
-      if (db) {
-        try {
-          await new Promise((resolve) => {
-            const tx = db.transaction("keys", "readwrite");
-            tx.objectStore("keys").put(pair, "primary_p256");
-            tx.oncomplete = () => resolve(true);
-            tx.onerror = () => resolve(false);
-          });
-        } catch { /* ignore storage quota errors */ }
-      }
-    }
-
-    if (!encPair?.privateKey || !encPair?.publicKey) {
-      encPair = await crypto.subtle.generateKey(
-        { name: "ECDH", namedCurve: "P-256" },
-        false,
-        ["deriveBits"],
-      );
-      if (db) {
-        try {
-          await new Promise((resolve) => {
-            const tx = db.transaction("keys", "readwrite");
-            tx.objectStore("keys").put(encPair, "primary_ecdh_p256");
-            tx.oncomplete = () => resolve(true);
-            tx.onerror = () => resolve(false);
-          });
-        } catch { /* ignore storage quota errors */ }
-      }
-    }
-
-    const rawPub = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
-    const pubKeyToken = `p256_${bytesToBase64UrlClient(rawPub)}`;
-    const did = `did:p256:${(await sha256HexClient(pubKeyToken)).slice(0, 24)}`;
-
-    const rawEncPub = new Uint8Array(await crypto.subtle.exportKey("raw", encPair.publicKey));
-    const encPubKeyToken = `ep256_${bytesToBase64UrlClient(rawEncPub)}`;
-    const encKeyId = (await sha256HexClient(encPubKeyToken)).slice(0, 16);
-
-    const identity = {
-      did,
-      pubKeyToken,
-      privateKey: pair.privateKey,
-      publicKey: pair.publicKey,
-      encPubKeyToken,
-      encKeyId,
-      encPrivateKey: encPair.privateKey,
-      encPublicKey: encPair.publicKey,
-    };
-    state.cryptoIdentity = identity;
+  try {
+    const mod = await loadCryptoClient();
+    const identity = await mod.getOrCreateCryptoIdentity();
+    if (identity) state.cryptoIdentity = identity;
     return identity;
-  })().catch(() => null);
-  return cryptoIdentityPromise;
+  } catch {
+    return null;
+  }
 }
 
 ensureCryptoIdentity();
-
-function coercePayloadForClientSigning(intentDef, rawPayload) {
-  if (!intentDef || !Array.isArray(intentDef.fields)) return null;
-  const normalized = {};
-  for (const field of intentDef.fields) {
-    const rawValue = rawPayload?.[field.name];
-    const isEmpty =
-      rawValue === undefined ||
-      rawValue === null ||
-      (typeof rawValue === "string" && rawValue.trim() === "");
-    if (isEmpty) {
-      if (field.required) return null;
-      if (field.defaultValue !== undefined) normalized[field.name] = field.defaultValue;
-      continue;
-    }
-    switch (field.type) {
-      case "string":
-      case "text":
-      case "ref":
-      case "email":
-      case "date":
-      case "enum":
-        normalized[field.name] = String(rawValue).trim();
-        break;
-      case "boolean":
-        if (typeof rawValue === "boolean") normalized[field.name] = rawValue;
-        else if (rawValue === "true") normalized[field.name] = true;
-        else if (rawValue === "false") normalized[field.name] = false;
-        else return null;
-        break;
-      case "number":
-      case "currency":
-      case "integer": {
-        const num = typeof rawValue === "number" ? rawValue : Number(rawValue);
-        if (!Number.isFinite(num)) return null;
-        normalized[field.name] = num;
-        break;
-      }
-      default:
-        normalized[field.name] = rawValue;
-    }
-  }
-  return normalized;
-}
-
-async function signClientMaterial(privateKey, material) {
-  const bytes = new TextEncoder().encode(material);
-  const sigBuf = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, privateKey, bytes);
-  return bytesToBase64UrlClient(new Uint8Array(sigBuf));
-}
 
 async function bindMySigningKey() {
   const id = await ensureCryptoIdentity();
@@ -8113,24 +7942,6 @@ async function bindMySigningKey() {
   }
   toast(`Bound signing & E2EE keys (${id.did.slice(0, 17)}…) to ${canon}!`, "success");
   return id;
-}
-
-async function importClientEncPubKey(token) {
-  const rawBytes = base64UrlToBytesClient(String(token).trim().slice("ep256_".length));
-  return crypto.subtle.importKey("raw", rawBytes, { name: "ECDH", namedCurve: "P-256" }, true, []);
-}
-
-async function deriveClientWrapKey(privKey, peerPubKey, saltIv, kid) {
-  const sharedBits = await crypto.subtle.deriveBits({ name: "ECDH", public: peerPubKey }, privKey, 256);
-  const hkdfBase = await crypto.subtle.importKey("raw", sharedBits, "HKDF", false, ["deriveKey"]);
-  const info = new TextEncoder().encode(`sovereign-cell-enc-v1:${kid}`);
-  return crypto.subtle.deriveKey(
-    { name: "HKDF", hash: "SHA-256", salt: saltIv, info },
-    hkdfBase,
-    { name: "AES-GCM", length: 256 },
-    false,
-    ["encrypt", "decrypt"],
-  );
 }
 
 function collectEncryptionKeysForHandle(rawHandle) {
@@ -8187,51 +7998,12 @@ async function sealClientTextForRecipients(plaintext, recipientEncKeys = []) {
       expanded.push(s);
     }
   }
-  const keys = Array.from(
-    new Set(
-      [...expanded, ...selfExtraKeys, id?.encPubKeyToken || ""]
-        .map((k) => String(k || "").trim())
-        .filter((k) => k.startsWith("ep256_") && k.length > 80),
-    ),
-  );
-  if (keys.length === 0) {
-    throw new Error("Bind an E2EE encryption key first before sealing.");
-  }
-
-  const ephPair = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
-  const ephRaw = new Uint8Array(await crypto.subtle.exportKey("raw", ephPair.publicKey));
-  const ephToken = `ep256_${bytesToBase64UrlClient(ephRaw)}`;
-  const cekBytes = crypto.getRandomValues(new Uint8Array(32));
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const aad = new TextEncoder().encode(ephToken);
-  const cekKey = await crypto.subtle.importKey("raw", cekBytes, { name: "AES-GCM" }, false, ["encrypt"]);
-  const ctBuf = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv, additionalData: aad },
-    cekKey,
-    new TextEncoder().encode(String(plaintext)),
-  );
-
-  const rcpts = [];
-  for (const rk of keys) {
-    const kid = (await sha256HexClient(rk)).slice(0, 16);
-    const peerPub = await importClientEncPubKey(rk);
-    const wrapKey = await deriveClientWrapKey(ephPair.privateKey, peerPub, iv, kid);
-    const wiv = crypto.getRandomValues(new Uint8Array(12));
-    const wBuf = await crypto.subtle.encrypt({ name: "AES-GCM", iv: wiv }, wrapKey, cekBytes);
-    rcpts.push({
-      kid,
-      wiv: bytesToBase64UrlClient(wiv),
-      wcek: bytesToBase64UrlClient(new Uint8Array(wBuf)),
-    });
-  }
-
-  const box = {
-    eph: ephToken,
-    iv: bytesToBase64UrlClient(iv),
-    ct: bytesToBase64UrlClient(new Uint8Array(ctBuf)),
-    rcpts,
-  };
-  const sealed = `enc:v1:${bytesToBase64UrlClient(new TextEncoder().encode(JSON.stringify(box)))}`;
+  const cryptoMod = await loadCryptoClient();
+  const sealed = await cryptoMod.sealEnvelopeBox(plaintext, [
+    ...expanded,
+    ...selfExtraKeys,
+    id?.encPubKeyToken || "",
+  ]);
   decryptedSealedCache.set(sealed, String(plaintext));
   return sealed;
 }
@@ -8239,25 +8011,8 @@ async function sealClientTextForRecipients(plaintext, recipientEncKeys = []) {
 async function unsealClientToken(sealedToken) {
   const id = await ensureCryptoIdentity();
   if (!id?.encPrivateKey || !id?.encKeyId) return null;
-  const rawBytes = base64UrlToBytesClient(sealedToken.slice("enc:v1:".length));
-  const box = JSON.parse(new TextDecoder().decode(rawBytes));
-  const entry = (box?.rcpts || []).find((r) => r.kid === id.encKeyId);
-  if (!entry) return null;
-  const iv = base64UrlToBytesClient(box.iv);
-  const ephPub = await importClientEncPubKey(box.eph);
-  const wrapKey = await deriveClientWrapKey(id.encPrivateKey, ephPub, iv, id.encKeyId);
-  const cekBuf = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv: base64UrlToBytesClient(entry.wiv) },
-    wrapKey,
-    base64UrlToBytesClient(entry.wcek),
-  );
-  const cekKey = await crypto.subtle.importKey("raw", cekBuf, { name: "AES-GCM" }, false, ["decrypt"]);
-  const ptBuf = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv, additionalData: new TextEncoder().encode(box.eph) },
-    cekKey,
-    base64UrlToBytesClient(box.ct),
-  );
-  return new TextDecoder().decode(ptBuf);
+  const cryptoMod = await loadCryptoClient();
+  return cryptoMod.unsealEnvelopeBox(sealedToken, id);
 }
 
 let unsealRenderScheduled = false;
@@ -8317,9 +8072,10 @@ async function mintClientCapabilityGrant(spec = {}) {
     iat,
     exp,
   };
-  const material = `sovereign-cell-grant/v1\n${canonicalJsonClient(claims)}`;
-  const sig = await signClientMaterial(id.privateKey, material);
-  const encodedClaims = bytesToBase64UrlClient(new TextEncoder().encode(JSON.stringify(claims)));
+  const cryptoMod = await loadCryptoClient();
+  const material = `sovereign-cell-grant/v1\n${cryptoMod.canonicalJsonClient(claims)}`;
+  const sig = await cryptoMod.signClientMaterial(id.privateKey, material);
+  const encodedClaims = cryptoMod.bytesToBase64UrlClient(new TextEncoder().encode(JSON.stringify(claims)));
   const grantToken = `scgrant_${encodedClaims}.${sig}`;
   const url = new URL(location.origin);
   url.pathname = "/";
@@ -8515,9 +8271,10 @@ async function sendCrossSpaceEnvelope(spec = {}) {
     ...(id?.pubKeyToken ? { senderPubKey: id.pubKeyToken } : {}),
   };
 
-  const material = `sovereign-cell-envelope/v1\n${canonicalJsonClient(coreFields)}`;
-  const hash = await sha256HexClient(material);
-  const signature = id?.privateKey ? await signClientMaterial(id.privateKey, material) : undefined;
+  const cryptoMod = await loadCryptoClient();
+  const material = `sovereign-cell-envelope/v1\n${cryptoMod.canonicalJsonClient(coreFields)}`;
+  const hash = await cryptoMod.sha256HexClient(material);
+  const signature = id?.privateKey ? await cryptoMod.signClientMaterial(id.privateKey, material) : undefined;
   const wire = {
     format: "sovereign-cell-envelope/v1",
     ...coreFields,
@@ -8590,9 +8347,10 @@ async function dispatchIntent(intentId, payload) {
   let actorSig;
 
   if (cryptoId?.privateKey && intentDef) {
-    const preNormalized = coercePayloadForClientSigning(intentDef, cleanPayload);
+    const cryptoMod = await loadCryptoClient();
+    const preNormalized = cryptoMod.coercePayloadForClientSigning(intentDef, cleanPayload);
     if (preNormalized) {
-      const material = `sovereign-cell-intent/v1\n${canonicalJsonClient({
+      const material = `sovereign-cell-intent/v1\n${cryptoMod.canonicalJsonClient({
         cellId: targetCellId,
         intentId,
         effectiveDate,
@@ -8601,7 +8359,7 @@ async function dispatchIntent(intentId, payload) {
         payload: preNormalized,
       })}`;
       actorPubKey = cryptoId.pubKeyToken;
-      actorSig = await signClientMaterial(cryptoId.privateKey, material);
+      actorSig = await cryptoMod.signClientMaterial(cryptoId.privateKey, material);
       actorId = cryptoId.did;
     }
   }
