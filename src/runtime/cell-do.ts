@@ -7,7 +7,9 @@ import { DurableObject } from "cloudflare:workers";
 import {
   buildCellEventsPage,
   buildCellStateSnapshot,
+  decoratePublicTokenWithMeta,
   filterCellEnvelopesByLens,
+  getSocketEvictionReason,
   resolveTrustedIssuerPubKeys,
 } from "./cell-coordinator";
 import {
@@ -252,17 +254,7 @@ export class SovereignCellDO extends DurableObject<Env> {
     prefetchedMeta?: ReturnType<SqliteFactLogStore["getTokenPolicyMeta"]>,
   ): DecoratedPublicAccessToken {
     const meta = prefetchedMeta ?? this.store.getTokenPolicyMeta(token.id);
-    return {
-      ...toPublicAccessToken(token),
-      policy: meta.policy,
-      useCount: meta.useCount,
-      boundDeviceDid: meta.boundDeviceDid,
-      distinctDeviceCount: meta.seenDevices.length,
-      approvedDevices: meta.approvedDevices,
-      pendingDevices: meta.pendingDevices,
-      lastUsedAt: meta.lastUsedAt,
-      lastColo: meta.lastColo,
-    };
+    return decoratePublicTokenWithMeta(toPublicAccessToken(token), meta) as DecoratedPublicAccessToken;
   }
 
   private getDecoratedTokens(): DecoratedPublicAccessToken[] {
@@ -472,19 +464,8 @@ export class SovereignCellDO extends DurableObject<Env> {
     for (const ws of this.ctx.getWebSockets()) {
       const att = ws.deserializeAttachment() as WsAttachment | null;
       if (!att) continue;
-      let shouldClose = false;
-      let reason = "Authorization invalidated";
-      if (opts.requireAuthenticated && !att.authenticated) {
-        shouldClose = true;
-        reason = "Workspace locked — access token required";
-      } else if (opts.revokedTokenId && att.tokenId === opts.revokedTokenId) {
-        shouldClose = true;
-        reason = "Access token revoked";
-      } else if (opts.revokedGrantJti && att.grantJti === opts.revokedGrantJti) {
-        shouldClose = true;
-        reason = "Capability grant revoked";
-      }
-      if (shouldClose) {
+      const reason = getSocketEvictionReason(att, opts);
+      if (reason) {
         try {
           ws.close(4001, reason);
           closed += 1;

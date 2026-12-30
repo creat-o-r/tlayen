@@ -154,7 +154,14 @@ describe("Cross-Layer Congruency Guard", () => {
   it("ensures every <sc-*> custom element referenced is defined with customElements.define", async () => {
     const { fs, path } = await loadNodeModules();
     const { appJs, appUiFiles } = readAllPublicSources(fs, path);
-    const allSources = [{ name: "app.js", code: appJs }, ...appUiFiles];
+    const coreDir = path.join("public", "core");
+    const coreFiles = fs.existsSync(coreDir)
+      ? fs
+          .readdirSync(coreDir)
+          .filter((f) => f.endsWith(".js"))
+          .map((f) => ({ name: `core/${f}`, code: fs.readFileSync(path.join(coreDir, f), "utf8") }))
+      : [];
+    const allSources = [{ name: "app.js", code: appJs }, ...appUiFiles, ...coreFiles];
 
     const defined = new Set<string>();
     const used = new Set<string>();

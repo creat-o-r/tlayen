@@ -340,3 +340,65 @@ export function formatCdcStreamResponse(
   });
 }
 
+export interface TokenPolicyMetaLike {
+  policy: unknown;
+  useCount: number;
+  boundDeviceDid: string | null;
+  seenDevices: unknown[];
+  approvedDevices: unknown[];
+  pendingDevices: unknown[];
+  lastUsedAt: string | null;
+  lastColo: string | null;
+}
+
+/**
+ * Decorates a public access token record with runtime device/policy metadata.
+ */
+export function decoratePublicTokenWithMeta<TBase extends object, TMeta extends TokenPolicyMetaLike>(
+  basePublicToken: TBase,
+  meta: TMeta,
+) {
+  return {
+    ...basePublicToken,
+    policy: meta.policy,
+    useCount: meta.useCount,
+    boundDeviceDid: meta.boundDeviceDid,
+    distinctDeviceCount: meta.seenDevices.length,
+    approvedDevices: meta.approvedDevices,
+    pendingDevices: meta.pendingDevices,
+    lastUsedAt: meta.lastUsedAt,
+    lastColo: meta.lastColo,
+  };
+}
+
+export interface SocketEvictionCheckInput {
+  authenticated?: boolean;
+  tokenId?: string;
+  grantJti?: string;
+}
+
+export interface SocketEvictionCheckRule {
+  revokedTokenId?: string;
+  revokedGrantJti?: string;
+  requireAuthenticated?: boolean;
+}
+
+/**
+ * Returns the WebSocket close reason if the session must be evicted, or null otherwise.
+ */
+export function getSocketEvictionReason(
+  session: SocketEvictionCheckInput,
+  rule: SocketEvictionCheckRule,
+): string | null {
+  if (rule.requireAuthenticated && !session.authenticated) {
+    return "Workspace locked — access token required";
+  }
+  if (rule.revokedTokenId && session.tokenId === rule.revokedTokenId) {
+    return "Access token revoked";
+  }
+  if (rule.revokedGrantJti && session.grantJti === rule.revokedGrantJti) {
+    return "Capability grant revoked";
+  }
+  return null;
+}
+

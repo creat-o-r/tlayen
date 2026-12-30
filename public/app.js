@@ -1319,123 +1319,42 @@ function collectCrossSpaceSummary() {
   };
 }
 
+let crossSpaceClientModPromise = null;
+function loadCrossSpaceClient() {
+  if (!crossSpaceClientModPromise) {
+    crossSpaceClientModPromise = import("/core/cross-space.js");
+  }
+  return crossSpaceClientModPromise;
+}
+
 async function ensureRemoteCellSnapshot(targetCell) {
-  const norm = slugifyWorkspace(targetCell);
-  if (!norm) return null;
-  if (norm === state.cellId && state.rawProjection) {
-    return { status: "ready", schema: state.rawSchema, projection: state.rawProjection };
-  }
-  const mounted = mountedCellStore.get(norm);
-  if (mounted?.projection) return mounted;
-  const cached = remoteCellSnapshotCache.get(norm);
-  if (cached) return cached;
-  remoteCellSnapshotCache.set(norm, { status: "loading" });
-  try {
-    const res = await cellFetch(`/api/cells/${encodeURIComponent(norm)}/state`, {}, norm);
-    if (res.status === 401 || res.status === 403) {
-      const restricted = { status: "restricted" };
-      remoteCellSnapshotCache.set(norm, restricted);
-      document.querySelectorAll(`sc-record-embed[cell="${CSS.escape(norm)}"]`).forEach((el) => el.render?.());
-      return restricted;
-    }
-    if (!res.ok) {
-      const failed = { status: "unavailable" };
-      remoteCellSnapshotCache.set(norm, failed);
-      document.querySelectorAll(`sc-record-embed[cell="${CSS.escape(norm)}"]`).forEach((el) => el.render?.());
-      return failed;
-    }
-    const data = await res.json();
-    const ready = {
-      status: "ready",
-      schema: data.schema,
-      projection: data.projection,
-      chain: data.chain,
-      catalog: data.catalog,
-      eventCount: data.events?.length ?? 0,
-      installedAppIds: data.installedAppIds,
-      presence: data.presence,
-    };
-    remoteCellSnapshotCache.set(norm, ready);
-    document.querySelectorAll(`sc-record-embed[cell="${CSS.escape(norm)}"]`).forEach((el) => el.render?.());
-    return ready;
-  } catch {
-    const offline = { status: "unavailable" };
-    remoteCellSnapshotCache.set(norm, offline);
-    return offline;
-  }
+  const mod = await loadCrossSpaceClient();
+  return mod.ensureRemoteCellSnapshot({
+    targetCell,
+    state,
+    mountedCellStore,
+    remoteCellSnapshotCache,
+    slugifyWorkspace,
+    cellFetch,
+  });
 }
 
 async function sendRecordEnvelopeToSpace(entityId, recordId, targetCellId) {
-  const dest = slugifyWorkspace(targetCellId);
-  if (!dest) return;
-  const parsed = parseShardedId(String(recordId || ""));
-  const originCell = parsed?.cellId || state.cellId;
-  const rawId = parsed ? parsed.rawId : String(recordId || "");
-  const def = state.schema?.entities?.[entityId];
-  const rec = state.projection?.entities?.[entityId]?.[recordId];
-  const title = String(rec?.data?.[def?.titleField || "alias"] || rawId);
-  const embedTok = `[[embed:@${originCell}/${entityId}:${rawId}]]`;
-
-  const snap = await ensureRemoteCellSnapshot(dest);
-  const destIntents = snap?.schema?.intents || {};
-  let intentId = "";
-  let payload = {};
-  if (destIntents["chat.sendMessage"]) {
-    intentId = "chat.sendMessage";
-    payload = {
-      roomKey: "#general",
-      roomLabel: "#general",
-      scopeKind: "workspace",
-      kind: "message",
-      body: `Shared ${def?.label || entityId} ${title} from @${originCell}\n${embedTok}`,
-    };
-  } else if (destIntents["collab.createNote"]) {
-    intentId = "collab.createNote";
-    payload = {
-      alias: `#shared-${rawId.slice(0, 18)}`,
-      content: `Shared from @${originCell}: ${title}\n\n${embedTok}`,
-    };
-  } else {
-    const builders = Array.from(shareEnvelopeRegistry.values()).sort((a, b) => a.order - b.order);
-    let matched = null;
-    for (const builder of builders) {
-      try {
-        const res = builder.build({ destIntents, originCell, entityId, rawId, title, embedTok, def });
-        if (res?.intentId) {
-          matched = res;
-          break;
-        }
-      } catch { /* isolate envelope builder errors */ }
-    }
-    if (matched) {
-      intentId = matched.intentId;
-      payload = matched.payload || {};
-    } else {
-      await navigator.clipboard?.writeText(embedTok);
-      toast(`Copied ${embedTok} — set up @${dest} first to post envelopes.`, "info");
-      return;
-    }
-  }
-
-  const res = await cellFetch(
-    `/api/cells/${encodeURIComponent(dest)}/intents`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        intentId,
-        payload,
-        actor: { id: state.sessionId ? `session:${state.sessionId}` : undefined, alias: state.alias },
-      }),
-    },
-    dest,
-  );
-  const json = await res.json();
-  if (!res.ok || !json.ok) throw new Error(json.error || `Could not send envelope to @${dest}.`);
-  if (getActiveMountedWorkspaces().includes(dest)) {
-    await fetchMountedCellSnapshot(dest);
-  }
-  toast(`Sent live @${originCell} card to @${dest}!`, "success");
+  const mod = await loadCrossSpaceClient();
+  return mod.sendRecordEnvelopeToSpace({
+    entityId,
+    recordId,
+    targetCellId,
+    state,
+    shareEnvelopeRegistry,
+    slugifyWorkspace,
+    parseShardedId,
+    ensureRemoteSnapshot: ensureRemoteCellSnapshot,
+    cellFetch,
+    getActiveMountedWorkspaces,
+    fetchMountedCellSnapshot,
+    toast,
+  });
 }
 
 function darkenHex(hex, factor = 0.84) {
@@ -3824,134 +3743,16 @@ function renderEmbedPickerHtml(attrName = "data-insert-embed") {
     .join("")}</div>`;
 }
 
-// ---------- True Sandboxed Third-Party App Frame (<sc-sandbox-frame>) ----------
-function parseSafeSandboxUrl(rawSrc) {
-  if (!rawSrc || typeof rawSrc !== "string") return null;
-  try {
-    const parsed = new URL(rawSrc.trim(), location.origin);
-    const isLocalHttp =
-      parsed.protocol === "http:" &&
-      parsed.origin === location.origin &&
-      (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1");
-    if (parsed.protocol !== "https:" && !isLocalHttp) return null;
-    return parsed;
-  } catch {
-    return null;
-  }
-}
-
-class ScSandboxFrame extends HTMLElement {
-  constructor() {
-    super();
-    this._onMessage = this._handleMessage.bind(this);
-    this._iframe = null;
-    this._targetOrigin = null;
-  }
-  connectedCallback() {
-    const rawSrc = this.getAttribute("src") || "";
-    const title = this.getAttribute("title") || "Sandboxed App";
-    const parsed = parseSafeSandboxUrl(rawSrc);
-    if (!parsed) {
-      this.innerHTML = `<p class="page-desc">Invalid or blocked sandboxed app URL (HTTPS required).</p>`;
-      return;
-    }
-    this._targetOrigin = parsed.origin;
-    this.innerHTML = `<div class="sandbox-frame-wrap">
-      <div class="sandbox-frame-badge"><span class="badge">Sandboxed App</span> <span class="mono">${escapeHtml(this.getAttribute("app-id") || "external")}</span></div>
-      <iframe sandbox="allow-scripts" referrerpolicy="no-referrer" title="${escapeHtml(title)}" src="${escapeHtml(parsed.toString())}"></iframe>
-    </div>`;
-    this._iframe = this.querySelector("iframe");
-    window.addEventListener("message", this._onMessage);
-    this._iframe?.addEventListener("load", () => this.pushState());
-  }
-  disconnectedCallback() {
-    window.removeEventListener("message", this._onMessage);
-  }
-  pushState() {
-    if (!this._iframe?.contentWindow || !this._targetOrigin) return;
-    const appId = (this.getAttribute("app-id") || "").trim();
-    const allowedEntities = (this.getAttribute("allowed-entities") || "")
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const allowAllEntities = allowedEntities.includes("*");
-    const rawEntities = state.rawProjection?.entities || state.projection?.entities || {};
-    const scopedEntities = {};
-    for (const [eid, bucket] of Object.entries(rawEntities)) {
-      const ownedByApp = appId && state.schema?.entities?.[eid]?.appId === appId;
-      if (allowAllEntities || ownedByApp || allowedEntities.includes(eid)) {
-        const cleanBucket = {};
-        for (const [rid, rec] of Object.entries(bucket || {})) {
-          const hasEnc = Object.values(rec?.data || {}).some((v) => typeof v === "string" && v.startsWith("enc:v1:"));
-          if (!hasEnc) cleanBucket[rid] = rec;
-        }
-        scopedEntities[eid] = cleanBucket;
-      }
-    }
-    this._iframe.contentWindow.postMessage(
-      {
-        type: "sc:state",
-        cellId: state.cellId,
-        appId: appId || null,
-        alias: state.alias || "@visitor",
-        entities: scopedEntities,
-        registers: state.projection?.registers || {},
-      },
-      this._targetOrigin,
-    );
-  }
-  async _handleMessage(event) {
-    if (!this._iframe || event.source !== this._iframe.contentWindow) return;
-    if (this._targetOrigin && event.origin !== "null" && event.origin !== this._targetOrigin) return;
-    const replyOrigin = event.origin === "null" ? "*" : this._targetOrigin || event.origin;
-    const msg = event.data;
-    if (!msg || typeof msg !== "object") return;
-    if (msg.type === "sc:ready") {
-      this.pushState();
-      return;
-    }
-    if (msg.type === "sc:dispatch" && typeof msg.intentId === "string") {
-      const intentId = msg.intentId.trim();
-      const allowed = (this.getAttribute("allowed-intents") || "")
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const intentDef = state.schema?.intents?.[intentId];
-      const mutatesSigningKeys = Boolean(
-        intentDef?.fields?.some((f) => f.name === "signingPubKey"),
-      );
-      const isProtectedNamespace = intentId.startsWith("kernel.") || mutatesSigningKeys;
-      if (isProtectedNamespace || allowed.length === 0 || !allowed.includes(intentId)) {
-        this._iframe.contentWindow?.postMessage(
-          {
-            type: "sc:ack",
-            requestId: msg.requestId,
-            ok: false,
-            error: `Intent "${intentId}" is not permitted for this sandboxed frame.`,
-          },
-          replyOrigin,
-        );
-        return;
-      }
-      try {
-        const res = await dispatchIntent(intentId, msg.payload || {});
-        this._iframe.contentWindow?.postMessage(
-          { type: "sc:ack", requestId: msg.requestId, ok: true, result: res },
-          replyOrigin,
-        );
-      } catch (err) {
-        this._iframe.contentWindow?.postMessage(
-          { type: "sc:ack", requestId: msg.requestId, ok: false, error: err.message },
-          replyOrigin,
-        );
-      }
-    }
-  }
-}
-
-if (!customElements.get("sc-sandbox-frame")) {
-  customElements.define("sc-sandbox-frame", ScSandboxFrame);
-}
+// ---------- True Sandboxed Third-Party App Frame (<sc-sandbox-frame>) (delegated to /core/sandbox-frame.js) ----------
+import("/core/sandbox-frame.js")
+  .then((mod) =>
+    mod.defineSandboxFrameElement({
+      getState: () => state,
+      escapeHtml,
+      dispatchIntent,
+    }),
+  )
+  .catch(() => {});
 
 function renderDeclarativeLayout(node) {
   if (!node || typeof node !== "object") return "";
@@ -4672,23 +4473,22 @@ function buildInviteUrl(secret, opts = {}) {
   return url.toString();
 }
 
-async function createCredential(spec = {}) {
-  const res = await cellFetch(`/api/cells/${encodeURIComponent(state.cellId)}/tokens`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      label: spec.label || "@invited-peer",
-      scopes: Array.isArray(spec.scopes) && spec.scopes.length ? spec.scopes : ["write"],
-      ...(Array.isArray(spec.allowedIntents) && spec.allowedIntents.length ? { allowedIntents: spec.allowedIntents } : {}),
-      ...(spec.preset ? { preset: spec.preset } : {}),
-      ...(spec.policy ? { policy: spec.policy } : {}),
-      actor: { alias: state.alias },
-    }),
-  });
-  const json = await res.json().catch(() => ({}));
-  if (!res.ok || !json.ok) {
-    throw new Error(json.error || "Could not create credential.");
+let credentialsClientModPromise = null;
+function loadCredentialsClient() {
+  if (!credentialsClientModPromise) {
+    credentialsClientModPromise = import("/core/credentials-client.js");
   }
+  return credentialsClientModPromise;
+}
+
+async function createCredential(spec = {}) {
+  const mod = await loadCredentialsClient();
+  const json = await mod.createCredentialRequest({
+    cellId: state.cellId,
+    alias: state.alias,
+    spec,
+    cellFetch,
+  });
   state.tokens = json.tokens || state.tokens;
   state.accessMode = json.accessMode || state.accessMode;
   state.lastCreatedTokenSecret = json.secret || null;
@@ -4698,18 +4498,13 @@ async function createCredential(spec = {}) {
 }
 
 async function updateCredentialPolicy(tokenId, patch = {}) {
-  const res = await cellFetch(
-    `/api/cells/${encodeURIComponent(state.cellId)}/tokens/${encodeURIComponent(tokenId)}/policy`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(patch),
-    },
-  );
-  const json = await res.json().catch(() => ({}));
-  if (!res.ok || !json.ok) {
-    throw new Error(json.error || "Could not update credential policy.");
-  }
+  const mod = await loadCredentialsClient();
+  const json = await mod.updateCredentialPolicyRequest({
+    cellId: state.cellId,
+    tokenId,
+    patch,
+    cellFetch,
+  });
   if (json.tokens) state.tokens = json.tokens;
   if (json.accessAlerts) state.accessAlerts = json.accessAlerts;
   updateChrome();
@@ -4718,14 +4513,12 @@ async function updateCredentialPolicy(tokenId, patch = {}) {
 }
 
 async function revokeCredential(tokenId) {
-  const res = await cellFetch(
-    `/api/cells/${encodeURIComponent(state.cellId)}/tokens/${encodeURIComponent(tokenId)}`,
-    { method: "DELETE" },
-  );
-  const json = await res.json().catch(() => ({}));
-  if (!res.ok || !json.ok) {
-    throw new Error(json.error || "Could not revoke credential.");
-  }
+  const mod = await loadCredentialsClient();
+  const json = await mod.revokeCredentialRequest({
+    cellId: state.cellId,
+    tokenId,
+    cellFetch,
+  });
   if (json.tokens) state.tokens = json.tokens;
   if (json.accessAlerts) state.accessAlerts = json.accessAlerts;
   updateChrome();
@@ -4734,13 +4527,12 @@ async function revokeCredential(tokenId) {
 }
 
 async function fetchAccessLog(limit = 200) {
-  const res = await cellFetch(
-    `/api/cells/${encodeURIComponent(state.cellId)}/access-log?limit=${encodeURIComponent(String(limit))}`,
-  );
-  const json = await res.json().catch(() => ({}));
-  if (!res.ok || !json.ok) {
-    throw new Error(json.error || "Could not load access log.");
-  }
+  const mod = await loadCredentialsClient();
+  const json = await mod.fetchAccessLogRequest({
+    cellId: state.cellId,
+    limit,
+    cellFetch,
+  });
   if (json.summary) state.accessAlerts = json.summary;
   if (json.tokens) state.tokens = json.tokens;
   updateChrome();
@@ -14006,7 +13798,7 @@ function openCommentsDialog(entityId, recordId) {
   openRecordDrawer(entityId, recordId, "discussion");
 }
 
-// ---------- Quick Jump Command Palette (Cmd/Ctrl+K) ----------
+// ---------- Quick Jump Command Palette (Cmd/Ctrl+K) (delegated to /core/command-palette.js) ----------
 const commandDialog = document.getElementById("command-dialog");
 const commandInput = document.getElementById("command-input");
 const commandResults = document.getElementById("command-results");
@@ -14016,258 +13808,51 @@ if (shortcutKbd && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.
   shortcutKbd.textContent = "⌘K";
 }
 
-let commandFiltered = [];
-let commandActiveIdx = 0;
-
-function buildCommandItems() {
-  const items = [];
-  const installedApps = state.schema?.apps || [];
-  const entities = Object.values(state.schema?.entities || {}).filter((e) => !e.navHidden);
-  const registers = Object.values(state.schema?.registers || {});
-
-  const eligibleShells = listEligibleShells();
-  for (const sh of eligibleShells) {
-    items.push({
-      group: "Experiences",
-      title: `${sh.label} Experience`,
-      desc: sh.tagline || `Switch whole UI to ${sh.label}`,
-      hint: "shell",
-      run: () => switchShell(sh.id, false),
-    });
+let commandPaletteCtrlPromise = null;
+function loadCommandPaletteController() {
+  if (!commandPaletteCtrlPromise) {
+    commandPaletteCtrlPromise = import("/core/command-palette.js").then((mod) =>
+      mod.createCommandPaletteController({
+        commandDialog,
+        commandInput,
+        commandResults,
+        escapeHtml,
+        isImeComposing,
+        closeTopLayer,
+        attachAnimatedCancel,
+        getContext: () => ({
+          state,
+          listEligibleShells,
+          switchShell,
+          navigateTo,
+          collectCrossSpaceSummary,
+          openRecordDrawer,
+          openIntentDialog,
+          getActiveMountedWorkspaces,
+          switchWorkspace,
+          toggleMountWorkspace,
+          launchQuickPackSpace,
+          createRandomWorkspace,
+          oneClickInvite,
+          copyShareLink,
+          getResolvedSystemScheme,
+          setColorSchemePreference,
+          toast,
+        }),
+      }),
+    );
   }
-
-  if (installedApps.length > 0) {
-    items.push({ group: "Views", title: "Inbox", desc: "Prioritized tasks, alerts & updates", hint: "view", run: () => navigateTo("overview") });
-  }
-  for (const e of entities) {
-    items.push({
-      group: "Views",
-      title: e.pluralLabel,
-      desc: e.description,
-      hint: e.appId,
-      run: () => navigateTo(`entity:${e.id}`),
-    });
-  }
-  items.push({
-    group: "Views",
-    title: "App Stack",
-    desc: `Inspect stack & catalog (${installedApps.length} installed)`,
-    hint: "view",
-    run: () => navigateTo("apps"),
-  });
-  const csCmd = collectCrossSpaceSummary();
-  items.push({
-    group: "Views",
-    title: "Cross-Space",
-    desc: `${csCmd.activeMounts.length} mounted · ${csCmd.pendingInboundEnvelopes.length} pending envelope(s) · ${csCmd.linkedRemoteSpaces.length} linked`,
-    hint: "view",
-    run: () => navigateTo("cross-space"),
-  });
-  if (registers.length > 0) {
-    items.push({ group: "Views", title: "Ledgers", desc: `${registers.length} balance sheet(s)`, hint: "view", run: () => navigateTo("registers") });
-  }
-  items.push(
-    { group: "Views", title: "History", desc: `${state.events.length} recorded changes`, hint: "view", run: () => navigateTo("events") },
-    { group: "Views", title: "Settings", desc: "Appearance, access & API", hint: "view", run: () => navigateTo("schema") },
-  );
-
-  for (const [eid, eDef] of Object.entries(state.schema?.entities || {})) {
-    if (eid === "chat.message") continue;
-    for (const rec of Object.values(state.projection?.entities?.[eid] || {}).slice(0, 25)) {
-      const title = String(rec.data?.[eDef.titleField || "alias"] || rec.id);
-      const originSuffix = rec._originCell && rec._originCell !== state.cellId ? ` · @${rec._originCell}` : "";
-      items.push({
-        group: "Records",
-        title,
-        desc: `${eDef.label}${originSuffix}`,
-        hint: "open",
-        run: () => openRecordDrawer(eid, rec.id, "details"),
-      });
-    }
-  }
-
-  for (const intent of Object.values(state.schema?.intents || {})) {
-    if (intent.category === "kernel" || intent.id === "core.addComment" || intent.id === "collab.updateNote") continue;
-    items.push({
-      group: "Actions",
-      title: intent.label,
-      desc: intent.description,
-      hint: intent.appId,
-      run: () => openIntentDialog(intent.id),
-    });
-  }
-
-  const mountedSetForCmd = new Set(getActiveMountedWorkspaces());
-  for (const slug of state.workspaces) {
-    if (slug === state.cellId) continue;
-    const isMounted = mountedSetForCmd.has(slug);
-    items.push({
-      group: "Spaces",
-      title: `@${slug}`,
-      desc: isMounted ? "Mounted · Switch space" : "Switch space",
-      hint: "space",
-      run: () => switchWorkspace(slug),
-    });
-    if (!isMounted) {
-      items.push({
-        group: "Spaces",
-        title: `Mount @${slug}`,
-        desc: `Merge @${slug} live into unified views`,
-        hint: "mount",
-        run: () => toggleMountWorkspace(slug),
-      });
-    }
-  }
-  items.push(
-    {
-      group: "Spaces",
-      title: "Start Social Feed Space",
-      desc: "Spin up a fresh Social-first feed, circle stories & local barter space in one click",
-      hint: "1-click",
-      run: () => launchQuickPackSpace("social"),
-    },
-    {
-      group: "Spaces",
-      title: "Start Friends & Projects Space",
-      desc: "Spin up a fresh Friends & Acquaintances projects + chats space in one click",
-      hint: "1-click",
-      run: () => launchQuickPackSpace("friends"),
-    },
-    {
-      group: "Spaces",
-      title: "New space",
-      desc: "Create a fresh space",
-      hint: "new",
-      run: () => createRandomWorkspace(),
-    },
-    {
-      group: "Quick",
-      title: "One-click invite link",
-      desc: "Copy an instant join & chat link for friends or acquaintances",
-      hint: "invite",
-      run: () => oneClickInvite({ skipIntent: true }),
-    },
-    {
-      group: "Quick",
-      title: "Copy link",
-      desc: "Copy link to this view",
-      hint: "share",
-      run: () => copyShareLink(),
-    },
-    {
-      group: "Quick",
-      title: "Theme: System",
-      desc: `Currently ${getResolvedSystemScheme()}`,
-      hint: "theme",
-      run: () => { setColorSchemePreference("system"); toast("Theme set to system.", "success"); },
-    },
-    {
-      group: "Quick",
-      title: "Theme: Light",
-      desc: "Use light appearance",
-      hint: "theme",
-      run: () => { setColorSchemePreference("light"); toast("Light theme enabled.", "success"); },
-    },
-    {
-      group: "Quick",
-      title: "Theme: Dark",
-      desc: "Use dark appearance",
-      hint: "theme",
-      run: () => { setColorSchemePreference("dark"); toast("Dark theme enabled.", "success"); },
-    },
-  );
-  return items;
-}
-
-function renderCommandResults() {
-  if (!commandResults) return;
-  const q = (commandInput?.value || "").trim().toLowerCase();
-  const all = buildCommandItems();
-  commandFiltered = q
-    ? all.filter((it) => `${it.group} ${it.title} ${it.desc} ${it.hint}`.toLowerCase().includes(q))
-    : all;
-  if (commandActiveIdx >= commandFiltered.length) commandActiveIdx = 0;
-
-  if (commandFiltered.length === 0) {
-    commandResults.innerHTML = `<div class="command-empty">No matches for "${escapeHtml(commandInput.value)}".</div>`;
-    return;
-  }
-
-  let lastGroup = "";
-  commandResults.innerHTML = commandFiltered
-    .map((it, idx) => {
-      const groupHtml =
-        it.group !== lastGroup
-          ? `<div class="command-group-label" role="presentation">${escapeHtml(it.group)}</div>`
-          : "";
-      lastGroup = it.group;
-      return `${groupHtml}
-        <button type="button" class="command-item${idx === commandActiveIdx ? " active" : ""}" role="option" aria-selected="${idx === commandActiveIdx}" data-cmd-idx="${idx}">
-          <span class="command-item-main">
-            <span class="command-item-title">${escapeHtml(it.title)}</span>
-            <span class="command-item-desc">${escapeHtml(it.desc)}</span>
-          </span>
-          <span class="kbd">${escapeHtml(it.hint)}</span>
-        </button>`;
-    })
-    .join("");
-}
-
-function executeCommandAt(idx) {
-  const item = commandFiltered[idx];
-  if (!item) return;
-  closeTopLayer(commandDialog);
-  item.run();
+  return commandPaletteCtrlPromise;
 }
 
 function openCommandPalette() {
   if (!commandDialog) return;
-  if (commandDialog.open) {
-    closeTopLayer(commandDialog);
-    return;
-  }
-  commandInput.value = "";
-  commandActiveIdx = 0;
-  renderCommandResults();
-  commandDialog.showModal();
-  commandInput.focus();
+  loadCommandPaletteController()
+    .then((ctrl) => ctrl.toggle())
+    .catch(() => {});
 }
 
-if (commandDialog) {
-  attachAnimatedCancel(commandDialog);
-  commandDialog.addEventListener("close", () => { commandDialog.returnValue = ""; });
-  document.getElementById("command-dialog-close")?.addEventListener("click", () => closeTopLayer(commandDialog));
-  openCommandBtn?.addEventListener("click", openCommandPalette);
-  commandInput?.addEventListener("input", () => {
-    commandActiveIdx = 0;
-    renderCommandResults();
-  });
-  commandInput?.addEventListener("keydown", (e) => {
-    if (e.key === "ArrowDown") {
-      e.preventDefault();
-      if (commandFiltered.length > 0) {
-        commandActiveIdx = (commandActiveIdx + 1) % commandFiltered.length;
-        renderCommandResults();
-        commandResults.querySelector(`[data-cmd-idx="${commandActiveIdx}"]`)?.scrollIntoView({ block: "nearest" });
-      }
-    } else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      if (commandFiltered.length > 0) {
-        commandActiveIdx = (commandActiveIdx - 1 + commandFiltered.length) % commandFiltered.length;
-        renderCommandResults();
-        commandResults.querySelector(`[data-cmd-idx="${commandActiveIdx}"]`)?.scrollIntoView({ block: "nearest" });
-      }
-    } else if (e.key === "Enter") {
-      e.preventDefault();
-      if (isImeComposing(e)) return;
-      executeCommandAt(commandActiveIdx);
-    }
-  });
-  commandResults?.addEventListener("click", (e) => {
-    const btn = e.target.closest("[data-cmd-idx]");
-    if (btn) executeCommandAt(Number(btn.dataset.cmdIdx));
-  });
-}
+openCommandBtn?.addEventListener("click", openCommandPalette);
 
 document.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
