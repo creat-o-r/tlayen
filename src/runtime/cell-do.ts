@@ -13,6 +13,13 @@ import {
   resolveTrustedIssuerPubKeys,
 } from "./cell-coordinator";
 import {
+  RELAY_EPOCHS_META_KEY,
+  parseRelayEpochState,
+  serializeRelayEpochState,
+  upsertRelayEpoch,
+} from "./e2ee-relay";
+import type { RelayEpochEnvelope } from "../kernel/e2ee";
+import {
   APP_PACKS,
   APP_REGISTRY,
   createCellEngine,
@@ -2511,6 +2518,59 @@ export class SovereignCellDO extends DurableObject<Env> {
     const engine = createCellEngine(id, this.store);
     const bundle: CellExportBundle = await engine.exportBundle();
     return JSON.stringify(bundle, null, 2);
+  }
+
+  async getRelayEpochs(cellId: string): Promise<string> {
+    const id = this.resolveCellId(cellId);
+    const state = parseRelayEpochState(this.store.getMeta(RELAY_EPOCHS_META_KEY));
+    return JSON.stringify({
+      ok: true,
+      cellId: id,
+      activeEpochId: state.activeEpochId,
+      epochCount: Object.keys(state.epochs).length,
+      epochs: state.epochs,
+      updatedAt: state.updatedAt,
+    });
+  }
+
+  async upsertRelayEpoch(
+    cellId: string,
+    bodyText: string,
+  ): Promise<{ ok: boolean; status: number; body: string }> {
+    return this.runSerializedWrite(async () => {
+      const id = this.resolveCellId(cellId);
+      let body: { epoch?: RelayEpochEnvelope; makeActive?: boolean } | null = null;
+      try {
+        body = JSON.parse(bodyText) as { epoch?: RelayEpochEnvelope; makeActive?: boolean };
+      } catch {
+        return {
+          ok: false,
+          status: 400,
+          body: JSON.stringify({ ok: false, error: "Invalid JSON payload." }),
+        };
+      }
+      if (!body?.epoch?.epochId || typeof body.epoch.epochNumber !== "number" || !body.epoch.wrappedKeyBox) {
+        return {
+          ok: false,
+          status: 400,
+          body: JSON.stringify({ ok: false, error: "Valid encrypted RelayEpochEnvelope is required." }),
+        };
+      }
+      const prev = parseRelayEpochState(this.store.getMeta(RELAY_EPOCHS_META_KEY));
+      const next = upsertRelayEpoch(prev, body.epoch, body.makeActive !== false);
+      this.store.setMeta(RELAY_EPOCHS_META_KEY, serializeRelayEpochState(next));
+      return {
+        ok: true,
+        status: 200,
+        body: JSON.stringify({
+          ok: true,
+          cellId: id,
+          activeEpochId: next.activeEpochId,
+          epochCount: Object.keys(next.epochs).length,
+          updatedAt: next.updatedAt,
+        }),
+      };
+    });
   }
 
   async getEvents(

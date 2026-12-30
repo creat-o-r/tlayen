@@ -697,7 +697,7 @@ async function handleWorkerFetch(request: Request, env: Env): Promise<Response> 
       }
 
       // Cell REST endpoints: /api/cells/:cellId/:action
-      const cellMatch = /^\/api\/cells\/([^/]+)\/(state|intents|dry-run|mcp|seed|demo-suite|family-suite|replay|events\/stream|events|export|import|archive|auth|tokens|access|access-log|invites\/redeem|envelopes|grants|sessions)$/.exec(pathname);
+      const cellMatch = /^\/api\/cells\/([^/]+)\/(state|intents|dry-run|mcp|seed|demo-suite|family-suite|replay|events\/stream|events|export|import|archive|auth|tokens|access|access-log|invites\/redeem|envelopes|e2ee\/epochs|grants|sessions)$/.exec(pathname);
       if (cellMatch) {
         const cellId = normalizeCellId(decodeURIComponent(cellMatch[1]));
         if (!cellId) {
@@ -1199,6 +1199,31 @@ async function handleWorkerFetch(request: Request, env: Env): Promise<Response> 
             });
           }
           return formatCellExportResponse({ cellId, bundle, format: "ndjson" });
+        }
+
+        if (action === "e2ee/epochs" && request.method === "GET") {
+          const auth = await stub.authorize(cellId, "read", rawToken);
+          if (!auth.ok) {
+            return jsonResponse(
+              { ok: false, error: auth.error, ...(auth.pendingApproval ? { pendingApproval: true } : {}) },
+              auth.status ?? 401,
+            );
+          }
+          const json = await stub.getRelayEpochs(cellId);
+          return rawJsonResponse(json);
+        }
+
+        if (action === "e2ee/epochs" && request.method === "POST") {
+          const auth = await stub.authorize(cellId, "admin", rawToken);
+          if (!auth.ok) {
+            return jsonResponse(
+              { ok: false, error: auth.error, ...(auth.pendingApproval ? { pendingApproval: true } : {}) },
+              auth.status ?? 401,
+            );
+          }
+          const bodyText = await request.text();
+          const result = await stub.upsertRelayEpoch(cellId, bodyText);
+          return rawJsonResponse(result.body, result.status);
         }
 
         if (action === "import" && request.method === "POST") {

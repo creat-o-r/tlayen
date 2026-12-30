@@ -444,12 +444,10 @@ Reconciled against **all 19 historical sessions in [CHATS_CONTEXT.md](../CHATS_C
 
 ### B. End-to-End Wiring of Milestone 4 Libraries
 - **CRDT convergence (`src/kernel/crdt.ts`):** *Partially wired (`v0.3.22`).* `kernel.mergeBranch` intent and `CellEngine.reconcileAndMergeBranch()` are now live (auto-anchoring 2-parent DAG merge frames for `consistency: "crdt"` while quarantining `causal` conflicts). Reconnect-time transport auto-trigger remains open.
-- **Blind-relay E2EE (`src/kernel/e2ee.ts` + `src/runtime/e2ee-relay.ts`):** *Core runtime layer shipped (`v0.3.24`).* `src/runtime/e2ee-relay.ts` adds epoch persistence (`e2ee_relay_epochs_json`), `revokeAndRotateRelayEpoch()`, and ciphertext-only DAG integrity verification. HTTP/WS relay endpoints & revocation UI remain open.
+- **Blind-relay E2EE (`src/kernel/e2ee.ts` + `src/runtime/e2ee-relay.ts`):** *Epoch storage & multi-host HTTP parity shipped (`v0.3.24–v0.3.26`).* `GET/POST /api/cells/:id/e2ee/epochs` live across Cloudflare DO, Worker, and StandaloneHost (zero plaintext DEKs on host). Client revocation rotation UI remains open.
 - **Local-first replica & offline queue (`src/kernel/replica.ts` + `public/core/replica-worker.js`):**
-  - **Done (`v0.3.22`):** `payloadDigest` + Merkle-DAG hash + parent-linkage verification before append inside `replica-worker.js`.
-  - **Done (`v0.3.22`):** Paginated `replica:sync` across `hasMore` / `nextAfterSeq` (100-page safety cap).
-  - **Done (`v0.3.23`):** Lazy `replica-worker.js` client RPC helpers (`syncLocalReplica`, `enqueueOfflineIntent`, `getLocalReplicaStatus`) exposed on `SovereignCellUI` in `public/app.js`.
-  - **Open:** Bind automatic optimistic offline UI triggers (chat messages, activity toggles — Session 10) and optional `@sqlite.org/sqlite-wasm` adapter binary.
+  - **Done (`v0.3.22–v0.3.26`):** `payloadDigest` + Merkle-DAG hash + parent-linkage verification, paginated `replica:sync` (100-page cap), lazy `replica-worker.js` RPC client helpers in `public/app.js`, and automatic OPFS queue mirroring from `dispatchIntent()`'s `enqueueOffline()` alongside `localStorage`.
+  - **Open:** Optional `@sqlite.org/sqlite-wasm` adapter binary.
 
 ### C. Remaining Runtime & Frontend De-Monolithing (Measured at `a571488`)
 - **Continue `CellCoordinator` extraction:** `cell-coordinator.ts` now includes `formatCdcStreamResponse()` & `formatCellExportResponse()`, while `cell-do.ts` (`3,735` LOC) and `standalone-host.ts` (`2,680+` LOC) still share auth/token/state/archive orchestration; `engine.ts` is `2,500+` LOC (target `~700` LOC).
@@ -467,7 +465,7 @@ Reconciled against **all 19 historical sessions in [CHATS_CONTEXT.md](../CHATS_C
 - **Real outbound/inbound mail server integration testing** (*Sessions 16 & 19*): End-to-end verification of `scripts/mail-relay.mjs` against self-hosted/hosted providers (`Stalwart`, `Postal`, `Mailcow`, SMTP/webhook bounce handling) and inbound failure triage via `registerInboxProvider`.
 - **AI Copilot / scratchpad plugin in `#workspace-dock`** (*Session 10*): Mount a bounded AI assistant / scratchpad tab into the generic `#workspace-dock` right alongside `chat` (aligns with M5 Stigmergic AI).
 - **Open / decentralized third-party App Registry & untrusted iframe micro-frontends** (*Sessions 2 & 10, `WHITEPAPER.md`*): *Core shipped (`v0.3.22`).* Pure `src/kernel/app-registry.ts` (`appId@version#sha256` parser, SHA-256 verifier, `ExternalAppManifest` validator, `buildSandboxFramePolicy`) and `public/core/sandbox-bridge.js` (`<iframe sandbox="allow-scripts">` capability-scoped `postMessage` RPC bridge) are live; remote catalog discovery UI & install flow remain open.
-- **Per-pack seed scoping audit** (*Sessions 13 & 17*): Confirm installing a focused pack never seeds unrelated sample tasks/contacts from shared dependency apps.
+- **Per-pack seed scoping audit** (*Sessions 13 & 17*): **Done (`v0.3.25`).** Automated audit in `test/wave-m5-next.test.ts` confirms every `APP_PACKS` app seeds strictly its own apps or declared dependencies.
 - **Note on `insights` UX test links** (*Session 18*): Consent/share UI exists (`data-ins-share-link` in `insights-ui.js`); add automated E2E coverage once Playwright lands.
 - **Explicitly evaluated & rejected/deferred (do not build silently):**
   - *`kernel.retractEvents`* (*Session 13*): Rejected in favor of append-only app archive intents + `shred:v1:` crypto-shredding so causal history stays immutable.
@@ -477,10 +475,11 @@ Reconciled against **all 19 historical sessions in [CHATS_CONTEXT.md](../CHATS_C
 - **Docker image (`~320 MiB` — Done `v0.3.23`):** Multi-stage pre-bundled `Dockerfile` (`standalone-host.mjs` + `sqlite-store.mjs` + `ws`, zero devDeps); live-verified `/api/health`, `/.well-known/sovereign-cell.json`, and clean `SIGTERM` stop (**down ~80% from `1.62 GB`**).
 - **Verify `scripts/dev-deno.ts` live**: Requires a CI/host environment with Deno 2 installed (absent in current VM).
 - **CI/CD & Browser E2E:** *CI shipped (`v0.3.23`).* `.github/workflows/ci.yml` runs `npm run check`, `npm run test:conformance`, and `npm run test:distributions` on every push/PR to `main`. Expand CDP/Playwright coverage (`test:ui`) across SSR hydration, offline queue, real WebAuthn/OTP UI, custom-domain routing, and all `17` app UIs.
-- **Standalone conformance runner:** *Baseline shipped (`v0.3.22`).* `npm run test:conformance` (`scripts/conformance.mjs`) verifies 6 protocol invariants + optional `--url <origin>` live probe; expand with fuzz/property tests as M5 lands.
-- **Milestone 5 Foundation (*Active `v0.3.23–v0.3.24`*):**
+- **Standalone conformance runner:** *Shipped (`v0.3.22–v0.3.26`).* `npm run test:conformance` (`scripts/conformance.mjs`) verifies 7 protocol invariants (incl. `hosts.e2ee_epoch_parity`) + optional `--url <origin>` live probe.
+- **Milestone 5 Foundation (*Active `v0.3.23–v0.3.26`*):**
   - **Done (`v0.3.23`):** Pure `ProjectionIndexer` port + `extractIndexDocuments` + `buildJsonLdExport` (`src/kernel/indexer.ts`), disposable `SqliteProjectionIndexer` (`cell_idx_entities`, `cell_idx_fts` FTS5 w/ LIKE fallback in `src/runtime/sqlite-indexer.ts`), and cursor-resumable SSE/NDJSON CDC stream (`GET /api/cells/:id/events/stream?afterSeq=...`).
   - **Done (`v0.3.24`):** HTTP `?format=ndjson` & `?format=jsonld` / `Accept: application/ld+json` exports on `GET /api/cells/:id/export` (CF Workers + StandaloneHost via `formatCellExportResponse()`), reference disposable **`AppView` firehose aggregator** (`scripts/appview-indexer.mjs` / `npm run appview:sync`), and `src/runtime/e2ee-relay.ts`.
-  - **Open:** Parquet/Arrow exporters, downloadable read-only SQLite snapshots, Stigmergic AI reactor subscriptions (`maxAgentHops`), dynamic WASM app runtime, and Go/Rust standalone verifier CLI.
+  - **Done (`v0.3.25–v0.3.26`):** Pure Stigmergic AI reactor loop guard (`src/kernel/reactors.ts`, `maxAgentHops`), typed tabular/Parquet-schema & CSV exports (`src/kernel/tabular.ts`, `?format=csv` & `?format=parquet-schema`), `GET/POST /api/cells/:id/e2ee/epochs` parity across CF DO, Worker, and StandaloneHost, and OPFS queue mirroring in `public/app.js`.
+  - **Open:** Parquet binary writer, downloadable read-only SQLite snapshots, dynamic WASM app runtime, and Go/Rust standalone verifier CLI.
 
 

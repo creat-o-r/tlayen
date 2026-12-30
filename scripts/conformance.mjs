@@ -142,6 +142,21 @@ async function main() {
     workerHardened ? "digest/hash verification + paginated sync present" : "missing verification or pagination",
   );
 
+  // 7. Multi-host E2EE blind-relay epoch route parity
+  const indexSrc = fs.readFileSync(path.join(ROOT, "src/index.ts"), "utf8");
+  const standaloneSrc = fs.readFileSync(path.join(ROOT, "src/runtime/standalone-host.ts"), "utf8");
+  const doSrc = fs.readFileSync(path.join(ROOT, "src/runtime/cell-do.ts"), "utf8");
+  const e2eeParity =
+    indexSrc.includes('action === "e2ee/epochs"') &&
+    standaloneSrc.includes('action === "e2ee/epochs"') &&
+    doSrc.includes("getRelayEpochs(") &&
+    doSrc.includes("upsertRelayEpoch(");
+  record(
+    "hosts.e2ee_epoch_parity",
+    e2eeParity,
+    e2eeParity ? "CF DO, Worker, and StandaloneHost share e2ee/epochs parity" : "missing e2ee/epochs handler on one or more hosts",
+  );
+
   // 7. Optional live host conformance probe
   if (targetUrl) {
     const clean = targetUrl.replace(/\/+$/, "");

@@ -8178,6 +8178,12 @@ async function dispatchIntent(intentId, payload) {
       baseSeq: Number(state.projection?.lastSeq ?? 0),
     });
     saveOfflineQueue(queue);
+    void enqueueOfflineIntent({
+      idempotencyKey,
+      intentId,
+      effectiveDate,
+      payload: cleanPayload,
+    });
     const targetEntityId = state.schema?.intents?.[intentId]?.targetEntityId;
     if (targetEntityId && state.projection?.entities) {
       if (!state.projection.entities[targetEntityId]) state.projection.entities[targetEntityId] = {};
