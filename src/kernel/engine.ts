@@ -676,9 +676,12 @@ function coerceAndValidateField(
 
 export class CellEngine {
   private cachedSchema: CompiledCellSchema | null = null;
+  private cachedInstalledPins: InstalledAppPin[] | null = null;
+  private cachedProjection: CellProjection | null = null;
   private cachedLastSeq = -1;
   private cachedEventCount = -1;
   private cachedHeadHash = "";
+  private cachedMutationEpoch = -1;
 
   constructor(
     readonly cellId: string,
@@ -686,6 +689,62 @@ export class CellEngine {
     readonly registry: AppRegistry,
     readonly options: CellEngineOptions = {},
   ) {}
+
+  private readCacheKey(): {
+    last: StoredEvent | null;
+    lastSeq: number;
+    eventCount: number;
+    headHash: string;
+    mutationEpoch: number;
+  } {
+    const last = this.store.getLastEvent();
+    const lastSeq = last ? last.seq : 0;
+    const eventCount = this.store.getEventCount();
+    const headHash = last ? last.hash : GENESIS_HASH;
+    const mutationEpoch = this.store.getMutationEpoch?.() ?? 0;
+    return { last, lastSeq, eventCount, headHash, mutationEpoch };
+  }
+
+  private matchesCacheKey(key: {
+    lastSeq: number;
+    eventCount: number;
+    headHash: string;
+    mutationEpoch: number;
+  }): boolean {
+    return (
+      this.cachedLastSeq === key.lastSeq &&
+      this.cachedEventCount === key.eventCount &&
+      this.cachedHeadHash === key.headHash &&
+      this.cachedMutationEpoch === key.mutationEpoch
+    );
+  }
+
+  private syncCacheKey(key: {
+    lastSeq: number;
+    eventCount: number;
+    headHash: string;
+    mutationEpoch: number;
+  }): void {
+    if (!this.matchesCacheKey(key)) {
+      this.cachedSchema = null;
+      this.cachedInstalledPins = null;
+      this.cachedProjection = null;
+      this.cachedLastSeq = key.lastSeq;
+      this.cachedEventCount = key.eventCount;
+      this.cachedHeadHash = key.headHash;
+      this.cachedMutationEpoch = key.mutationEpoch;
+    }
+  }
+
+  private invalidateCache(): void {
+    this.cachedSchema = null;
+    this.cachedInstalledPins = null;
+    this.cachedProjection = null;
+    this.cachedLastSeq = -1;
+    this.cachedEventCount = -1;
+    this.cachedHeadHash = "";
+    this.cachedMutationEpoch = -1;
+  }
 
   private getInstalledHandlers(): AppRuntimeHandler[] {
     const out: AppRuntimeHandler[] = [];
@@ -770,14 +829,20 @@ export class CellEngine {
   }
 
   getInstalledApps(): InstalledAppPin[] {
+    const cacheKey = this.readCacheKey();
+    if (this.cachedInstalledPins && this.matchesCacheKey(cacheKey)) {
+      return this.cachedInstalledPins;
+    }
+    this.syncCacheKey(cacheKey);
+
     const installed = new Map<
       string,
       { pinnedVersion: string; installedAt: string; installedBy: string }
     >();
 
     const cp = this.store.getCheckpoint?.() ?? null;
-    const last = this.store.getLastEvent();
-    const totalCount = this.store.getEventCount();
+    const last = cacheKey.last;
+    const totalCount = cacheKey.eventCount;
     let eventsToScan: StoredEvent[] | null = null;
 
     if (
@@ -847,6 +912,7 @@ export class CellEngine {
         installedBy: pin.installedBy,
       });
     }
+    this.cachedInstalledPins = result;
     return result;
   }
 
@@ -861,18 +927,11 @@ export class CellEngine {
   }
 
   get schema(): CompiledCellSchema {
-    const last = this.store.getLastEvent();
-    const lastSeq = last ? last.seq : 0;
-    const headHash = last ? last.hash : GENESIS_HASH;
-    const eventCount = this.store.getEventCount();
-    if (
-      this.cachedSchema &&
-      this.cachedLastSeq === lastSeq &&
-      this.cachedEventCount === eventCount &&
-      this.cachedHeadHash === headHash
-    ) {
+    const cacheKey = this.readCacheKey();
+    if (this.cachedSchema && this.matchesCacheKey(cacheKey)) {
       return this.cachedSchema;
     }
+    this.syncCacheKey(cacheKey);
 
     const installedApps = this.getInstalledAppIds()
       .map((id) => this.registry.get(id)?.def)
@@ -880,9 +939,6 @@ export class CellEngine {
 
     const compiled = composeApps(installedApps);
     this.cachedSchema = compiled;
-    this.cachedLastSeq = lastSeq;
-    this.cachedEventCount = eventCount;
-    this.cachedHeadHash = headHash;
     return compiled;
   }
 
@@ -1574,8 +1630,14 @@ export class CellEngine {
   }
 
   computeProjection(): CellProjection {
-    const last = this.store.getLastEvent();
-    const totalCount = this.store.getEventCount();
+    const cacheKey = this.readCacheKey();
+    if (this.cachedProjection && this.matchesCacheKey(cacheKey)) {
+      return this.cachedProjection;
+    }
+    this.syncCacheKey(cacheKey);
+
+    const last = cacheKey.last;
+    const totalCount = cacheKey.eventCount;
     const installedPins = this.getInstalledApps();
     const installedIds = installedPins.map((p) => p.appId);
     const appsSignature = this.buildAppsSignature(installedIds);
@@ -1608,10 +1670,26 @@ export class CellEngine {
         (e) => e.intentId === "kernel.installApp" || e.intentId === "kernel.uninstallApp",
       );
       if (linkValid && !hasLifecycleInTail) {
-        entities = JSON.parse(cp.entitiesJson) as Record<string, Record<string, EntityRecord>>;
-        registerEntries = JSON.parse(cp.registerEntriesJson) as Record<string, RegisterEntry[]>;
-        uiConfig = JSON.parse(cp.uiConfigJson) as CellUiConfig;
-        sandboxViolations = JSON.parse(cp.sandboxViolationsJson) as SandboxViolation[];
+        entities = cp.entities
+          ? (structuredClone(cp.entities) as Record<string, Record<string, EntityRecord>>)
+          : cp.entitiesJson
+            ? (JSON.parse(cp.entitiesJson) as Record<string, Record<string, EntityRecord>>)
+            : {};
+        registerEntries = cp.registerEntries
+          ? (structuredClone(cp.registerEntries) as Record<string, RegisterEntry[]>)
+          : cp.registerEntriesJson
+            ? (JSON.parse(cp.registerEntriesJson) as Record<string, RegisterEntry[]>)
+            : {};
+        uiConfig = cp.uiConfig
+          ? (structuredClone(cp.uiConfig) as CellUiConfig)
+          : cp.uiConfigJson
+            ? (JSON.parse(cp.uiConfigJson) as CellUiConfig)
+            : {};
+        sandboxViolations = cp.sandboxViolations
+          ? (structuredClone(cp.sandboxViolations) as SandboxViolation[])
+          : cp.sandboxViolationsJson
+            ? (JSON.parse(cp.sandboxViolationsJson) as SandboxViolation[])
+            : [];
         eventsToApply = tail;
         baseSignedCount = cp.signedCount;
         usedCheckpoint = cp;
@@ -1818,10 +1896,10 @@ export class CellEngine {
         signedCount: baseSignedCount + deltaSignedCount,
         appsSignature,
         installedPins: rawPins,
-        entitiesJson: JSON.stringify(entities),
-        registerEntriesJson: JSON.stringify(registerEntries),
-        uiConfigJson: JSON.stringify(uiConfig),
-        sandboxViolationsJson: JSON.stringify(sandboxViolations),
+        entities: entities as Record<string, Record<string, unknown>>,
+        registerEntries: registerEntries as Record<string, unknown[]>,
+        uiConfig: uiConfig as Record<string, unknown>,
+        sandboxViolations: sandboxViolations as unknown[],
         ...(usedCheckpoint?.verifiedSeq !== undefined
           ? {
               verifiedSeq: usedCheckpoint.verifiedSeq,
@@ -1871,7 +1949,7 @@ export class CellEngine {
       }
     }
 
-    return {
+    const projection: CellProjection = {
       entities,
       registers,
       registerHistory,
@@ -1881,6 +1959,8 @@ export class CellEngine {
       eventCount: totalCount,
       replayedAt: new Date().toISOString(),
     };
+    this.cachedProjection = projection;
+    return projection;
   }
 
   async verifyChain(opts: { fromCheckpoint?: boolean } = {}): Promise<ChainVerificationResult> {
@@ -2415,7 +2495,7 @@ export class CellEngine {
 
     if (importedCount > 0) {
       this.store.clearCheckpoint?.();
-      this.cachedSchema = null;
+      this.invalidateCache();
     }
 
     const last = this.store.getLastEvent();

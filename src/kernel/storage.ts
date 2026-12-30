@@ -59,10 +59,16 @@ export interface StoredProjectionCheckpoint {
   signedCount: number;
   appsSignature: string;
   installedPins: CheckpointInstalledPin[];
-  entitiesJson: string;
-  registerEntriesJson: string;
-  uiConfigJson: string;
-  sandboxViolationsJson: string;
+  /** Single-encoded structured snapshot fields (preferred over legacy *Json strings). */
+  entities?: Record<string, Record<string, unknown>>;
+  registerEntries?: Record<string, unknown[]>;
+  uiConfig?: Record<string, unknown>;
+  sandboxViolations?: unknown[];
+  /** Legacy double-encoded JSON strings retained for backwards compatibility. */
+  entitiesJson?: string;
+  registerEntriesJson?: string;
+  uiConfigJson?: string;
+  sandboxViolationsJson?: string;
   verifiedSeq?: number;
   verifiedEventCount?: number;
   verifiedHeadHash?: string;
@@ -76,6 +82,7 @@ export interface FactLogStore {
   getEventsAfter?(afterSeq: number): StoredEvent[];
   getLastEvent(): StoredEvent | null;
   getEventCount(): number;
+  getMutationEpoch?(): number;
   findEventById?(eventId: string): StoredEvent | null;
   findEventByIdempotencyKey?(idempotencyKey: string): StoredEvent | null;
   hasEventWithSignature?(actorSig: string): boolean;
@@ -130,6 +137,11 @@ function cloneStoredEvent(e: StoredEvent): StoredEvent {
 export class MemoryFactLogStore implements FactLogStore {
   private events: StoredEvent[] = [];
   private checkpoint: StoredProjectionCheckpoint | null = null;
+  private mutationEpoch = 0;
+
+  getMutationEpoch(): number {
+    return this.mutationEpoch;
+  }
 
   getAllEvents(): StoredEvent[] {
     return this.events.map(cloneStoredEvent);
@@ -189,6 +201,7 @@ export class MemoryFactLogStore implements FactLogStore {
       payload: structuredClone(event.payload),
     };
     this.events.push(stored);
+    this.mutationEpoch += 1;
     return cloneStoredEvent(stored);
   }
 
@@ -204,22 +217,23 @@ export class MemoryFactLogStore implements FactLogStore {
       payloadDetached: true,
     };
     this.checkpoint = null;
+    this.mutationEpoch += 1;
     return true;
   }
 
   getCheckpoint(): StoredProjectionCheckpoint | null {
-    return this.checkpoint ? { ...this.checkpoint, installedPins: structuredClone(this.checkpoint.installedPins) } : null;
+    return this.checkpoint
+      ? (JSON.parse(JSON.stringify(this.checkpoint)) as StoredProjectionCheckpoint)
+      : null;
   }
 
   saveCheckpoint(checkpoint: StoredProjectionCheckpoint): void {
-    this.checkpoint = {
-      ...checkpoint,
-      installedPins: structuredClone(checkpoint.installedPins),
-    };
+    this.checkpoint = JSON.parse(JSON.stringify(checkpoint)) as StoredProjectionCheckpoint;
   }
 
   clearCheckpoint(): void {
     this.checkpoint = null;
+    this.mutationEpoch += 1;
   }
 
   /** Test helper for verifying tamper-detection on the Merkle DAG & payloadDigest */
@@ -227,6 +241,7 @@ export class MemoryFactLogStore implements FactLogStore {
     const idx = this.events.findIndex((e) => e.seq === seq);
     if (idx === -1) throw new Error(`No event with seq ${seq}`);
     this.events[idx] = { ...this.events[idx], payload };
+    this.mutationEpoch += 1;
   }
 
   /** Test helper for verifying tamper-detection on DAG parent pointers */
@@ -234,6 +249,7 @@ export class MemoryFactLogStore implements FactLogStore {
     const idx = this.events.findIndex((e) => e.seq === seq);
     if (idx === -1) throw new Error(`No event with seq ${seq}`);
     this.events[idx] = { ...this.events[idx], parents: [...parents], prevHash: parents[0] ?? "" };
+    this.mutationEpoch += 1;
   }
 }
 

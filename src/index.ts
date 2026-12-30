@@ -685,7 +685,7 @@ export default {
         }
 
         if (action === "tokens" && request.method === "GET") {
-          const auth = await stub.authorize(cellId, "read", rawToken);
+          const auth = await stub.authorize(cellId, "admin", rawToken);
           if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
           const body = await stub.listTokens(cellId);
           return rawJsonResponse(body);
@@ -732,14 +732,14 @@ export default {
         }
 
         if (action === "grants" && request.method === "GET") {
-          const auth = await stub.authorize(cellId, "read", rawToken);
+          const auth = await stub.authorize(cellId, "admin", rawToken);
           if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
           const body = await stub.listRevokedGrants(cellId);
           return rawJsonResponse(body);
         }
 
         if (action === "sessions" && request.method === "GET") {
-          const auth = await stub.authorize(cellId, "read", rawToken);
+          const auth = await stub.authorize(cellId, "admin", rawToken);
           if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
           const body = await stub.listSessions(cellId);
           return rawJsonResponse(body);
@@ -1094,7 +1094,7 @@ export default {
         }
 
         if (action === "auth" && request.method === "GET") {
-          const auth = await stub.authorize(cellId, "read", rawToken);
+          const auth = await stub.authorize(cellId, "admin", rawToken);
           if (!auth.ok) {
             return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
           }

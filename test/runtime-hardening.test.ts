@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { createCellEngine, installApps } from "../src/apps";
+import { canonicalJson } from "../src/kernel/identity";
 import { MemoryFactLogStore } from "../src/kernel/storage";
+import { derSignatureToRawP256, rawP256ToDerSignature } from "../src/kernel/webauthn";
+import { createStandaloneHost, type StandaloneCellStore } from "../src/runtime/standalone-host";
 
 const ACTOR = { id: "actor-1", alias: "@steward", role: "owner" as const };
 
@@ -224,5 +227,145 @@ describe("Slice 1D: Runtime Hardening (Verified importBundle, Persistent node:sq
     const chain = await engine.verifyChain();
     expect(chain.valid).toBe(true);
     expect(chain.checked).toBe(14);
+  });
+
+  it("enforces Wave B crypto guards, single-encoded checkpoints, cache invalidation, and StandaloneHost LRU/bounds", async () => {
+    // 1. canonicalJson depth + cycle guards
+    let deep: unknown = "leaf";
+    for (let i = 0; i < 80; i += 1) deep = { next: deep };
+    expect(() => canonicalJson(deep)).toThrow(/maximum nesting depth/i);
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    expect(() => canonicalJson(cyclic)).toThrow(/circular/i);
+
+    // 2. Strict ASN.1 DER ECDSA bounds checks
+    const raw = new Uint8Array(64);
+    raw[0] = 1;
+    raw[31] = 2;
+    raw[32] = 3;
+    raw[63] = 4;
+    const validDer = rawP256ToDerSignature(raw);
+    expect(derSignatureToRawP256(validDer)).toEqual(raw);
+    const trailingDer = new Uint8Array([...validDer, 0x00]);
+    expect(() => derSignatureToRawP256(trailingDer)).toThrow();
+    const negRDer = new Uint8Array([0x30, 0x06, 0x02, 0x01, 0x80, 0x02, 0x01, 0x01]);
+    expect(() => derSignatureToRawP256(negRDer)).toThrow(/negative/i);
+    const nonMinimalRDer = new Uint8Array([0x30, 0x07, 0x02, 0x02, 0x00, 0x01, 0x02, 0x01, 0x01]);
+    expect(() => derSignatureToRawP256(nonMinimalRDer)).toThrow(/non-minimal/i);
+
+    // 3. Engine cache hit + structured checkpoint + mutationEpoch invalidation
+    const store = new MemoryFactLogStore();
+    const engine = createCellEngine("cache-check", store);
+    await installApps(engine, ["core", "collab"], ACTOR);
+    await engine.dispatchIntent({
+      intentId: "collab.createNote",
+      effectiveDate: "2026-06-01",
+      payload: { alias: "#cached", tag: "ops", content: "Original" },
+      actor: ACTOR,
+    });
+    const proj1 = engine.computeProjection();
+    const proj2 = engine.computeProjection();
+    expect(proj2).toBe(proj1);
+    const cp = store.getCheckpoint();
+    expect(cp?.entities).toBeTruthy();
+    expect(cp?.entitiesJson).toBeUndefined();
+    const seq = store.getLastEvent()!.seq;
+    expect(store.detachEventPayload(seq)).toBe(true);
+    const proj3 = engine.computeProjection();
+    expect(proj3).not.toBe(proj1);
+    expect(Object.keys(proj3.entities["collab.note"] ?? {})).toHaveLength(0);
+
+    // 4. Legacy double-encoded *Json checkpoint remains readable
+    const legacyStore = new MemoryFactLogStore();
+    const legacyEngine = createCellEngine("legacy-cp", legacyStore);
+    await installApps(legacyEngine, ["core", "collab"], ACTOR);
+    await legacyEngine.dispatchIntent({
+      intentId: "collab.createNote",
+      effectiveDate: "2026-06-01",
+      payload: { alias: "#legacy", tag: "ops", content: "From legacy JSON" },
+      actor: ACTOR,
+    });
+    const freshCp = legacyStore.getCheckpoint()!;
+    legacyStore.saveCheckpoint({
+      seq: freshCp.seq,
+      eventCount: freshCp.eventCount,
+      headHash: freshCp.headHash,
+      signedCount: freshCp.signedCount,
+      appsSignature: freshCp.appsSignature,
+      installedPins: freshCp.installedPins,
+      entitiesJson: JSON.stringify(freshCp.entities),
+      registerEntriesJson: JSON.stringify(freshCp.registerEntries),
+      uiConfigJson: JSON.stringify(freshCp.uiConfig),
+      sandboxViolationsJson: JSON.stringify(freshCp.sandboxViolations),
+      createdAt: freshCp.createdAt,
+    });
+    const freshEngine = createCellEngine("legacy-cp", legacyStore);
+    const loadedProj = freshEngine.computeProjection();
+    expect(Object.values(loadedProj.entities["collab.note"] ?? {})[0]?.data.alias).toBe("#legacy");
+
+    // 5. StandaloneHost LRU eviction, cellExists 404, bounded events tail & admin GET gates
+    const closedCells: string[] = [];
+    const createdMeta = new Map<string, Map<string, string>>();
+    const existingCells = new Set<string>(["cell-a", "cell-b", "cell-c", "big-cell"]);
+    const makeStore = (cellId: string): StandaloneCellStore => {
+      const mem = new MemoryFactLogStore();
+      const meta = createdMeta.get(cellId) ?? new Map<string, string>();
+      createdMeta.set(cellId, meta);
+      return Object.assign(mem, {
+        getMeta: (k: string) => meta.get(k) ?? null,
+        setMeta: (k: string, v: string) => { meta.set(k, v); },
+        deleteMeta: (k: string) => { meta.delete(k); },
+        listMetaByPrefix: (p: string) =>
+          Array.from(meta.entries())
+            .filter(([k]) => k.startsWith(p))
+            .map(([key, value]) => ({ key, value })),
+        getEventsPaginated: () => ({ events: [], hasMore: false, nextAfterSeq: null, totalCount: 0 }),
+        close: () => { closedCells.push(cellId); },
+      });
+    };
+    const host = createStandaloneHost({
+      createStore: makeStore,
+      cellExists: (id) => existingCells.has(id),
+      maxLoadedCells: 2,
+      readBaseHtml: async () => "<html></html>",
+    });
+
+    const missing = await host.handleRequest(new Request("http://local/api/cells/ghost-cell/state"));
+    expect(missing.status).toBe(404);
+
+    host.getCell("cell-a");
+    host.getCell("cell-b");
+    host.getCell("cell-c");
+    expect(closedCells).toContain("cell-a");
+
+    // Bounded events tail (>120 events) on /state
+    const big = host.getCell("big-cell");
+    await installApps(big.engine, ["core", "collab"], ACTOR);
+    for (let i = 0; i < 125; i += 1) {
+      await big.engine.dispatchIntent({
+        intentId: "collab.createNote",
+        effectiveDate: "2026-06-01",
+        payload: { alias: `#n-${i}`, tag: "ops", content: `Note ${i}` },
+        actor: ACTOR,
+      });
+    }
+    const bigStateRes = await host.handleRequest(new Request("http://local/api/cells/big-cell/state"));
+    const bigState = (await bigStateRes.json()) as {
+      events: Array<{ seq: number }>;
+      eventsTotal: number;
+      eventsTruncated: boolean;
+      eventsBeforeSeq: number | null;
+    };
+    expect(bigState.eventsTotal).toBe(127);
+    expect(bigState.events).toHaveLength(120);
+    expect(bigState.eventsTruncated).toBe(true);
+    expect(bigState.eventsBeforeSeq).toBe(bigState.events[0].seq);
+
+    // Admin gate on GET /auth and GET /grants when public-read
+    big.accessMode = "public-read";
+    const anonAuth = await host.handleRequest(new Request("http://local/api/cells/big-cell/auth"));
+    expect(anonAuth.status).toBe(401);
+    const anonGrants = await host.handleRequest(new Request("http://local/api/cells/big-cell/grants"));
+    expect(anonGrants.status).toBe(401);
   });
 });

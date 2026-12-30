@@ -179,24 +179,43 @@ function getSplitFromUrl() {
   return null;
 }
 
+function parseSurfacePathSync(pathname = "") {
+  const clean = String(pathname || "/").replace(/\/+$/, "") || "/";
+  if (document.documentElement?.dataset?.customDomain === "1") {
+    if (clean === "/") return { customDomain: true, cellId: null, slug: null };
+    const m = /^\/([a-z0-9][a-z0-9_-]{0,47})$/i.exec(clean);
+    if (m) return { customDomain: true, cellId: null, slug: m[1].toLowerCase() };
+    return { customDomain: true, cellId: null, slug: null };
+  }
+  const shared = /^\/s\/([a-z0-9][a-z0-9_-]{0,47})(?:\/([a-z0-9][a-z0-9_-]{0,47}))?$/i.exec(clean);
+  if (shared) {
+    return {
+      customDomain: false,
+      cellId: shared[1].toLowerCase(),
+      slug: shared[2] ? shared[2].toLowerCase() : null,
+    };
+  }
+  return null;
+}
+
 function getShellFromUrl() {
   const raw = (new URLSearchParams(location.search).get("shell") || "").trim().toLowerCase();
   if (/^[a-z0-9_-]{1,32}$/.test(raw)) return raw;
-  if (/^\/s\/[a-z0-9][a-z0-9_-]{0,47}/i.test(location.pathname)) return "site";
+  if (parseSurfacePathSync(location.pathname)) return "site";
   return "";
 }
 
 function getShellTabFromUrl() {
   const raw = (new URLSearchParams(location.search).get("tab") || "").trim();
   if (/^[a-zA-Z0-9_:.-]{1,64}$/.test(raw)) return raw;
-  const siteSlugMatch = /^\/s\/[a-z0-9][a-z0-9_-]{0,47}\/([a-z0-9_-]{1,36})\/?$/i.exec(location.pathname);
-  if (siteSlugMatch) return `page:${siteSlugMatch[1].toLowerCase()}`;
+  const parsed = parseSurfacePathSync(location.pathname);
+  if (parsed?.slug) return `page:${parsed.slug}`;
   return "";
 }
 
 if (
   new URLSearchParams(location.search).get("mode") === "visit" ||
-  /^\/s\/[a-z0-9][a-z0-9_-]{0,47}/i.test(location.pathname)
+  Boolean(parseSurfacePathSync(location.pathname))
 ) {
   document.documentElement.dataset.siteVisitor = "1";
 }
@@ -2342,8 +2361,11 @@ function buildDeclarativeShellAdapter(def) {
           if (action === "join") {
             openJoinDialog({ mode: "join" });
           } else if (action === "share-site") {
-            const shareUrl = `${location.origin}/s/${encodeURIComponent(state.cellId)}`;
-            copyTextWithFeedback(shareUrl, btn, "Copied /s/ Link");
+            const path = window.SovereignCellUI?.formatSurfacePath
+              ? window.SovereignCellUI.formatSurfacePath(state.cellId)
+              : `/s/${encodeURIComponent(state.cellId)}`;
+            const shareUrl = `${location.origin}${path}`;
+            copyTextWithFeedback(shareUrl, btn, "Copied Link");
           }
         });
       });
@@ -2808,10 +2830,43 @@ function registerCanvasWidget(id, spec) {
 
 function syncUrlViewAndSplit(replace = true) {
   const url = new URL(location.href);
+  const activeShell = getActiveShell();
+  const keepVisitorMode =
+    document.documentElement.dataset.siteVisitor === "1" &&
+    state.activeView === "overview" &&
+    (activeShell?.id === "site" || (!activeShell && state.shellOverride === "site"));
+  if (keepVisitorMode) {
+    const tab = activeShell ? getShellTab(activeShell.id) : "";
+    const slug = tab && tab.startsWith("page:") ? tab.slice(5) : "";
+    const cleanSlug = String(slug || "").trim().toLowerCase().replace(/^\/+|\/+$/g, "");
+    const isCustomDomain = document.documentElement?.dataset?.customDomain === "1";
+    url.pathname = isCustomDomain
+      ? cleanSlug && cleanSlug !== "home"
+        ? `/${encodeURIComponent(cleanSlug)}`
+        : "/"
+      : cleanSlug && cleanSlug !== "home"
+        ? `/s/${encodeURIComponent(state.cellId)}/${encodeURIComponent(cleanSlug)}`
+        : `/s/${encodeURIComponent(state.cellId)}`;
+    url.searchParams.delete("cell");
+    url.searchParams.delete("view");
+    url.searchParams.delete("shell");
+    url.searchParams.delete("tab");
+    url.searchParams.delete("split");
+    url.searchParams.delete("mode");
+    const historyObj = {
+      cellId: state.cellId,
+      view: state.activeView,
+      shell: state.shellOverride || "site",
+      split: null,
+    };
+    if (replace) history.replaceState(historyObj, "", url);
+    else history.pushState(historyObj, "", url);
+    return;
+  }
+
   url.pathname = "/";
   url.searchParams.set("cell", state.cellId);
   url.searchParams.set("view", state.activeView);
-  const activeShell = getActiveShell();
   if (state.shellOverride) {
     url.searchParams.set("shell", state.shellOverride);
   } else {
@@ -2829,21 +2884,13 @@ function syncUrlViewAndSplit(replace = true) {
   } else {
     url.searchParams.delete("split");
   }
-  const keepVisitorMode =
-    document.documentElement.dataset.siteVisitor === "1" &&
-    state.activeView === "overview" &&
-    (activeShell?.id === "site" || (!activeShell && state.shellOverride === "site"));
-  if (keepVisitorMode) {
-    url.searchParams.set("mode", "visit");
-  } else {
-    url.searchParams.delete("mode");
-    if (
-      state.activeView !== "overview" ||
-      (activeShell && activeShell.id !== "site") ||
-      (state.shellOverride && state.shellOverride !== "site")
-    ) {
-      delete document.documentElement.dataset.siteVisitor;
-    }
+  url.searchParams.delete("mode");
+  if (
+    state.activeView !== "overview" ||
+    (activeShell && activeShell.id !== "site") ||
+    (state.shellOverride && state.shellOverride !== "site")
+  ) {
+    delete document.documentElement.dataset.siteVisitor;
   }
   const historyObj = {
     cellId: state.cellId,
@@ -5212,6 +5259,7 @@ window.SovereignCellUI = {
   listSiteArticleSources: () => Array.from(siteArticleSourceRegistry.values()),
   listSiteActionDefaults: () => Array.from(siteActionDefaultRegistry.values()),
   isCustomDomainMode: () => document.documentElement?.dataset?.customDomain === "1",
+  parseBrowserSurfaceRoute: (pathname = location.pathname) => parseSurfacePathSync(pathname),
   formatSurfacePath: (cellId = state.cellId, slug = "") => {
     const cleanSlug = String(slug || "").trim().toLowerCase().replace(/^\/+|\/+$/g, "");
     if (document.documentElement?.dataset?.customDomain === "1") {
@@ -5226,7 +5274,7 @@ window.SovereignCellUI = {
     const mod = await import("/core/auth-client.js");
     return mod.registerPasskey({
       cellId: opts.cellId || state.cellId,
-      handle: opts.handle || state.actorAlias || "@member",
+      handle: opts.handle || state.alias || "@member",
       label: opts.label || "Browser Passkey",
       cellFetch,
     });
@@ -12655,37 +12703,34 @@ document.getElementById("alias-signin-passkey-btn")?.addEventListener("click", a
     return;
   }
   const saved = loadSavedHandles();
-  const credIds = Array.from(
-    new Set([
-      ...saved.map((x) => x.passkeyCredId).filter(Boolean),
-      (() => { try { return localStorage.getItem("sc_passkey_cred") || ""; } catch { return ""; } })(),
-    ].filter(Boolean)),
-  );
-  const challenge = new Uint8Array(32);
-  crypto.getRandomValues(challenge);
+  const inputHandle = normalizeAlias(document.getElementById("alias-input")?.value || "", "");
+  const preferredEntry = saved.find((x) => x.alias === inputHandle && x.passkeyCredId);
+  const credentialId =
+    preferredEntry?.passkeyCredId ||
+    (() => {
+      try {
+        return localStorage.getItem("sc_passkey_cred") || undefined;
+      } catch {
+        return undefined;
+      }
+    })();
   try {
-    const assertion = await navigator.credentials.get({
-      publicKey: {
-        challenge,
-        rpId: location.hostname,
-        ...(credIds.length > 0
-          ? { allowCredentials: credIds.map((id) => ({ id: base64UrlToBytesClient(id), type: "public-key" })) }
-          : {}),
-        userVerification: "preferred",
-        timeout: 60000,
-      },
+    const res = await window.SovereignCellUI.signInWithPasskey({
+      cellId: state.cellId,
+      credentialId,
     });
-    if (!assertion?.rawId) return;
-    const matchedId = bytesToBase64UrlClient(new Uint8Array(assertion.rawId));
-    const matchedEntry = saved.find((x) => x.passkeyCredId === matchedId);
-    const inputHandle = normalizeAlias(document.getElementById("alias-input")?.value || "", "");
-    const targetHandle = matchedEntry?.alias || (!isGuestAlias(inputHandle) ? inputHandle : !isGuestAlias(state.alias) ? state.alias : "");
+    const matchedCredId = res?.credentialId || credentialId || "";
+    const matchedEntry = matchedCredId ? saved.find((x) => x.passkeyCredId === matchedCredId) : null;
+    const targetHandle = normalizeAlias(
+      res?.handle || matchedEntry?.alias || (!isGuestAlias(inputHandle) ? inputHandle : !isGuestAlias(state.alias) ? state.alias : ""),
+      "",
+    );
     if (!targetHandle) {
       if (statusEl) statusEl.textContent = "Passkey verified — enter your @handle to finish.";
       return;
     }
     state.alias = targetHandle;
-    rememberSavedHandle(targetHandle, matchedId);
+    if (matchedCredId) rememberSavedHandle(targetHandle, matchedCredId);
     try { localStorage.setItem("sc_user_alias", targetHandle); } catch { /* ignore */ }
     sendWs({ type: "presence:set", alias: targetHandle });
     updateChrome();
@@ -12707,44 +12752,25 @@ document.getElementById("alias-bind-passkey-btn")?.addEventListener("click", asy
     return;
   }
   const cryptoId = await ensureCryptoIdentity();
-  if (!cryptoId?.did) {
-    toast("Device crypto keys are unavailable in this browser.", "error");
-    return;
-  }
   const rawInput = document.getElementById("alias-input")?.value || state.alias;
   const cleanedHandle = normalizeAlias(rawInput, "@peer");
-  const challenge = new Uint8Array(32);
-  crypto.getRandomValues(challenge);
-  const userId = new TextEncoder().encode(cryptoId.did);
   try {
-    const cred = await navigator.credentials.create({
-      publicKey: {
-        challenge,
-        rp: { name: "Open Space", id: location.hostname },
-        user: {
-          id: userId,
-          name: cleanedHandle,
-          displayName: cleanedHandle,
-        },
-        pubKeyCredParams: [
-          { alg: -7, type: "public-key" },
-          { alg: -257, type: "public-key" },
-        ],
-        authenticatorSelection: {
-          residentKey: "preferred",
-          userVerification: "preferred",
-        },
-        timeout: 60000,
-      },
+    const res = await window.SovereignCellUI.registerPasskey({
+      cellId: state.cellId,
+      handle: cleanedHandle,
+      label: "Browser Passkey",
     });
-    if (!cred?.rawId) return;
-    const credIdB64 = bytesToBase64UrlClient(new Uint8Array(cred.rawId));
+    const credIdB64 = String(res?.credentialId || res?.passkey?.credentialId || "");
+    if (!credIdB64) {
+      if (statusEl) statusEl.textContent = "Passkey registered, but credential ID was missing.";
+      return;
+    }
     try { localStorage.setItem("sc_passkey_cred", credIdB64); } catch { /* ignore */ }
     if (!isGuestAlias(cleanedHandle)) rememberSavedHandle(cleanedHandle, credIdB64);
-    if (statusEl) statusEl.textContent = "Passkey ready on this device.";
+    if (statusEl) statusEl.textContent = "Server-verified Passkey registered for this Space.";
     const signInPasskeyBtn = document.getElementById("alias-signin-passkey-btn");
     if (signInPasskeyBtn) signInPasskeyBtn.hidden = false;
-    if (!isGuestAlias(cleanedHandle) && state.schema?.intents?.["devices.registerDevice"]) {
+    if (cryptoId?.did && !isGuestAlias(cleanedHandle) && state.schema?.intents?.["devices.registerDevice"]) {
       const existing = Object.values(state.projection?.entities?.["devices.endpoint"] || {}).find(
         (ep) =>
           ep?.data?.archived !== true &&
@@ -12757,12 +12783,12 @@ document.getElementById("alias-bind-passkey-btn")?.addEventListener("click", asy
         } catch { /* ignore read-only */ }
       }
     }
-    toast("Passkey bound to this device.", "success");
+    toast("Server-verified Passkey bound to this handle.", "success");
   } catch (err) {
     if (err?.name === "NotAllowedError" || err?.name === "AbortError") {
       if (statusEl) statusEl.textContent = "Passkey setup cancelled — you can try again anytime.";
     } else {
-      if (statusEl) statusEl.textContent = err?.message || "Could not bind passkey on this origin.";
+      if (statusEl) statusEl.textContent = err?.message || "Could not register passkey on this origin.";
     }
   }
 });

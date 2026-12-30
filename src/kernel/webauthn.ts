@@ -38,20 +38,54 @@ export function derSignatureToRawP256(der: Uint8Array): Uint8Array {
     throw new Error("Invalid ASN.1 DER ECDSA signature header.");
   }
   let offset = 2;
-  if (der[1] & 0x80) {
-    const lenBytes = der[1] & 0x7f;
+  let seqLen = der[1];
+  if (seqLen & 0x80) {
+    const lenBytes = seqLen & 0x7f;
+    if (lenBytes === 0 || lenBytes > 4 || 2 + lenBytes > der.byteLength) {
+      throw new Error("Invalid ASN.1 DER ECDSA signature length encoding.");
+    }
+    seqLen = 0;
+    for (let i = 0; i < lenBytes; i += 1) {
+      seqLen = (seqLen << 8) | der[2 + i];
+    }
     offset = 2 + lenBytes;
   }
-  if (der[offset] !== 0x02) throw new Error("Invalid ASN.1 DER signature (missing R integer tag).");
+  if (seqLen < 6 || offset + seqLen !== der.byteLength) {
+    throw new Error("Invalid ASN.1 DER ECDSA signature length.");
+  }
+
+  if (offset + 2 > der.byteLength || der[offset] !== 0x02) {
+    throw new Error("Invalid ASN.1 DER signature (missing R integer tag).");
+  }
   const rLen = der[offset + 1];
   const rStart = offset + 2;
+  if (rLen === 0 || rStart + rLen > der.byteLength) {
+    throw new Error("Invalid ASN.1 DER signature (invalid R length).");
+  }
   const rSlice = der.subarray(rStart, rStart + rLen);
+  if ((rSlice[0] & 0x80) !== 0) {
+    throw new Error("Invalid ASN.1 DER signature (negative R integer).");
+  }
+  if (rLen > 1 && rSlice[0] === 0 && (rSlice[1] & 0x80) === 0) {
+    throw new Error("Invalid ASN.1 DER signature (non-minimal R padding).");
+  }
 
   offset = rStart + rLen;
-  if (der[offset] !== 0x02) throw new Error("Invalid ASN.1 DER signature (missing S integer tag).");
+  if (offset + 2 > der.byteLength || der[offset] !== 0x02) {
+    throw new Error("Invalid ASN.1 DER signature (missing S integer tag).");
+  }
   const sLen = der[offset + 1];
   const sStart = offset + 2;
+  if (sLen === 0 || sStart + sLen !== der.byteLength) {
+    throw new Error("Invalid ASN.1 DER signature (invalid S length or trailing bytes).");
+  }
   const sSlice = der.subarray(sStart, sStart + sLen);
+  if ((sSlice[0] & 0x80) !== 0) {
+    throw new Error("Invalid ASN.1 DER signature (negative S integer).");
+  }
+  if (sLen > 1 && sSlice[0] === 0 && (sSlice[1] & 0x80) === 0) {
+    throw new Error("Invalid ASN.1 DER signature (non-minimal S padding).");
+  }
 
   const out = new Uint8Array(64);
   const copyComponent = (src: Uint8Array, destOffset: number) => {
@@ -470,8 +504,13 @@ export async function createEmailOtpChallenge(input: {
   crypto.getRandomValues(randBytes);
   const salt = bytesToBase64Url(randBytes);
   const numBytes = new Uint32Array(1);
-  crypto.getRandomValues(numBytes);
-  const code = String(numBytes[0] % 1_000_000).padStart(6, "0");
+  const unbiasedLimit = 4_294_000_000;
+  let value = unbiasedLimit;
+  while (value >= unbiasedLimit) {
+    crypto.getRandomValues(numBytes);
+    value = numBytes[0];
+  }
+  const code = String(value % 1_000_000).padStart(6, "0");
   const codeHash = await sha256Hex(`${salt}:${emailHash}:${code}`);
   const now = Date.now();
   const ttl = Math.max(60, Math.min(900, input.ttlSeconds ?? 600));

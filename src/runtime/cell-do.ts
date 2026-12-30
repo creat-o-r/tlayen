@@ -173,6 +173,9 @@ export interface CellStateResponse {
   accessAlerts?: AccessAlertSummary;
   projection: CellProjection;
   events: StoredEvent[];
+  eventsTotal?: number;
+  eventsTruncated?: boolean;
+  eventsBeforeSeq?: number | null;
   presence: PresenceEntry[];
   chain: ChainVerificationResult;
   liveDrafts: Record<string, LiveDraftRecord>;
@@ -252,15 +255,28 @@ const MAX_RECENT_OPS = 40;
 const MAX_ALIAS_CHARS = 80;
 const MAX_CONTENT_CHARS = 65536;
 const MAX_PENDING_UNSIGNED_INBOUND_ENVELOPES = 100;
+const MAX_PENDING_INBOUND_ENVELOPES = 200;
+const STATE_EVENTS_TAIL_LIMIT = 120;
+const ARCHIVE_SCRUB_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
 export class SovereignCellDO extends DurableObject<Env> {
   private readonly store: SqliteFactLogStore;
+  private cachedEngine: ReturnType<typeof createCellEngine> | null = null;
+  private cachedEngineCellId = "";
   private readonly mcpSseControllers = new Set<ReadableStreamDefaultController<Uint8Array>>();
   private readonly recentOps = new Map<
     string,
     Array<{ rev: number; field: "alias" | "content"; op: TextPatchOp; sessionId?: string }>
   >();
   private writeTail: Promise<void> = Promise.resolve();
+
+  private getEngine(cellId: string): ReturnType<typeof createCellEngine> {
+    if (!this.cachedEngine || this.cachedEngineCellId !== cellId) {
+      this.cachedEngine = createCellEngine(cellId, this.store);
+      this.cachedEngineCellId = cellId;
+    }
+    return this.cachedEngine;
+  }
 
   private runSerializedWrite<T>(fn: () => Promise<T>): Promise<T> {
     const prev = this.writeTail;
@@ -295,8 +311,11 @@ export class SovereignCellDO extends DurableObject<Env> {
     return this.store.getMeta("cellId") ?? "demo";
   }
 
-  private decoratePublicToken(token: ReturnType<SqliteFactLogStore["listAccessTokens"]>[number]): DecoratedPublicAccessToken {
-    const meta = this.store.getTokenPolicyMeta(token.id);
+  private decoratePublicToken(
+    token: ReturnType<SqliteFactLogStore["listAccessTokens"]>[number],
+    prefetchedMeta?: ReturnType<SqliteFactLogStore["getTokenPolicyMeta"]>,
+  ): DecoratedPublicAccessToken {
+    const meta = prefetchedMeta ?? this.store.getTokenPolicyMeta(token.id);
     return {
       ...toPublicAccessToken(token),
       policy: meta.policy,
@@ -311,7 +330,10 @@ export class SovereignCellDO extends DurableObject<Env> {
   }
 
   private getDecoratedTokens(): DecoratedPublicAccessToken[] {
-    return this.store.listAccessTokens().map((t) => this.decoratePublicToken(t));
+    const tokens = this.store.listAccessTokens();
+    if (tokens.length === 0) return [];
+    const metas = this.store.listTokenPolicyMetas();
+    return tokens.map((t) => this.decoratePublicToken(t, metas[t.id]));
   }
 
   private getPendingApprovalsCount(): number {
@@ -493,7 +515,7 @@ export class SovereignCellDO extends DurableObject<Env> {
       return false;
     }
     if (att.tokenId) {
-      const tok = this.store.listAccessTokens().find((t) => t.id === att.tokenId);
+      const tok = this.store.getAccessTokenById(att.tokenId);
       if (!tok || tok.revokedAt !== null) {
         try {
           ws.close(4001, "Access token revoked");
@@ -503,7 +525,7 @@ export class SovereignCellDO extends DurableObject<Env> {
         return false;
       }
     }
-    if (att.grantJti && this.store.listRevokedGrantIds().includes(att.grantJti)) {
+    if (att.grantJti && this.store.isGrantRevoked(att.grantJti)) {
       try {
         ws.close(4001, "Capability grant revoked");
       } catch {
@@ -1836,69 +1858,97 @@ export class SovereignCellDO extends DurableObject<Env> {
 
   async getState(cellId: string, lensJson?: string): Promise<string> {
     const id = this.resolveCellId(cellId);
-    const engine = createCellEngine(id, this.store);
+    const engine = this.getEngine(id);
     const installedApps = engine.getInstalledApps();
     const installedAppIds = installedApps.map((p) => p.appId);
     const missingAppIds = engine.getMissingAppIds();
     const fullSchema = engine.schema;
     const fullProjection = engine.computeProjection();
+    const accessMode = this.store.getAccessMode();
     let schema = fullSchema;
     let projection = fullProjection;
-    let events = this.store.getAllEvents();
-    let envelopes = this.store.listEnvelopes();
-    let liveDrafts = this.store.getAllLiveDrafts();
-    let tokens = this.getDecoratedTokens();
-    let accessAlerts: AccessAlertSummary | undefined = this.computeAccessAlerts();
+    let parsedLensAuth: {
+      lens?: ScopeLensSpec;
+      scopes?: AccessScope[];
+      allowedIntents?: string[];
+    } | null = null;
     if (lensJson && lensJson.trim()) {
       try {
-        const parsed = JSON.parse(lensJson) as {
+        parsedLensAuth = JSON.parse(lensJson) as {
           lens?: ScopeLensSpec;
           scopes?: AccessScope[];
           allowedIntents?: string[];
         };
-        const lensed = projectCellThroughLens({
-          schema: fullSchema,
-          projection: fullProjection,
-          lens: parsed.lens,
-          scopes: parsed.scopes,
-          allowedIntents: parsed.allowedIntents,
-        });
-        schema = lensed.schema;
-        projection = lensed.projection;
-        events = filterEventsThroughLens(events, {
-          fullSchema,
-          lensedSchema: schema,
-          lensedProjection: projection,
-          lens: parsed.lens,
-        });
-        envelopes = filterEnvelopesThroughLens(envelopes, {
-          cellId: id,
-          lensedSchema: schema,
-          lensedProjection: projection,
-          lens: parsed.lens,
-        });
-        if (hasDataRestrictionOnLens(parsed.lens)) {
-          if (!schema.entities["collab.note"]) {
-            liveDrafts = {};
-          } else if (parsed.lens?.scopeRefs !== undefined || parsed.lens?.where !== undefined) {
-            const noteBucket = projection.entities["collab.note"] ?? {};
-            const filteredDrafts: Record<string, LiveDraftRecord> = {};
-            for (const [nid, draft] of Object.entries(liveDrafts)) {
-              if (noteBucket[nid]) filteredDrafts[nid] = draft;
-            }
-            liveDrafts = filteredDrafts;
-          }
-          if (!parsed.scopes?.includes("admin")) {
-            tokens = [];
-            accessAlerts = undefined;
-          }
-        }
       } catch {
-        // Ignore malformed optional lens JSON and return full state
+        parsedLensAuth = null;
       }
     }
+    const isAdminCaller = accessMode === "open" || Boolean(parsedLensAuth?.scopes?.includes("admin"));
+    const allEventsCount = this.store.getEventCount();
+    const lastEv = this.store.getLastEvent();
+    const unlensedTailStart =
+      lastEv && allEventsCount > STATE_EVENTS_TAIL_LIMIT
+        ? Math.max(0, lastEv.seq - STATE_EVENTS_TAIL_LIMIT)
+        : 0;
+    let events =
+      parsedLensAuth?.lens && hasDataRestrictionOnLens(parsedLensAuth.lens)
+        ? this.store.getAllEvents()
+        : unlensedTailStart > 0 && this.store.getEventsAfter
+          ? this.store.getEventsAfter(unlensedTailStart)
+          : this.store.getAllEvents();
+    let eventsTotal = allEventsCount;
+    let envelopes = this.store.listEnvelopes();
+    let liveDrafts = this.store.getAllLiveDrafts();
+    let tokens = isAdminCaller ? this.getDecoratedTokens() : [];
+    let accessAlerts: AccessAlertSummary | undefined = isAdminCaller ? this.computeAccessAlerts() : undefined;
+    if (parsedLensAuth) {
+      const lensed = projectCellThroughLens({
+        schema: fullSchema,
+        projection: fullProjection,
+        lens: parsedLensAuth.lens,
+        scopes: parsedLensAuth.scopes,
+        allowedIntents: parsedLensAuth.allowedIntents,
+      });
+      schema = lensed.schema;
+      projection = lensed.projection;
+      events = filterEventsThroughLens(events, {
+        fullSchema,
+        lensedSchema: schema,
+        lensedProjection: projection,
+        lens: parsedLensAuth.lens,
+      });
+      if (parsedLensAuth.lens && hasDataRestrictionOnLens(parsedLensAuth.lens)) {
+        eventsTotal = events.length;
+      }
+      envelopes = filterEnvelopesThroughLens(envelopes, {
+        cellId: id,
+        lensedSchema: schema,
+        lensedProjection: projection,
+        lens: parsedLensAuth.lens,
+      });
+      if (hasDataRestrictionOnLens(parsedLensAuth.lens)) {
+        if (!schema.entities["collab.note"]) {
+          liveDrafts = {};
+        } else if (parsedLensAuth.lens?.scopeRefs !== undefined || parsedLensAuth.lens?.where !== undefined) {
+          const noteBucket = projection.entities["collab.note"] ?? {};
+          const filteredDrafts: Record<string, LiveDraftRecord> = {};
+          for (const [nid, draft] of Object.entries(liveDrafts)) {
+            if (noteBucket[nid]) filteredDrafts[nid] = draft;
+          }
+          liveDrafts = filteredDrafts;
+        }
+        if (!parsedLensAuth.scopes?.includes("admin")) {
+          tokens = [];
+          accessAlerts = undefined;
+        }
+      }
+    }
+    const eventsTruncated = eventsTotal > STATE_EVENTS_TAIL_LIMIT || events.length > STATE_EVENTS_TAIL_LIMIT;
+    if (events.length > STATE_EVENTS_TAIL_LIMIT) {
+      events = events.slice(events.length - STATE_EVENTS_TAIL_LIMIT);
+    }
+    const eventsBeforeSeq = eventsTruncated && events.length > 0 ? events[0].seq : null;
     const chain = await engine.verifyChain({ fromCheckpoint: true });
-    const accessMode = this.store.getAccessMode();
 
     const state: CellStateResponse = {
       cellId: id,
@@ -1913,6 +1963,9 @@ export class SovereignCellDO extends DurableObject<Env> {
       ...(accessAlerts ? { accessAlerts } : {}),
       projection,
       events,
+      eventsTotal,
+      eventsTruncated,
+      eventsBeforeSeq,
       presence: this.getPresenceList(),
       chain,
       liveDrafts,
@@ -2748,32 +2801,57 @@ export class SovereignCellDO extends DurableObject<Env> {
     const sinks = this.resolveArchiveSinks();
     if (sinks.length === 0) return;
 
-    const events = this.store.getAllEvents();
     const prevState = this.store.getArchiveState(id);
-    if (events.length > 0) {
-      const sealRes = await sealAndReplicateSegments({
+    const totalEvents = this.store.getEventCount();
+    if (totalEvents === 0) return;
+
+    const lastSealedSeq = prevState?.lastSealedSeq ?? 0;
+    const lastEv = this.store.getLastEvent();
+    const unsealedEvents =
+      lastSealedSeq > 0 && this.store.getEventsAfter
+        ? this.store.getEventsAfter(lastSealedSeq)
+        : this.store.getAllEvents();
+
+    const nowMs = Date.now();
+    const lastScrubMs = prevState?.lastScrubAt ? Date.parse(prevState.lastScrubAt) : NaN;
+    const shouldScrub = !Number.isFinite(lastScrubMs) || nowMs - lastScrubMs >= ARCHIVE_SCRUB_INTERVAL_MS;
+
+    let sealRes: Awaited<ReturnType<typeof sealAndReplicateSegments>> | null = null;
+    if (unsealedEvents.length > 0 || (lastEv && lastEv.seq > lastSealedSeq) || !prevState?.lastManifestCid) {
+      sealRes = await sealAndReplicateSegments({
         cellId: id,
-        events,
+        events: unsealedEvents,
         sinks,
       });
-      const lastSeg = sealRes.index?.segments[sealRes.index.segments.length - 1];
-      const scrubRes = await scrubAndHealArchive({
-        cellId: id,
-        sinks,
-        referenceIndex: sealRes.index,
-      });
+    }
+
+    const scrubRes = shouldScrub
+      ? await scrubAndHealArchive({
+          cellId: id,
+          sinks,
+          referenceIndex: sealRes?.index ?? undefined,
+        })
+      : null;
+
+    if (sealRes || scrubRes) {
+      const lastSeg = sealRes?.index?.segments[sealRes.index.segments.length - 1];
       this.store.saveArchiveState({
         cellId: id,
-        lastSealedSeq: sealRes.lastSealedSeq,
+        lastSealedSeq: sealRes ? sealRes.lastSealedSeq : lastSealedSeq,
         lastManifestCid: lastSeg?.cid ?? prevState?.lastManifestCid ?? null,
-        lastSealedAt: sealRes.newlySealedSegments.length > 0 ? new Date().toISOString() : prevState?.lastSealedAt ?? null,
-        lastScrubAt: scrubRes.scrubbedAt,
-        lastScrubHealthy: scrubRes.healthy,
+        lastSealedAt:
+          sealRes && sealRes.newlySealedSegments.length > 0
+            ? new Date(nowMs).toISOString()
+            : prevState?.lastSealedAt ?? null,
+        lastScrubAt: scrubRes ? scrubRes.scrubbedAt : prevState?.lastScrubAt ?? null,
+        lastScrubHealthy: scrubRes ? scrubRes.healthy : prevState?.lastScrubHealthy ?? true,
         quarantinedAt: prevState?.quarantinedAt ?? null,
         quarantinedReason: prevState?.quarantinedReason ?? null,
-        sinkWatermarks: Object.fromEntries(
-          sealRes.sinkStatuses.map((s) => [s.sinkId, { ok: s.ok, kind: s.kind, error: s.error ?? null }]),
-        ),
+        sinkWatermarks: sealRes
+          ? Object.fromEntries(
+              sealRes.sinkStatuses.map((s) => [s.sinkId, { ok: s.ok, kind: s.kind, error: s.error ?? null }]),
+            )
+          : prevState?.sinkWatermarks ?? {},
       });
     }
   }
@@ -3225,19 +3303,32 @@ export class SovereignCellDO extends DurableObject<Env> {
     }
 
     const existing = this.store.getEnvelope(wire.id, "inbound");
-    if (!existing && !integrity.verifiedSignature) {
-      const pendingUnsignedCount = this.store
+    if (!existing) {
+      const pendingInbound = this.store
         .listEnvelopes()
-        .filter((e) => e.direction === "inbound" && e.status === "pending" && !e.verifiedSignature).length;
-      if (pendingUnsignedCount >= MAX_PENDING_UNSIGNED_INBOUND_ENVELOPES) {
+        .filter((e) => e.direction === "inbound" && e.status === "pending");
+      if (pendingInbound.length >= MAX_PENDING_INBOUND_ENVELOPES) {
         return {
           ok: false,
           status: 429,
           body: JSON.stringify({
             ok: false,
-            error: "Inbound unsigned envelope queue is full. Sign envelopes or resolve pending items first.",
+            error: "Inbound envelope queue is full. Resolve pending items before sending more.",
           }),
         };
+      }
+      if (!integrity.verifiedSignature) {
+        const pendingUnsignedCount = pendingInbound.filter((e) => !e.verifiedSignature).length;
+        if (pendingUnsignedCount >= MAX_PENDING_UNSIGNED_INBOUND_ENVELOPES) {
+          return {
+            ok: false,
+            status: 429,
+            body: JSON.stringify({
+              ok: false,
+              error: "Inbound unsigned envelope queue is full. Sign envelopes or resolve pending items first.",
+            }),
+          };
+        }
       }
     }
     const stored: StoredEnvelope = {
@@ -4160,8 +4251,14 @@ export class SovereignCellDO extends DurableObject<Env> {
         ws.send(JSON.stringify({ type: "error", error: 'Write scope required to edit live notes.' }));
         return;
       }
-      const patchEngine = createCellEngine(att.cellId, this.store);
-      if (!patchEngine.schema.entities["collab.note"]) return;
+      const patchEngine = this.getEngine(att.cellId);
+      const patchSchema = patchEngine.schema;
+      if (!patchSchema.entities["collab.note"]) return;
+      let lazyPatchProj: ReturnType<typeof patchEngine.computeProjection> | null = null;
+      const getPatchProjection = () => {
+        if (!lazyPatchProj) lazyPatchProj = patchEngine.computeProjection();
+        return lazyPatchProj;
+      };
       const noteId = typeof msg.noteId === "string" ? msg.noteId.trim().slice(0, 64) : "";
       const field: "alias" | "content" = msg.field === "alias" ? "alias" : "content";
       const rawOp = (msg.op ?? {}) as Record<string, unknown>;
@@ -4177,8 +4274,8 @@ export class SovereignCellDO extends DurableObject<Env> {
       if (att.lens) {
         const lensCheck = checkIntentAgainstLens(
           { intentId: "collab.updateNote", payload: { id: noteId } },
-          patchEngine.schema,
-          patchEngine.computeProjection().entities,
+          patchSchema,
+          getPatchProjection().entities,
           att.lens,
         );
         if (!lensCheck.ok) {
@@ -4196,7 +4293,7 @@ export class SovereignCellDO extends DurableObject<Env> {
 
       let draft = this.store.getLiveDraft(noteId);
       if (!draft) {
-        const committed = patchEngine.computeProjection().entities["collab.note"]?.[noteId];
+        const committed = getPatchProjection().entities["collab.note"]?.[noteId];
         draft = {
           noteId,
           alias: String(committed?.data.alias ?? "#note"),
@@ -4261,15 +4358,14 @@ export class SovereignCellDO extends DurableObject<Env> {
         caret,
         updatedAt,
       });
-      const patchProj = patchEngine.computeProjection();
       for (const peerWs of this.ctx.getWebSockets()) {
         if (peerWs === ws) continue;
         const peerAtt = peerWs.deserializeAttachment() as WsAttachment | null;
         if (peerAtt?.pendingApproval) continue;
         if (peerAtt?.lens && hasDataRestrictionOnLens(peerAtt.lens)) {
           const peerLensed = projectCellThroughLens({
-            schema: patchEngine.schema,
-            projection: patchProj,
+            schema: patchSchema,
+            projection: getPatchProjection(),
             lens: peerAtt.lens,
             scopes: peerAtt.grantedScopes,
             allowedIntents: peerAtt.allowedIntents,

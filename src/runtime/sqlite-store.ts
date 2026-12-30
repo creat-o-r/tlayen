@@ -454,7 +454,13 @@ function mapRevokedGrantRow(row: RevokedGrantRow): RevokedCapabilityGrant {
 }
 
 export class SqliteFactLogStore implements FactLogStore, ShredKeyStore {
+  private mutationEpoch = 0;
+
   constructor(private readonly sql: SqlExecutor) {}
+
+  getMutationEpoch(): number {
+    return this.mutationEpoch;
+  }
 
   initSchema(): void {
     this.sql.exec(`
@@ -828,6 +834,7 @@ export class SqliteFactLogStore implements FactLogStore, ShredKeyStore {
     this.sql.exec(
       "DELETE FROM events; DELETE FROM live_drafts; DELETE FROM cell_envelopes; DELETE FROM cell_checkpoints;",
     );
+    this.mutationEpoch += 1;
   }
 
   getCheckpoint(): StoredProjectionCheckpoint | null {
@@ -860,6 +867,7 @@ export class SqliteFactLogStore implements FactLogStore, ShredKeyStore {
 
   clearCheckpoint(): void {
     this.sql.exec("DELETE FROM cell_checkpoints");
+    this.mutationEpoch += 1;
   }
 
   listRevokedGrants(): RevokedCapabilityGrant[] {
@@ -1034,6 +1042,20 @@ export class SqliteFactLogStore implements FactLogStore, ShredKeyStore {
       .exec<TokenRow>("SELECT * FROM cell_tokens ORDER BY created_at DESC")
       .toArray();
     return rows.map(mapTokenRow);
+  }
+
+  getAccessTokenById(id: string): StoredAccessToken | null {
+    const rows = this.sql
+      .exec<TokenRow>("SELECT * FROM cell_tokens WHERE id = ? LIMIT 1", id)
+      .toArray();
+    return rows.length > 0 ? mapTokenRow(rows[0]) : null;
+  }
+
+  isGrantRevoked(jti: string): boolean {
+    const rows = this.sql
+      .exec<CountRow>("SELECT COUNT(*) AS cnt FROM cell_revoked_grants WHERE jti = ? LIMIT 1", jti)
+      .toArray();
+    return rows.length > 0 && Number(rows[0].cnt) > 0;
   }
 
   createAccessToken(token: StoredAccessToken): StoredAccessToken {
@@ -1780,6 +1802,7 @@ export class SqliteFactLogStore implements FactLogStore, ShredKeyStore {
     if (rows.length === 0) {
       throw new Error("Failed to append event to SQLite fact log.");
     }
+    this.mutationEpoch += 1;
     return mapRow(rows[0]);
   }
 
@@ -1793,6 +1816,7 @@ export class SqliteFactLogStore implements FactLogStore, ShredKeyStore {
       seq,
     );
     this.clearCheckpoint();
+    this.mutationEpoch += 1;
     return true;
   }
 
@@ -1807,6 +1831,7 @@ export class SqliteFactLogStore implements FactLogStore, ShredKeyStore {
     } catch {
       // sqlite_sequence may not exist yet on an empty database
     }
+    this.mutationEpoch += 1;
     for (const ev of events) {
       this.appendEvent(ev);
     }

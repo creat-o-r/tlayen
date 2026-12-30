@@ -304,9 +304,28 @@ export async function handleSurfaceRequest(input: SurfaceRouterRequest): Promise
       rawState,
       input.loadCellSurface,
     );
+    const slimMountedView = mountedView
+      ? {
+          mount: mountedView.mount,
+          byMount: Object.fromEntries(
+            Object.entries(mountedView.byMount ?? {}).filter(([alias]) => alias !== "primary"),
+          ),
+          registers: mountedView.registers,
+          health: mountedView.health,
+          warnings: mountedView.warnings,
+        }
+      : null;
+    const baseSafeState = { ...(rawState as Record<string, unknown>) };
+    delete baseSafeState.catalog;
+    delete baseSafeState.packs;
     const safeState = loaded.authenticated
-      ? { ...rawState, ...(mountedView ? { mountedView } : {}) }
-      : { ...rawState, tokens: [], accessAlerts: undefined, ...(mountedView ? { mountedView } : {}) };
+      ? { ...baseSafeState, ...(slimMountedView ? { mountedView: slimMountedView } : {}) }
+      : {
+          ...baseSafeState,
+          tokens: [],
+          accessAlerts: undefined,
+          ...(slimMountedView ? { mountedView: slimMountedView } : {}),
+        };
     initialStateJson = JSON.stringify(safeState);
   } else {
     title = `@${surfaceRoute.cellId}`;

@@ -124,9 +124,16 @@ export type SocketPayloadBuilder = (
   peerAuth?: AccessCheckResult,
 ) => Promise<Record<string, unknown> | null> | Record<string, unknown> | null;
 
+const MAX_PENDING_UNSIGNED_INBOUND_ENVELOPES = 100;
+const MAX_PENDING_INBOUND_ENVELOPES = 200;
+const STATE_EVENTS_TAIL_LIMIT = 120;
+const DEFAULT_MAX_LOADED_CELLS = 64;
+
 export interface StandaloneHostOptions {
   createStore: (cellId: string) => StandaloneCellStore;
   deleteStore?: (cellId: string) => void;
+  cellExists?: (cellId: string) => boolean;
+  maxLoadedCells?: number;
   readBaseHtml: () => Promise<string | null>;
   readStaticAsset?: (pathname: string) => Promise<Response | null>;
   domainResolver?: DomainResolver;
@@ -147,6 +154,7 @@ export interface StandaloneHostOptions {
 export interface LiveCellRecord {
   id: string;
   store: StandaloneCellStore;
+  engine: ReturnType<typeof createCellEngine>;
   accessMode: CellAccessMode;
   tokens: StoredAccessToken[];
   revokedGrants: RevokedGrantEntry[];
@@ -157,6 +165,7 @@ export interface LiveCellRecord {
 
 export function createStandaloneHost(opts: StandaloneHostOptions) {
   const cells = new Map<string, LiveCellRecord>();
+  const maxLoadedCells = Math.max(1, Math.floor(opts.maxLoadedCells ?? DEFAULT_MAX_LOADED_CELLS));
   const domainResolver =
     opts.domainResolver ?? createJsonDomainResolver(opts.customDomainsJson ?? null);
   const archiveSinks = opts.archiveSinks ? [...opts.archiveSinks] : [];
@@ -169,41 +178,79 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
     cell.store.setMeta("envelopes_json", JSON.stringify(cell.envelopes));
   }
 
+  function touchLru(id: string, cell: LiveCellRecord): void {
+    cells.delete(id);
+    cells.set(id, cell);
+  }
+
+  function evictIfNeeded(): void {
+    while (cells.size >= maxLoadedCells) {
+      let evictedKey: string | null = null;
+      for (const [k, rec] of cells.entries()) {
+        if (rec.presence.size === 0) {
+          evictedKey = k;
+          break;
+        }
+      }
+      if (!evictedKey) {
+        evictedKey = cells.keys().next().value ?? null;
+      }
+      if (!evictedKey) break;
+      const victim = cells.get(evictedKey);
+      cells.delete(evictedKey);
+      victim?.store.close?.();
+    }
+  }
+
   function getLoadedCell(rawCellId: string): LiveCellRecord | undefined {
     const id = normalizeCellId(rawCellId);
-    return id ? cells.get(id) : undefined;
+    if (!id) return undefined;
+    const hit = cells.get(id);
+    if (hit) touchLru(id, hit);
+    return hit;
   }
 
   function getCell(rawCellId: string): LiveCellRecord {
     const id = normalizeCellId(rawCellId) ?? "demo";
     let cell = cells.get(id);
-    if (!cell) {
-      const store = opts.createStore(id);
-      const savedMode = store.getMeta("access_mode");
-      const accessMode: CellAccessMode =
-        savedMode === "token-required" || savedMode === "public-read" ? savedMode : "open";
-      const parseArr = <T>(key: string): T[] => {
-        try {
-          const raw = store.getMeta(key);
-          const parsed = raw ? JSON.parse(raw) : [];
-          return Array.isArray(parsed) ? (parsed as T[]) : [];
-        } catch {
-          return [];
-        }
-      };
-      cell = {
-        id,
-        store,
-        accessMode,
-        tokens: parseArr<StoredAccessToken>("tokens_json"),
-        revokedGrants: parseArr<RevokedGrantEntry>("revoked_grants_json"),
-        envelopes: parseArr<StoredEnvelope>("envelopes_json"),
-        writeTail: Promise.resolve(),
-        presence: new Map(),
-      };
-      cells.set(id, cell);
+    if (cell) {
+      touchLru(id, cell);
+      return cell;
     }
+    evictIfNeeded();
+    const store = opts.createStore(id);
+    const savedMode = store.getMeta("access_mode");
+    const accessMode: CellAccessMode =
+      savedMode === "token-required" || savedMode === "public-read" ? savedMode : "open";
+    const parseArr = <T>(key: string): T[] => {
+      try {
+        const raw = store.getMeta(key);
+        const parsed = raw ? JSON.parse(raw) : [];
+        return Array.isArray(parsed) ? (parsed as T[]) : [];
+      } catch {
+        return [];
+      }
+    };
+    cell = {
+      id,
+      store,
+      engine: createCellEngine(id, store),
+      accessMode,
+      tokens: parseArr<StoredAccessToken>("tokens_json"),
+      revokedGrants: parseArr<RevokedGrantEntry>("revoked_grants_json"),
+      envelopes: parseArr<StoredEnvelope>("envelopes_json"),
+      writeTail: Promise.resolve(),
+      presence: new Map(),
+    };
+    cells.set(id, cell);
     return cell;
+  }
+
+  function cellExistsOnHost(rawCellId: string): boolean {
+    const id = normalizeCellId(rawCellId);
+    if (!id) return false;
+    if (cells.has(id)) return true;
+    return opts.cellExists ? opts.cellExists(id) : true;
   }
 
   function runSerializedWrite<T>(cell: LiveCellRecord, fn: () => Promise<T>): Promise<T> {
@@ -231,7 +278,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
   }
 
   function getTrustedIssuerPubKeys(cell: LiveCellRecord): string[] {
-    const engine = createCellEngine(cell.id, cell.store);
+    const engine = cell.engine;
     // Trust ONLY workspace grantIssuers (NEVER external customer/supplier/partner contacts!)
     return [...new Set(engine.collectSigningKeyPosture().grantIssuers)];
   }
@@ -266,18 +313,29 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
   }
 
   async function buildState(cell: LiveCellRecord, auth?: AccessCheckResult) {
-    const engine = createCellEngine(cell.id, cell.store);
+    const engine = cell.engine;
     const rawSchema = engine.schema;
     const rawProjection = engine.computeProjection();
-    const rawEvents = cell.store.getAllEvents();
     const chain = await engine.verifyChain({ fromCheckpoint: true });
 
     let schema = rawSchema;
     let projection = rawProjection;
-    let events = rawEvents;
     const activeLens: ScopeLensSpec | undefined = auth?.lens;
     const hasRestrictedLens = Boolean(activeLens && hasDataRestrictionOnLens(activeLens));
     const hasIntentRestriction = Boolean(auth?.allowedIntents && auth.allowedIntents.length > 0);
+    const allEventsCount = cell.store.getEventCount();
+    const lastEv = cell.store.getLastEvent();
+    const unlensedTailStart =
+      lastEv && allEventsCount > STATE_EVENTS_TAIL_LIMIT
+        ? Math.max(0, lastEv.seq - STATE_EVENTS_TAIL_LIMIT)
+        : 0;
+    let events = hasRestrictedLens
+      ? cell.store.getAllEvents()
+      : unlensedTailStart > 0 && cell.store.getEventsAfter
+        ? cell.store.getEventsAfter(unlensedTailStart)
+        : cell.store.getAllEvents();
+    let eventsTotal = allEventsCount;
+
     if (hasRestrictedLens || hasIntentRestriction) {
       const projected = projectCellThroughLens({
         schema: rawSchema,
@@ -289,14 +347,22 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       schema = projected.schema;
       projection = projected.projection;
       if (hasRestrictedLens && activeLens) {
-        events = filterEventsThroughLens(rawEvents, {
+        events = filterEventsThroughLens(events, {
           fullSchema: rawSchema,
           lensedSchema: schema,
           lensedProjection: projection,
           lens: activeLens,
         });
+        eventsTotal = events.length;
       }
     }
+
+    const eventsTruncated =
+      eventsTotal > STATE_EVENTS_TAIL_LIMIT || events.length > STATE_EVENTS_TAIL_LIMIT;
+    if (events.length > STATE_EVENTS_TAIL_LIMIT) {
+      events = events.slice(events.length - STATE_EVENTS_TAIL_LIMIT);
+    }
+    const eventsBeforeSeq = eventsTruncated && events.length > 0 ? events[0].seq : null;
 
     const installedApps = engine.getInstalledApps();
     const isAdmin =
@@ -309,6 +375,9 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       schema,
       projection,
       events,
+      eventsTotal,
+      eventsTruncated,
+      eventsBeforeSeq,
       chain,
       catalog: APP_REGISTRY.listCatalog(),
       packs: APP_PACKS,
@@ -494,6 +563,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
     if (envInboxMatch && request.method === "POST") {
       const cellId = normalizeCellId(decodeURIComponent(envInboxMatch[1]));
       if (!cellId) return jsonResponse({ error: "Invalid cellId." }, 400);
+      if (!cellExistsOnHost(cellId)) return jsonResponse({ ok: false, error: "Space not found." }, 404);
       const cell = getCell(cellId);
       const body = (await request.json().catch(() => ({}))) as Partial<StoredEnvelope>;
       if (body.toCell && normalizeCellId(body.toCell) !== cell.id) {
@@ -502,12 +572,31 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       const check = await verifyEnvelopeIntegrity(body as StoredEnvelope);
       if (!check.valid) return jsonResponse({ ok: false, error: check.reason ?? "Invalid envelope." }, 400);
       return runSerializedWrite(cell, async () => {
+        const pendingInbound = cell.envelopes.filter(
+          (e) => e.direction === "inbound" && e.status === "pending",
+        );
+        if (pendingInbound.length >= MAX_PENDING_INBOUND_ENVELOPES) {
+          return jsonResponse(
+            { ok: false, error: "Inbound envelope queue is full. Resolve pending items first." },
+            429,
+          );
+        }
+        if (!check.verifiedSignature) {
+          const pendingUnsigned = pendingInbound.filter((e) => !e.verifiedSignature).length;
+          if (pendingUnsigned >= MAX_PENDING_UNSIGNED_INBOUND_ENVELOPES) {
+            return jsonResponse(
+              { ok: false, error: "Inbound unsigned envelope queue is full." },
+              429,
+            );
+          }
+        }
         const stored: StoredEnvelope = {
           ...(body as StoredEnvelope),
           id: body.id || `env_${crypto.randomUUID().slice(0, 12)}`,
           toCell: cell.id,
           direction: "inbound",
           status: "pending",
+          verifiedSignature: check.verifiedSignature,
         };
         cell.envelopes.push(stored);
         persistCellSecurity(cell);
@@ -576,8 +665,11 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       const cellId = normalizeCellId(decodeURIComponent(cellMatch[1]));
       const action = cellMatch[2];
       if (!cellId) return jsonResponse({ error: "Invalid cellId." }, 400);
+      if (request.method === "GET" && !cellExistsOnHost(cellId)) {
+        return jsonResponse({ ok: false, error: "Space not found." }, 404);
+      }
       const cell = getCell(cellId);
-      const engine = createCellEngine(cell.id, cell.store);
+      const engine = cell.engine;
 
       if (action === "state" && request.method === "GET") {
         const auth = await authorizeCell(cell, "read", request.headers, url);
@@ -586,7 +678,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       }
 
       if (action === "auth" && request.method === "GET") {
-        const auth = await authorizeCell(cell, "read", request.headers, url);
+        const auth = await authorizeCell(cell, "admin", request.headers, url);
         if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
         return jsonResponse({ ok: true, ...getCellAuthStatus(cell.id, cell.store) });
       }
@@ -624,7 +716,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
           ok: true,
           cellId: cell.id,
           configuredSinks: archiveSinks.map((s) => ({ id: s.id, kind: s.kind })),
-          totalEvents: cell.store.getAllEvents().length,
+          totalEvents: cell.store.getEventCount(),
         });
       }
 
@@ -648,7 +740,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       }
 
       if (action === "grants" && request.method === "GET") {
-        const auth = await authorizeCell(cell, "read", request.headers, url);
+        const auth = await authorizeCell(cell, "admin", request.headers, url);
         if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
         return jsonResponse({ ok: true, revokedGrants: cell.revokedGrants });
       }

@@ -551,13 +551,15 @@ function isVisitorModeActive() {
 
 function setVisitorMode(enabled, cellId) {
   const url = new URL(location.href);
+  const ui = getUI();
   if (enabled) {
     document.documentElement.dataset.siteVisitor = "1";
     url.searchParams.set("mode", "visit");
   } else {
     delete document.documentElement.dataset.siteVisitor;
     url.searchParams.delete("mode");
-    if (/^\/s\/[a-z0-9][a-z0-9_-]{0,47}/i.test(url.pathname)) {
+    const isCustomDomain = ui?.isCustomDomainMode ? ui.isCustomDomainMode() : document.documentElement?.dataset?.customDomain === "1";
+    if (isCustomDomain || /^\/s\/[a-z0-9][a-z0-9_-]{0,47}/i.test(url.pathname)) {
       url.pathname = "/";
       if (cellId) url.searchParams.set("cell", cellId);
       url.searchParams.set("shell", "site");
@@ -2052,8 +2054,10 @@ function registerSiteUI() {
   ui.injectStyle?.("site-ui-css", SITE_CSS);
 
   const bootParams = new URLSearchParams(location.search);
+  const parsedRoute = ui.parseBrowserSurfaceRoute?.(location.pathname) ?? null;
   const pathSlugMatch = location.pathname.match(/^\/s\/[a-z0-9][a-z0-9_-]{0,47}\/([a-z0-9][a-z0-9_-]{0,47})\/?$/i);
-  if (pathSlugMatch) localSiteState.initialSlug = pathSlugMatch[1].toLowerCase();
+  if (parsedRoute?.slug) localSiteState.initialSlug = parsedRoute.slug;
+  else if (pathSlugMatch) localSiteState.initialSlug = pathSlugMatch[1].toLowerCase();
   else if (bootParams.get("page")) localSiteState.initialSlug = String(bootParams.get("page")).trim().toLowerCase();
 
   if (bootParams.get("action") || bootParams.get("ref")) {
@@ -2069,6 +2073,7 @@ function registerSiteUI() {
   if (
     document.documentElement.dataset.siteVisitor === "1" ||
     bootParams.get("mode") === "visit" ||
+    Boolean(parsedRoute) ||
     /^\/s\/[a-z0-9][a-z0-9_-]{0,47}/i.test(location.pathname)
   ) {
     document.documentElement.dataset.siteVisitor = "1";

@@ -58,18 +58,32 @@ export function createEventId(): string {
   return crypto.randomUUID();
 }
 
-export function canonicalJson(value: unknown): string {
+const MAX_CANONICAL_JSON_DEPTH = 64;
+
+export function canonicalJson(value: unknown, depth = 0, seen?: WeakSet<object>): string {
+  if (depth > MAX_CANONICAL_JSON_DEPTH) {
+    throw new RangeError(`canonicalJson exceeded maximum nesting depth (${MAX_CANONICAL_JSON_DEPTH}).`);
+  }
   if (value === null || typeof value !== "object") {
     return JSON.stringify(value);
   }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  const activeSeen = seen ?? new WeakSet<object>();
+  if (activeSeen.has(value)) {
+    throw new TypeError("canonicalJson cannot serialize circular object references.");
   }
-  const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj)
-    .filter((k) => obj[k] !== undefined)
-    .sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(",")}}`;
+  activeSeen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return `[${value.map((item) => canonicalJson(item, depth + 1, activeSeen)).join(",")}]`;
+    }
+    const obj = value as Record<string, unknown>;
+    const keys = Object.keys(obj)
+      .filter((k) => obj[k] !== undefined)
+      .sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k], depth + 1, activeSeen)}`).join(",")}}`;
+  } finally {
+    activeSeen.delete(value);
+  }
 }
 
 export async function sha256Hex(input: string): Promise<string> {
