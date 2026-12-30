@@ -2641,4 +2641,7 @@ export function registerBarterUI() {
   });
 }
 
-registerBarterUI();
+export function mountUi(scope) {
+  if (scope?.signal?.aborted) return;
+  registerBarterUI(scope);
+}

@@ -853,4 +853,7 @@ export function registerTribalUI() {
   });
 }
 
-registerTribalUI();
+export function mountUi(scope) {
+  if (scope?.signal?.aborted) return;
+  registerTribalUI(scope);
+}

@@ -59,13 +59,19 @@ function resolveProviderId(ctx: ProjectionContext, raw: unknown): string {
 
 export const mailApp = defineApp({
   id: "mail",
-  version: "0.1.0",
+  version: "0.2.0",
   label: "Contextual Mail & Relay",
   description:
-    "Runtime-agnostic email transport config and item-anchored dispatches embedded directly inside record chat panes alongside activities.",
+    "Runtime-agnostic email transport config, reusable templates, inbound routing rules, and item-anchored dispatches embedded directly inside record chat panes alongside activities.",
   category: "collab",
   dependencies: ["core"],
   uiModuleUrl: "/apps/mail-ui.js",
+  scope: {
+    entities: ["mail.*"],
+    registers: ["mail.*"],
+    intents: ["mail.*"],
+    optionalBridges: ["core", "chat", "activity"],
+  },
   entities: [
     defineEntity({
       id: "mail.provider",
@@ -238,6 +244,48 @@ export const mailApp = defineApp({
         { field: "roomKey", label: "Item", format: "text" },
       ],
     }),
+    defineEntity({
+      id: "mail.template",
+      label: "Mail Template",
+      pluralLabel: "Mail Templates",
+      description: "Reusable subject and body templates for item-anchored dispatches.",
+      titleField: "alias",
+      traits: ["core.aliased", "core.timestamped"],
+      viewMode: "cards",
+      createIntentId: "mail.saveTemplate",
+      fields: [
+        { name: "subjectTemplate", label: "Subject Template", type: "string", required: true, placeholder: "Update on {alias}" },
+        { name: "bodyTemplate", label: "Body Template", type: "text", required: true, placeholder: "Hello, here is the latest update..." },
+        { name: "defaultCategory", label: "Category", type: "string", placeholder: "ops" },
+      ],
+      listColumns: [
+        { field: "alias", label: "Template", format: "text" },
+        { field: "subjectTemplate", label: "Subject", format: "text" },
+        { field: "defaultCategory", label: "Category", format: "badge" },
+      ],
+    }),
+    defineEntity({
+      id: "mail.inboundRule",
+      label: "Inbound Mail Route",
+      pluralLabel: "Inbound Mail Routes",
+      description: "Address-pattern routing rule that maps incoming emails onto a target entity type or record room.",
+      titleField: "alias",
+      traits: ["core.aliased", "core.timestamped"],
+      viewMode: "table",
+      createIntentId: "mail.saveInboundRule",
+      fields: [
+        { name: "matchPattern", label: "Address Pattern", type: "string", required: true, placeholder: "reply+*@yourdomain.example" },
+        { name: "targetEntityId", label: "Target Entity", type: "string", required: true, placeholder: "core.contact" },
+        { name: "defaultTag", label: "Tag", type: "string", placeholder: "inbound" },
+        { name: "active", label: "Active", type: "boolean", defaultValue: true },
+      ],
+      listColumns: [
+        { field: "alias", label: "Rule", format: "text" },
+        { field: "matchPattern", label: "Pattern", format: "text" },
+        { field: "targetEntityId", label: "Target Entity", format: "badge" },
+        { field: "active", label: "Active", format: "badge" },
+      ],
+    }),
   ],
   intents: [
     defineIntent({
@@ -246,6 +294,7 @@ export const mailApp = defineApp({
       description:
         "Register or update a hosted API, private SMTP relay, JMAP, webhook, or sandbox mail transport (non-secret metadata only).",
       category: "entity",
+      feedVisibility: "milestone",
       targetEntityId: "mail.provider",
       summaryTemplate: "Configured mail transport {alias} ({providerKind})",
       fields: [
@@ -275,11 +324,58 @@ export const mailApp = defineApp({
       ],
     }),
     defineIntent({
+      id: "mail.archiveProvider",
+      label: "Archive Mail Transport",
+      description: "Archive or pause a mail transport without deleting historical delivery audit records.",
+      category: "entity",
+      feedVisibility: "quiet",
+      targetEntityId: "mail.provider",
+      summaryTemplate: "Archived mail transport {providerId}",
+      fields: [
+        { name: "providerId", label: "Transport ID", type: "ref", refEntity: "mail.provider", required: true },
+        { name: "reason", label: "Reason", type: "string" },
+      ],
+    }),
+    defineIntent({
+      id: "mail.saveTemplate",
+      label: "Save Mail Template",
+      description: "Create or update a reusable email template for item-anchored dispatches.",
+      category: "entity",
+      feedVisibility: "quiet",
+      targetEntityId: "mail.template",
+      summaryTemplate: "Saved mail template {alias}",
+      fields: [
+        { name: "templateId", label: "Template ID", type: "string" },
+        { name: "alias", label: "Template Handle", type: "string", required: true, placeholder: "#status-update" },
+        { name: "subjectTemplate", label: "Subject Template", type: "string", required: true },
+        { name: "bodyTemplate", label: "Body Template", type: "text", required: true },
+        { name: "defaultCategory", label: "Category", type: "string" },
+      ],
+    }),
+    defineIntent({
+      id: "mail.saveInboundRule",
+      label: "Save Inbound Route",
+      description: "Create or update an inbound address-pattern route linking replies to target entities.",
+      category: "entity",
+      feedVisibility: "quiet",
+      targetEntityId: "mail.inboundRule",
+      summaryTemplate: "Saved inbound mail route {alias} ({matchPattern})",
+      fields: [
+        { name: "ruleId", label: "Rule ID", type: "string" },
+        { name: "alias", label: "Rule Handle", type: "string", required: true, placeholder: "#support-route" },
+        { name: "matchPattern", label: "Address Pattern", type: "string", required: true },
+        { name: "targetEntityId", label: "Target Entity", type: "string", required: true },
+        { name: "defaultTag", label: "Tag", type: "string" },
+        { name: "active", label: "Active", type: "boolean", defaultValue: true },
+      ],
+    }),
+    defineIntent({
       id: "mail.queueMessage",
       label: "Queue Item Email",
       description:
         "Queue an outbound email anchored to a specific item's embedded chat pane for delivery by any attached relay or runtime.",
       category: "register",
+      feedVisibility: "card",
       targetEntityId: "mail.dispatch",
       supportsEffectiveDate: true,
       summaryTemplate: "Queued email to {toAddress} on {roomKey}",
@@ -302,6 +398,7 @@ export const mailApp = defineApp({
       description:
         "Record delivery confirmation, bounce, or failure reported by an external mail relay or transport driver.",
       category: "register",
+      feedVisibility: "quiet",
       targetEntityId: "mail.dispatch",
       supportsEffectiveDate: true,
       summaryTemplate: "Mail dispatch {dispatchId} marked {status}",
@@ -325,6 +422,7 @@ export const mailApp = defineApp({
       description:
         "Attach an incoming email reply directly onto its target item's embedded chat pane.",
       category: "register",
+      feedVisibility: "milestone",
       targetEntityId: "mail.dispatch",
       supportsEffectiveDate: true,
       summaryTemplate: "Received email reply from {fromAddress} on {roomKey}",
@@ -554,6 +652,64 @@ export const mailHandler = defineAppHandler(mailApp, {
         direction: "inbound",
         status: "received",
       });
+    } else if (event.intentId === "mail.archiveProvider") {
+      const providerId = String(event.payload.providerId ?? "").trim();
+      if (!providerId || !ctx.entities["mail.provider"]?.[providerId]) return;
+      ctx.upsertEntity(
+        "mail.provider",
+        providerId,
+        {
+          archived: true,
+          status: "paused",
+          ...(event.payload.reason ? { archiveReason: String(event.payload.reason).trim() } : {}),
+        },
+        event,
+      );
+    } else if (event.intentId === "mail.saveTemplate") {
+      const explicitId = String(event.payload.templateId ?? "").trim();
+      const alias = normalizeMailTag(event.payload.alias, "#mail-template");
+      const existingByAlias = Object.values(ctx.entities["mail.template"] ?? {}).find(
+        (t) => normalizeMailTag(t.data?.alias, "") === alias,
+      );
+      const targetId =
+        (explicitId && ctx.entities["mail.template"]?.[explicitId] ? explicitId : "") ||
+        existingByAlias?.id ||
+        event.id;
+      ctx.upsertEntity(
+        "mail.template",
+        targetId,
+        {
+          alias,
+          subjectTemplate: String(event.payload.subjectTemplate ?? "").trim(),
+          bodyTemplate: String(event.payload.bodyTemplate ?? "").trim(),
+          ...(event.payload.defaultCategory
+            ? { defaultCategory: String(event.payload.defaultCategory).trim() }
+            : {}),
+        },
+        event,
+      );
+    } else if (event.intentId === "mail.saveInboundRule") {
+      const explicitId = String(event.payload.ruleId ?? "").trim();
+      const alias = normalizeMailTag(event.payload.alias, "#inbound-route");
+      const existingByAlias = Object.values(ctx.entities["mail.inboundRule"] ?? {}).find(
+        (r) => normalizeMailTag(r.data?.alias, "") === alias,
+      );
+      const targetId =
+        (explicitId && ctx.entities["mail.inboundRule"]?.[explicitId] ? explicitId : "") ||
+        existingByAlias?.id ||
+        event.id;
+      ctx.upsertEntity(
+        "mail.inboundRule",
+        targetId,
+        {
+          alias,
+          matchPattern: String(event.payload.matchPattern ?? "").trim(),
+          targetEntityId: String(event.payload.targetEntityId ?? "").trim(),
+          ...(event.payload.defaultTag ? { defaultTag: String(event.payload.defaultTag).trim() } : {}),
+          active: event.payload.active !== false,
+        },
+        event,
+      );
     }
   },
   reduceRegister(registerId, sortedEntries, entities) {

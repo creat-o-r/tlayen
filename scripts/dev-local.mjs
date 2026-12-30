@@ -70,7 +70,18 @@ async function loadProtocolBundle() {
       buildMcpResourceUpdatedNotification,
       handleCellMcpJsonRpc,
     } from "./src/kernel/mcp.ts";
-    export { injectSiteHtmlMeta, normalizeCellId, parseSitePath } from "./src/runtime/routing.ts";
+    export {
+      buildSiteJsonLd,
+      injectSiteHtmlMeta,
+      normalizeCellId,
+      parseSitePath,
+      parseSurfacePath,
+      renderSiteJsonFeed,
+      renderSiteSitemapXml,
+      resolveCustomDomainSurfacePath,
+      resolvePublicOrigin,
+    } from "./src/runtime/routing.ts";
+    export { getCellAuthStatus, handleCellAuthOperation } from "./src/runtime/auth-routes.ts";
     export {
       APP_STORAGE_LIMITS,
       parseHttpByteRange,
@@ -144,6 +155,7 @@ export async function createLocalDevServer({
   port = Number(process.env.PORT || 8787),
   host = "127.0.0.1",
   dataDir = process.env.TLAYEN_DATA_DIR || path.join(ROOT, ".tlayen-data"),
+  customDomainsJson = process.env.CUSTOM_DOMAINS_JSON || "",
 } = {}) {
   const proto = await loadProtocolBundle();
   const cells = new Map();
@@ -675,7 +687,7 @@ export async function createLocalDevServer({
       }
 
       const cellMatch =
-        /^\/api\/cells\/([^/]+)\/(state|intents|dry-run|mcp|seed|demo-suite|family-suite|replay|events|export|import|tokens|access|envelopes|grants|sessions)$/.exec(
+        /^\/api\/cells\/([^/]+)\/(state|intents|dry-run|mcp|seed|demo-suite|family-suite|replay|events|export|import|auth|tokens|access|envelopes|grants|sessions)$/.exec(
           pathname,
         );
       if (cellMatch) {
@@ -689,6 +701,28 @@ export async function createLocalDevServer({
           const auth = await authorizeCell(cell, "read", req, url);
           if (!auth.ok) return sendJson(res, auth.status || 401, { ok: false, error: auth.error });
           return sendJson(res, 200, await buildState(cell, auth));
+        }
+        if (action === "auth" && req.method === "GET") {
+          const auth = await authorizeCell(cell, "read", req, url);
+          if (!auth.ok) return sendJson(res, auth.status || 401, { ok: false, error: auth.error });
+          return sendJson(res, 200, { ok: true, ...proto.getCellAuthStatus(cid, cell.store) });
+        }
+        if (action === "auth" && req.method === "POST") {
+          const body = JSON.parse((await readBody(req)).trim() || "{}");
+          const writeAuth = await authorizeCell(cell, "write", req, url);
+          const { origin: reqOrigin, hostname: reqHost } = proto.resolvePublicOrigin(url, req.headers);
+          const result = await runSerializedWrite(cell, () =>
+            proto.handleCellAuthOperation({
+              cellId: cid,
+              body,
+              store: cell.store,
+              rpId: reqHost || url.hostname,
+              origin: reqOrigin,
+              canWrite: Boolean(writeAuth.ok),
+              allowSandboxOtp: process.env.MAIL_SANDBOX_RETURN_OTP !== "0",
+            }),
+          );
+          return sendJson(res, result.status, result.body);
         }
         if (action === "tokens" && req.method === "GET") {
           const auth = await authorizeCell(cell, "read", req, url);
@@ -1110,7 +1144,123 @@ export async function createLocalDevServer({
         return sendJson(res, 404, { error: "API endpoint not found." });
       }
 
-      // Serve static assets with SPA fallback & /s/:cellId meta injection
+      // Living Website SSR, custom-domain Host routing, JSON-LD, #sc-initial-state, sitemap.xml & feed.json parity
+      const { origin: publicOrigin, hostname: publicHostname } = proto.resolvePublicOrigin(url, req.headers);
+      const registeredAdapters = proto.APP_REGISTRY.listPackages()
+        .map((p) => ({ appId: p.def.id, adapter: p.surfaceAdapter }))
+        .filter((e) => Boolean(e.adapter));
+      const defaultAdapter = registeredAdapters[0]?.adapter;
+      const customDomainRoute =
+        req.method === "GET" && defaultAdapter && customDomainsJson
+          ? proto.resolveCustomDomainSurfacePath(
+              pathname,
+              publicHostname,
+              customDomainsJson,
+              defaultAdapter.routePrefix,
+            )
+          : null;
+
+      const surfaceRoute =
+        customDomainRoute ??
+        (req.method === "GET"
+          ? proto.parseSurfacePath(
+              pathname,
+              registeredAdapters.map((e) => e.adapter.routePrefix),
+            )
+          : null);
+
+      if (surfaceRoute) {
+        const matched = registeredAdapters.find((e) => e.adapter.routePrefix === surfaceRoute.prefix);
+        if (matched) {
+          const { adapter } = matched;
+          const cell = getCell(surfaceRoute.cellId);
+          const auth = await authorizeCell(cell, "read", req, url);
+          if (surfaceRoute.special === "sitemap.xml" || surfaceRoute.special === "feed.json") {
+            if (!auth.ok) return sendJson(res, auth.status || 401, { ok: false, error: auth.error });
+            const st = await buildState(cell, auth);
+            if (surfaceRoute.special === "sitemap.xml") {
+              const routes = adapter.listPublishedRoutes?.({
+                cellId: surfaceRoute.cellId,
+                projection: st.projection,
+              }) ?? [{ slug: "", path: `${adapter.routePrefix}/${surfaceRoute.cellId}` }];
+              res.writeHead(200, { "Content-Type": "application/xml; charset=utf-8", "Cache-Control": "no-store" });
+              res.end(proto.renderSiteSitemapXml(publicOrigin, routes));
+              return;
+            }
+            const meta = adapter.resolveMeta({
+              cellId: surfaceRoute.cellId,
+              slug: null,
+              projection: st.projection,
+            });
+            const items = adapter.listFeedItems?.({
+              cellId: surfaceRoute.cellId,
+              projection: st.projection,
+            }) ?? [];
+            res.writeHead(200, { "Content-Type": "application/feed+json; charset=utf-8", "Cache-Control": "no-store" });
+            res.end(
+              proto.renderSiteJsonFeed(publicOrigin, {
+                title: meta.title || `@${surfaceRoute.cellId}`,
+                description: meta.description,
+                homePath: `${adapter.routePrefix}/${surfaceRoute.cellId}`,
+                feedPath: `${adapter.routePrefix}/${surfaceRoute.cellId}/feed.json`,
+                items,
+              }),
+            );
+            return;
+          }
+
+          const indexHtml = fs.readFileSync(path.join(PUBLIC_DIR, "index.html"), "utf8");
+          if (auth.ok) {
+            const st = await buildState(cell, auth);
+            const meta = adapter.resolveMeta({
+              cellId: surfaceRoute.cellId,
+              slug: surfaceRoute.slug,
+              projection: st.projection,
+            });
+            const canonicalUrl = customDomainRoute
+              ? `${publicOrigin}${surfaceRoute.slug ? `/${surfaceRoute.slug}` : "/"}`
+              : meta.canonicalPath
+                ? `${publicOrigin}${meta.canonicalPath}`
+                : undefined;
+            const ssrFallbackHtml = adapter.renderSsrFallback?.({
+              cellId: surfaceRoute.cellId,
+              slug: surfaceRoute.slug,
+              schema: st.schema,
+              projection: st.projection,
+            });
+            const jsonLd = proto.buildSiteJsonLd({
+              cellId: surfaceRoute.cellId,
+              title: meta.title || `@${surfaceRoute.cellId}`,
+              description: meta.description,
+              url: `${publicOrigin}${pathname}`,
+              canonicalUrl,
+              slug: surfaceRoute.slug,
+            });
+            const html = proto.injectSiteHtmlMeta(indexHtml, {
+              title: meta.title || `@${surfaceRoute.cellId}`,
+              description: meta.description,
+              url: `${publicOrigin}${pathname}`,
+              canonicalUrl,
+              visitorMode: meta.visitorMode ?? true,
+              ssrFallbackHtml,
+              initialStateJson: JSON.stringify(st),
+              jsonLd,
+            });
+            res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+            res.end(html);
+            return;
+          }
+          const lockedHtml = proto.injectSiteHtmlMeta(indexHtml, {
+            title: `@${surfaceRoute.cellId}`,
+            visitorMode: true,
+          });
+          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+          res.end(lockedHtml);
+          return;
+        }
+      }
+
+      // Serve static assets with SPA fallback
       const relPath = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
       const candidate = path.resolve(PUBLIC_DIR, relPath);
       if (candidate.startsWith(PUBLIC_DIR) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
@@ -1124,15 +1274,8 @@ export async function createLocalDevServer({
       }
 
       const indexHtml = fs.readFileSync(path.join(PUBLIC_DIR, "index.html"), "utf8");
-      const siteRoute = proto.parseSitePath(pathname);
-      const html = siteRoute
-        ? proto.injectSiteHtmlMeta(indexHtml, {
-            title: `@${siteRoute.cellId}`,
-            visitorMode: true,
-          })
-        : indexHtml;
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
-      res.end(html);
+      res.end(indexHtml);
     } catch (err) {
       const status = typeof err?.status === "number" ? err.status : 500;
       sendJson(res, status, { ok: false, error: err instanceof Error ? err.message : String(err) });

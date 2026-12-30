@@ -1750,4 +1750,7 @@ export function registerBusinessUI() {
   });
 }
 
-registerBusinessUI();
+export function mountUi(scope) {
+  if (scope?.signal?.aborted) return;
+  registerBusinessUI(scope);
+}

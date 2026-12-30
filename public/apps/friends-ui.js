@@ -1488,4 +1488,7 @@ export function registerFriendsUI() {
   });
 }
 
-registerFriendsUI();
+export function mountUi(scope) {
+  if (scope?.signal?.aborted) return;
+  registerFriendsUI(scope);
+}

@@ -1495,6 +1495,12 @@ const shellRegistry = new Map();
 
 const stageSlotRegistry = new Map();
 const siteSectionRegistry = new Map();
+const discussionProviderRegistry = new Map();
+const composerChannelRegistry = new Map();
+const activityProviderRegistry = new Map();
+const siteCardDecoratorRegistry = new Map();
+const siteArticleSourceRegistry = new Map();
+const siteActionDefaultRegistry = new Map();
 
 function registerStageSlot(id, spec) {
   const key = String(id || "").trim();
@@ -2963,29 +2969,16 @@ function getRecordDiscussionItems(entityId, recordId) {
       createdAt: String(m.createdAt || ""),
       pinned: Boolean(m.data?.pinned),
     }));
-  const mails = Object.values(state.projection?.entities?.["mail.dispatch"] || {})
-    .filter(
-      (m) =>
-        m?.data?.archived !== true &&
-        (String(m.data?.roomKey || "") === roomKey ||
-          (String(m.data?.targetEntityId || "") === String(entityId) &&
-            String(m.data?.targetRecordId || "") === String(recordId))),
-    )
-    .map((m) => ({
-      id: m.id,
-      source: "mail",
-      kind: String(m.data?.direction || "outbound"),
-      direction: String(m.data?.direction || "outbound"),
-      toAddress: String(m.data?.toAddress || ""),
-      fromAddress: String(m.data?.fromAddress || ""),
-      subject: String(m.data?.subject || ""),
-      status: String(m.data?.status || "queued"),
-      authorAlias: String(m.data?.authorAlias || "@peer"),
-      body: String(m.data?.body || ""),
-      createdAt: String(m.createdAt || ""),
-      pinned: false,
-    }));
-  return [...comments, ...messages, ...mails].sort((a, b) =>
+  const extraItems = [];
+  for (const provider of discussionProviderRegistry.values()) {
+    try {
+      const provided = provider({ entityId, recordId, rec, state });
+      if (Array.isArray(provided)) extraItems.push(...provided);
+    } catch {
+      /* isolate provider errors */
+    }
+  }
+  return [...comments, ...messages, ...extraItems].sort((a, b) =>
     String(a.createdAt || "").localeCompare(String(b.createdAt || "")),
   );
 }
@@ -3002,6 +2995,14 @@ function getRecordActivityItems(entityId, recordId) {
       ) {
         out.push(rec);
       }
+    }
+  }
+  for (const provider of activityProviderRegistry.values()) {
+    try {
+      const provided = provider({ entityId, recordId, state });
+      if (Array.isArray(provided)) out.push(...provided);
+    } catch {
+      /* isolate provider errors */
     }
   }
   return out;
@@ -3041,6 +3042,7 @@ function renderUnifiedCollabChip(entityId, recordId) {
   return `<button type="button" class="${cls}" data-inspect-entity="${escapeHtml(entityId)}" data-inspect-record="${escapeHtml(recordId)}" data-inspect-tab="${preferredTab}" title="Inspect details, discussion, and activities">${label}</button>`;
 }
 const loadedUiModules = new Set();
+const loadedUiModuleExports = new Map();
 const loadingUiModules = new Set();
 
 function registerFormHelper(intentId, spec) {
@@ -3228,15 +3230,43 @@ function createUiScope(lensSpec = {}, parentScope = null) {
   return scopeObj;
 }
 
+function mountLoadedAppUiModule(url, app, mod) {
+  if (!mod || typeof mod.mountUi !== "function" || activeUiScopes.has(url)) return;
+  const manifestScope = app?.scope || {};
+  const allowedPrefixes = [
+    `${app.id}.*`,
+    "kernel.configureUi",
+    ...(manifestScope.optionalBridges || []).map((id) => `${id}.*`),
+  ];
+  const scope = createUiScope({
+    origin: `module:${app.id}`,
+    intents: allowedPrefixes,
+  });
+  activeUiScopes.set(url, scope);
+  try {
+    mod.mountUi(scope);
+  } catch (err) {
+    console.error("Failed to mount app UI module:", url, err);
+  }
+}
+
 function syncAppUiModules() {
   const apps = state.schema?.apps || [];
   const activeUrls = new Set();
   const toLoad = [];
+  let remountedAny = false;
   for (const app of apps) {
     const url = app?.uiModuleUrl;
     if (typeof url !== "string" || !url.startsWith("/apps/") || url.includes("..")) continue;
     activeUrls.add(url);
-    if (loadedUiModules.has(url) || loadingUiModules.has(url)) continue;
+    if (loadedUiModules.has(url)) {
+      if (!activeUiScopes.has(url) && loadedUiModuleExports.has(url)) {
+        mountLoadedAppUiModule(url, app, loadedUiModuleExports.get(url));
+        remountedAny = true;
+      }
+      continue;
+    }
+    if (loadingUiModules.has(url)) continue;
     loadingUiModules.add(url);
     toLoad.push({ url, app });
   }
@@ -3247,26 +3277,20 @@ function syncAppUiModules() {
       activeUiScopes.delete(url);
     }
   }
-  if (toLoad.length === 0) return Promise.resolve();
+  if (toLoad.length === 0) {
+    if (remountedAny) {
+      updateChrome();
+      renderView();
+    }
+    return Promise.resolve();
+  }
   return Promise.allSettled(
     toLoad.map(({ url, app }) =>
       import(url)
         .then((mod) => {
           loadedUiModules.add(url);
-          if (mod && typeof mod.mountUi === "function" && !activeUiScopes.has(url)) {
-            const manifestScope = app?.scope || {};
-            const allowedPrefixes = [
-              `${app.id}.*`,
-              "kernel.configureUi",
-              ...(manifestScope.optionalBridges || []).map((id) => `${id}.*`),
-            ];
-            const scope = createUiScope({
-              origin: `module:${app.id}`,
-              intents: allowedPrefixes,
-            });
-            activeUiScopes.set(url, scope);
-            mod.mountUi(scope);
-          }
+          loadedUiModuleExports.set(url, mod);
+          mountLoadedAppUiModule(url, app, mod);
         })
         .catch((err) => {
           console.error("Failed to load app UI module:", url, err);
@@ -4086,8 +4110,79 @@ function registerFormPane(id, spec) {
 }
 
 function registerInboxProvider(id, fn) {
-  if (!id || typeof fn !== "function") return;
-  inboxProviderRegistry.set(String(id), fn);
+  if (!id || typeof fn !== "function") return () => {};
+  const key = String(id);
+  inboxProviderRegistry.set(key, fn);
+  return () => {
+    if (inboxProviderRegistry.get(key) === fn) inboxProviderRegistry.delete(key);
+  };
+}
+
+function registerDiscussionProvider(id, fn) {
+  if (!id || typeof fn !== "function") return () => {};
+  const key = String(id);
+  discussionProviderRegistry.set(key, fn);
+  return () => {
+    if (discussionProviderRegistry.get(key) === fn) discussionProviderRegistry.delete(key);
+  };
+}
+
+function registerComposerChannel(id, spec) {
+  if (!id || !spec || typeof spec.onSubmit !== "function") return () => {};
+  const key = String(id);
+  const entry = {
+    id: key,
+    label: String(spec.label || key),
+    sectionTitle: spec.sectionTitle ? String(spec.sectionTitle) : "",
+    submitLabel: String(spec.submitLabel || "Send"),
+    placeholder: String(spec.placeholder || "Write a message…"),
+    rows: Number(spec.rows ?? 2),
+    submitOnEnter: spec.submitOnEnter === true,
+    order: Number(spec.order ?? 50),
+    isAvailable: typeof spec.isAvailable === "function" ? spec.isAvailable : () => true,
+    renderFields: typeof spec.renderFields === "function" ? spec.renderFields : () => "",
+    onSubmit: spec.onSubmit,
+  };
+  composerChannelRegistry.set(key, entry);
+  return () => {
+    if (composerChannelRegistry.get(key) === entry) composerChannelRegistry.delete(key);
+  };
+}
+
+function registerActivityProvider(id, fn) {
+  if (!id || typeof fn !== "function") return () => {};
+  const key = String(id);
+  activityProviderRegistry.set(key, fn);
+  return () => {
+    if (activityProviderRegistry.get(key) === fn) activityProviderRegistry.delete(key);
+  };
+}
+
+function registerSiteCardDecorator(id, fn) {
+  if (!id || typeof fn !== "function") return () => {};
+  const key = String(id);
+  siteCardDecoratorRegistry.set(key, fn);
+  return () => {
+    if (siteCardDecoratorRegistry.get(key) === fn) siteCardDecoratorRegistry.delete(key);
+  };
+}
+
+function registerSiteArticleSource(id, fn) {
+  if (!id || typeof fn !== "function") return () => {};
+  const key = String(id);
+  siteArticleSourceRegistry.set(key, fn);
+  return () => {
+    if (siteArticleSourceRegistry.get(key) === fn) siteArticleSourceRegistry.delete(key);
+  };
+}
+
+function registerSiteActionDefault(id, spec) {
+  if (!id || !spec) return () => {};
+  const key = String(id);
+  siteActionDefaultRegistry.set(key, { id: key, ...spec });
+  return () => {
+    siteActionDefaultRegistry.delete(key);
+  };
 }
 
 function registerBlockRenderer(kind, spec) {
@@ -5107,6 +5202,31 @@ window.SovereignCellUI = {
   registerFormHelper,
   registerViewOverride,
   registerInboxProvider,
+  registerDiscussionProvider,
+  registerComposerChannel,
+  registerActivityProvider,
+  registerSiteCardDecorator,
+  registerSiteArticleSource,
+  registerSiteActionDefault,
+  listSiteCardDecorators: () => Array.from(siteCardDecoratorRegistry.values()),
+  listSiteArticleSources: () => Array.from(siteArticleSourceRegistry.values()),
+  listSiteActionDefaults: () => Array.from(siteActionDefaultRegistry.values()),
+  previewLensView: (lensSpec = {}) => {
+    const scope = createUiScope({ origin: "preview:lens", ...lensSpec });
+    const projected = scope.projectState(state);
+    scope.dispose();
+    const visibleEntityIds = Object.keys(projected.schema?.entities || {});
+    const visibleRecordCounts = Object.fromEntries(
+      visibleEntityIds.map((eid) => [eid, Object.keys(projected.projection?.entities?.[eid] || {}).length]),
+    );
+    return {
+      schema: projected.schema,
+      projection: projected.projection,
+      visibleEntityIds,
+      visibleRecordCounts,
+      visibleRegisterIds: Object.keys(projected.schema?.registers || {}),
+    };
+  },
   registerBlockRenderer,
   registerViewWrapper,
   registerTopbarWidget,
@@ -7345,6 +7465,53 @@ async function hydrateFromCachedCellSnapshot(cellId) {
   renderView();
   toast("Offline — loaded last synced workspace snapshot.", "info");
   return true;
+}
+
+function hydrateFromSsrInitialState() {
+  const el = document.querySelector('script#sc-initial-state[type="application/json"]');
+  if (!el || !el.textContent) return false;
+  try {
+    const data = JSON.parse(el.textContent);
+    if (!data || typeof data !== "object" || !data.schema || !data.projection) return false;
+    const ssrCellId = typeof data.cellId === "string" ? slugifyWorkspace(data.cellId) : "";
+    if (ssrCellId && ssrCellId !== state.cellId) {
+      // Custom-domain SSR serves the mapped Cell directly at `/` without `/s/:cellId`
+      if (window.location.pathname === "/" || !window.location.pathname.startsWith("/s/")) {
+        state.cellId = ssrCellId;
+      } else {
+        return false;
+      }
+    }
+    state.authError = null;
+    state.pendingApproval = false;
+    state.pendingApprovalMessage = "";
+    if (data.accessAlerts) state.accessAlerts = data.accessAlerts;
+    state.catalog = data.catalog || [];
+    state.packs = data.packs || [];
+    state.installedAppIds = data.installedAppIds || (data.schema?.apps || []).map((a) => a.id);
+    state.installedApps = data.installedApps || [];
+    state.accessMode = data.accessMode || "open";
+    state.tokens = data.tokens || [];
+    state.events = data.events || [];
+    state.presence = data.presence || [];
+    state.chain = data.chain;
+    state.liveDrafts = data.liveDrafts || {};
+    state.envelopes = data.envelopes || [];
+    applyPrimaryCellSnapshot(data.schema, data.projection);
+    const notes = Object.values(state.projection?.entities?.["collab.note"] || {});
+    if (!state.activeNoteId && notes.length > 0) state.activeNoteId = notes[0].id;
+    applyCellUiConfig();
+    syncAppUiModules();
+    notifyLifecycleHooks("state");
+    syncMountedWorkspaces();
+    ensureValidActiveView();
+    updateChrome();
+    renderView();
+    saveCachedCellSnapshot(state.cellId, data);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function fetchInitialFallback() {
@@ -13567,18 +13734,29 @@ function refreshRecordDrawer(preserveDraft = false) {
     }
   }
 
-  // Section 3: Inline Comments, Item Chat & Embedded Item Email
+  // Section 3: Inline Comments, Item Chat & Pluggable Composer Channels
   if (recordPanelDiscussion) {
     const canChat = Boolean(state.schema?.intents?.["chat.sendMessage"]);
     const canComment = Boolean(state.schema?.intents?.["core.addComment"]);
-    const canMail = Boolean(state.schema?.intents?.["mail.queueMessage"]);
-    const composerMode =
-      canMail && state.activeInspector?.composerMode === "email"
-        ? "email"
-        : !canChat && !canComment && canMail
-          ? "email"
-          : "chat";
-    if (!canChat && !canComment && !canMail && discussionItems.length === 0) {
+    const activeChannels = Array.from(composerChannelRegistry.values())
+      .filter((ch) => {
+        try {
+          return Boolean(ch.isAvailable(state, { entityId, recordId, def, rec }));
+        } catch {
+          return false;
+        }
+      })
+      .sort((a, b) => a.order - b.order);
+    const selectedChannel = activeChannels.find(
+      (ch) => ch.id === state.activeInspector?.composerMode,
+    );
+    const composerMode = selectedChannel
+      ? selectedChannel.id
+      : !canChat && !canComment && activeChannels.length > 0
+        ? activeChannels[0].id
+        : "chat";
+    const activeChannel = activeChannels.find((ch) => ch.id === composerMode) || null;
+    if (!canChat && !canComment && activeChannels.length === 0 && discussionItems.length === 0) {
       recordPanelDiscussion.innerHTML = "";
     } else {
       const timelineHtml =
@@ -13587,25 +13765,12 @@ function refreshRecordDrawer(preserveDraft = false) {
           : `<div class="record-timeline">
               ${discussionItems
                 .map((item) => {
-                  if (item.source === "mail") {
-                    const isInbound = item.direction === "inbound";
-                    const st = item.status || "queued";
-                    const badgeCls =
-                      st === "delivered" || st === "sent" || st === "received"
-                        ? "badge badge-ok"
-                        : st === "failed" || st === "bounced"
-                          ? "badge badge-danger"
-                          : "badge badge-warn";
-                    return `<div class="record-timeline-item is-mail">
-                      <div class="record-mail-head">
-                        <span class="badge">${isInbound ? "✉ Reply" : "✉ Email"}</span>
-                        <span class="mono">${escapeHtml(isInbound ? `from ${item.fromAddress}` : `to ${item.toAddress}`)}</span>
-                        <span class="${badgeCls}">${escapeHtml(st)}</span>
-                        <span>${escapeHtml(item.createdAt ? new Date(item.createdAt).toLocaleDateString() : "")}</span>
-                      </div>
-                      ${item.subject ? `<div class="record-mail-subject">${escapeHtml(item.subject)}</div>` : ""}
-                      <div class="record-timeline-body">${renderTextWithEmbeds(item.body, "record-msg-body")}</div>
-                    </div>`;
+                  if (typeof item.renderHtml === "function") {
+                    try {
+                      return item.renderHtml((text) => renderTextWithEmbeds(text, "record-msg-body"));
+                    } catch {
+                      /* fallback to generic item */
+                    }
                   }
                   return `<div class="record-timeline-item">
                     <div class="record-timeline-meta">
@@ -13618,39 +13783,44 @@ function refreshRecordDrawer(preserveDraft = false) {
                 .join("")}
             </div>`;
 
-      const defaultMailTo = String(
-        rec.data?.email || rec.data?.guestEmail || rec.data?.recipientEmail || "",
-      ).trim();
-      const modeSwitchHtml =
-        canMail && (canChat || canComment)
-          ? `<div class="record-composer-modes" role="group" aria-label="Message channel">
-               <button type="button" class="filter-pill" data-drawer-compose-mode="chat" aria-pressed="${composerMode === "chat" ? "true" : "false"}">Chat</button>
-               <button type="button" class="filter-pill" data-drawer-compose-mode="email" aria-pressed="${composerMode === "email" ? "true" : "false"}">✉ Email</button>
-             </div>`
-          : "";
-      const mailFieldsHtml =
-        composerMode === "email"
-          ? `<div class="record-mail-fields">
-               <input id="drawer-mail-to" type="email" required placeholder="To email *" value="${escapeHtml(defaultMailTo)}" autocomplete="email" />
-               <input id="drawer-mail-subject" type="text" required placeholder="Subject *" value="${escapeHtml(title)}" />
-             </div>`
-          : "";
+      const showChannelTabs =
+        activeChannels.length > 1 || (activeChannels.length > 0 && (canChat || canComment));
+      const modeSwitchHtml = showChannelTabs
+        ? `<div class="record-composer-modes" role="group" aria-label="Message channel">
+             ${canChat || canComment ? `<button type="button" class="filter-pill" data-drawer-compose-mode="chat" aria-pressed="${composerMode === "chat" ? "true" : "false"}">Chat</button>` : ""}
+             ${activeChannels
+               .map(
+                 (ch) =>
+                   `<button type="button" class="filter-pill" data-drawer-compose-mode="${escapeHtml(ch.id)}" aria-pressed="${composerMode === ch.id ? "true" : "false"}">${escapeHtml(ch.label)}</button>`,
+               )
+               .join("")}
+           </div>`
+        : "";
+      const channelFieldsHtml = activeChannel
+        ? activeChannel.renderFields({ entityId, recordId, def, rec, title, state })
+        : "";
+      const placeholder = activeChannel ? activeChannel.placeholder : "Add a comment…";
+      const submitLabel = activeChannel ? activeChannel.submitLabel : "Comment";
+      const rows = activeChannel ? activeChannel.rows : 2;
+      const submitCls = activeChannel ? "btn-primary" : "btn-secondary";
 
       const composerHtml =
-        canChat || canComment || canMail
+        canChat || canComment || activeChannels.length > 0
           ? `<form id="drawer-composer-form" class="record-composer" style="border:0;padding:0">
               ${modeSwitchHtml}
-              ${mailFieldsHtml}
-              <label for="drawer-composer-input" class="visually-hidden">${composerMode === "email" ? "Write email message" : "Add a comment"}</label>
-              <textarea id="drawer-composer-input" rows="${composerMode === "email" ? "3" : "2"}" required placeholder="${composerMode === "email" ? "Write email message on this item…" : "Add a comment…"}">${escapeHtml(savedDraft)}</textarea>
+              ${channelFieldsHtml}
+              <label for="drawer-composer-input" class="visually-hidden">${escapeHtml(placeholder)}</label>
+              <textarea id="drawer-composer-input" rows="${rows}" required placeholder="${escapeHtml(placeholder)}">${escapeHtml(savedDraft)}</textarea>
               <div class="record-composer-bar" style="justify-content:flex-end">
-                <button type="submit" class="btn ${composerMode === "email" ? "btn-primary" : "btn-secondary"} btn-sm">${composerMode === "email" ? "Send Email" : "Comment"}</button>
+                <button type="submit" class="btn ${submitCls} btn-sm">${escapeHtml(submitLabel)}</button>
               </div>
             </form>`
           : "";
 
+      const sectionTitle =
+        activeChannels.find((ch) => ch.sectionTitle)?.sectionTitle || "Comments";
       recordPanelDiscussion.innerHTML = `<div class="record-sheet-section">
-        <div class="record-section-title" style="margin:0">${canMail ? "Chat &amp; Email" : "Comments"}${discussionItems.length > 0 ? ` (${discussionItems.length})` : ""}</div>
+        <div class="record-section-title" style="margin:0">${escapeHtml(sectionTitle)}${discussionItems.length > 0 ? ` (${discussionItems.length})` : ""}</div>
         ${timelineHtml}
         ${composerHtml}
       </div>`;
@@ -13658,7 +13828,7 @@ function refreshRecordDrawer(preserveDraft = false) {
       recordPanelDiscussion.querySelectorAll("[data-drawer-compose-mode]").forEach((btn) => {
         btn.addEventListener("click", () => {
           if (state.activeInspector) {
-            state.activeInspector.composerMode = btn.dataset.drawerComposeMode === "email" ? "email" : "chat";
+            state.activeInspector.composerMode = btn.dataset.drawerComposeMode || "chat";
           }
           refreshRecordDrawer(true);
         });
@@ -13667,7 +13837,8 @@ function refreshRecordDrawer(preserveDraft = false) {
       const drawerComposerForm = recordPanelDiscussion.querySelector("#drawer-composer-form");
       const drawerComposerInput = recordPanelDiscussion.querySelector("#drawer-composer-input");
       drawerComposerInput?.addEventListener("keydown", (ke) => {
-        if (ke.key === "Enter" && !ke.shiftKey && composerMode !== "email") {
+        const allowEnter = activeChannel ? activeChannel.submitOnEnter : true;
+        if (ke.key === "Enter" && !ke.shiftKey && allowEnter) {
           ke.preventDefault();
           if (isImeComposing(ke)) return;
           drawerComposerForm?.requestSubmit();
@@ -13681,23 +13852,21 @@ function refreshRecordDrawer(preserveDraft = false) {
         const submitBtn = e.target.querySelector('button[type="submit"]');
         if (submitBtn) submitBtn.disabled = true;
         try {
-          if (composerMode === "email" && canMail) {
-            const toAddress = String(recordPanelDiscussion.querySelector("#drawer-mail-to")?.value || "").trim();
-            const subject = String(recordPanelDiscussion.querySelector("#drawer-mail-subject")?.value || "").trim() || title;
-            if (!toAddress) {
-              toast("Enter a recipient email address.", "error");
+          if (activeChannel) {
+            const ok = await activeChannel.onSubmit({
+              entityId,
+              recordId,
+              def,
+              rec,
+              title,
+              state,
+              panelEl: recordPanelDiscussion,
+              body,
+            });
+            if (ok === false) {
               if (submitBtn) submitBtn.disabled = false;
               return;
             }
-            await dispatchIntent("mail.queueMessage", {
-              targetEntityId: entityId,
-              targetRecordId: recordId,
-              roomKey: `record:${entityId}:${recordId}`,
-              toAddress,
-              subject,
-              body,
-            });
-            toast(`Email queued to ${toAddress}.`, "success");
           } else if (canChat) {
             await dispatchIntent("chat.sendMessage", {
               roomKey: `record:${entityId}:${recordId}`,
@@ -15230,6 +15399,9 @@ if (initialFragmentCred?.token) {
       connectWebSocket();
     });
 } else {
-  fetchInitialFallback();
+  const hydrated = hydrateFromSsrInitialState();
+  if (!hydrated) {
+    fetchInitialFallback();
+  }
   connectWebSocket();
 }

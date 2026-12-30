@@ -1066,4 +1066,7 @@ export function registerFamilyUI() {
   });
 }
 
-registerFamilyUI();
+export function mountUi(scope) {
+  if (scope?.signal?.aborted) return;
+  registerFamilyUI(scope);
+}

@@ -3109,9 +3109,9 @@ function initHostInsights(ui) {
     if (installed.has("tour")) {
       targets.push({
         id: "tour",
-        label: "Tour Website (Standalone)",
+        label: "Tour Website (/s)",
         surface: "tour",
-        path: `/tour.html?cell=${cellId}`,
+        path: `/s/${cellId}`,
       });
     }
     if (installed.has("site")) {
@@ -3588,7 +3588,9 @@ export function mountStandaloneInsights(opts) {
   return { recorder, uxFeedback };
 }
 
-// Auto-register when loaded inside the Layer-7 Sovereign Cell Host
-if (typeof window !== "undefined" && window.SovereignCellUI) {
-  initHostInsights(window.SovereignCellUI);
+export function mountUi(scope) {
+  if (scope?.signal?.aborted) return;
+  if (typeof window !== "undefined" && window.SovereignCellUI) {
+    initHostInsights(window.SovereignCellUI, scope);
+  }
 }

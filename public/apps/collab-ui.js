@@ -838,4 +838,7 @@ export function registerCollabUI() {
   });
 }
 
-registerCollabUI();
+export function mountUi(scope) {
+  if (scope?.signal?.aborted) return;
+  registerCollabUI(scope);
+}

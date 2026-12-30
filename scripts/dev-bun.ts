@@ -40,12 +40,16 @@ import {
   type ScopeLensSpec,
 } from "../src/kernel/lens";
 import {
+  buildSiteJsonLd,
   injectSiteHtmlMeta,
   normalizeCellId,
   parseSurfacePath,
   renderSiteJsonFeed,
   renderSiteSitemapXml,
+  resolveCustomDomainSurfacePath,
+  resolvePublicOrigin,
 } from "../src/runtime/routing";
+import { getCellAuthStatus, handleCellAuthOperation } from "../src/runtime/auth-routes";
 import { BunSqliteFactLogStore } from "./bun-sqlite-store";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -282,7 +286,7 @@ export function createBunSovereignServer(opts?: {
 
       // Cell REST API: /api/cells/:cellId/:action
       const cellMatch =
-        /^\/api\/cells\/([^/]+)\/(state|intents|events|export|import|tokens|access|demo-suite|family-suite|seed|pack)$/.exec(
+        /^\/api\/cells\/([^/]+)\/(state|intents|events|export|import|auth|tokens|access|demo-suite|family-suite|seed|pack)$/.exec(
           pathname,
         );
       if (cellMatch) {
@@ -296,6 +300,30 @@ export function createBunSovereignServer(opts?: {
           const auth = await authorizeCell(cell, "read", req, url);
           if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
           return jsonResponse(await buildState(cell, auth));
+        }
+
+        if (action === "auth" && req.method === "GET") {
+          const auth = await authorizeCell(cell, "read", req, url);
+          if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+          return jsonResponse({ ok: true, ...getCellAuthStatus(cell.id, cell.store) }, 200);
+        }
+
+        if (action === "auth" && req.method === "POST") {
+          const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+          const writeAuth = await authorizeCell(cell, "write", req, url);
+          const { origin: reqOrigin, hostname: reqHost } = resolvePublicOrigin(url, req.headers);
+          const result = await runSerializedWrite(cell, () =>
+            handleCellAuthOperation({
+              cellId: cell.id,
+              body,
+              store: cell.store,
+              rpId: reqHost || url.hostname,
+              origin: reqOrigin,
+              canWrite: Boolean(writeAuth.ok),
+              allowSandboxOtp: process.env.MAIL_SANDBOX_RETURN_OTP !== "0",
+            }),
+          );
+          return jsonResponse(result.body, result.status);
         }
 
         if (action === "tokens" && req.method === "POST") {
@@ -523,18 +551,31 @@ export function createBunSovereignServer(opts?: {
         return jsonResponse({ error: "API endpoint not found." }, 404);
       }
 
-      // Living Website SSR, sitemap.xml & feed.json parity via generic AppPackage.surfaceAdapter
+      // Living Website SSR, custom-domain Host routing, JSON-LD, sitemap.xml & feed.json parity via generic AppPackage.surfaceAdapter
+      const { origin: publicOrigin, hostname: publicHostname } = resolvePublicOrigin(url, req.headers);
       const registeredAdapters = APP_REGISTRY.listPackages()
         .map((p) => ({ appId: p.def.id, adapter: p.surfaceAdapter }))
         .filter((e): e is { appId: string; adapter: NonNullable<typeof e.adapter> } => Boolean(e.adapter));
+      const defaultAdapter = registeredAdapters[0]?.adapter;
+      const customDomainsJson = process.env.CUSTOM_DOMAINS_JSON || "";
+      const customDomainRoute =
+        req.method === "GET" && defaultAdapter && customDomainsJson
+          ? resolveCustomDomainSurfacePath(
+              pathname,
+              publicHostname,
+              customDomainsJson,
+              defaultAdapter.routePrefix,
+            )
+          : null;
 
       const surfaceRoute =
-        req.method === "GET"
+        customDomainRoute ??
+        (req.method === "GET"
           ? parseSurfacePath(
               pathname,
               registeredAdapters.map((e) => e.adapter.routePrefix),
             )
-          : null;
+          : null);
 
       if (surfaceRoute) {
         const matched = registeredAdapters.find((e) => e.adapter.routePrefix === surfaceRoute.prefix);
@@ -550,7 +591,7 @@ export function createBunSovereignServer(opts?: {
                 cellId: surfaceRoute.cellId,
                 projection: st.projection,
               }) ?? [{ slug: "", path: `${adapter.routePrefix}/${surfaceRoute.cellId}` }];
-              return new Response(renderSiteSitemapXml(url.origin, routes), {
+              return new Response(renderSiteSitemapXml(publicOrigin, routes), {
                 status: 200,
                 headers: { "Content-Type": "application/xml; charset=utf-8", "Cache-Control": "no-store" },
               });
@@ -565,7 +606,7 @@ export function createBunSovereignServer(opts?: {
               projection: st.projection,
             }) ?? [];
             return new Response(
-              renderSiteJsonFeed(url.origin, {
+              renderSiteJsonFeed(publicOrigin, {
                 title: meta.title || `@${surfaceRoute.cellId}`,
                 description: meta.description,
                 homePath: `${adapter.routePrefix}/${surfaceRoute.cellId}`,
@@ -587,19 +628,34 @@ export function createBunSovereignServer(opts?: {
               slug: surfaceRoute.slug,
               projection: st.projection,
             });
+            const canonicalUrl = customDomainRoute
+              ? `${publicOrigin}${surfaceRoute.slug ? `/${surfaceRoute.slug}` : "/"}`
+              : meta.canonicalPath
+                ? `${publicOrigin}${meta.canonicalPath}`
+                : undefined;
             const ssrFallbackHtml = adapter.renderSsrFallback?.({
               cellId: surfaceRoute.cellId,
               slug: surfaceRoute.slug,
               schema: st.schema,
               projection: st.projection,
             });
+            const jsonLd = buildSiteJsonLd({
+              cellId: surfaceRoute.cellId,
+              title: meta.title || `@${surfaceRoute.cellId}`,
+              description: meta.description,
+              url: `${publicOrigin}${pathname}`,
+              canonicalUrl,
+              slug: surfaceRoute.slug,
+            });
             const html = injectSiteHtmlMeta(baseHtml, {
               title: meta.title || `@${surfaceRoute.cellId}`,
               description: meta.description,
-              canonicalUrl: meta.canonicalPath ? `${url.origin}${meta.canonicalPath}` : undefined,
+              url: `${publicOrigin}${pathname}`,
+              canonicalUrl,
               visitorMode: meta.visitorMode ?? true,
               ssrFallbackHtml,
               initialStateJson: JSON.stringify(st),
+              jsonLd,
             });
             return new Response(html, {
               status: 200,

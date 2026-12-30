@@ -81,6 +81,7 @@ import type { AppCatalogEntry } from "../kernel/registry";
 import type { EventCausality, StoredEvent } from "../kernel/storage";
 import { R2ArchiveSink } from "./archive-sinks/r2-sink";
 import { S3ArchiveSink, type S3ArchiveSinkConfig } from "./archive-sinks/s3-sink";
+import { getCellAuthStatus, handleCellAuthOperation } from "./auth-routes";
 import { SqliteFactLogStore } from "./sqlite-store";
 import {
   classifyAccessTier,
@@ -2729,6 +2730,36 @@ export class SovereignCellDO extends DurableObject<Env> {
         quarantinedReason: null,
         sinkWatermarks: {},
       },
+    });
+  }
+
+  async getAuthStatus(cellId: string): Promise<string> {
+    const id = this.resolveCellId(cellId);
+    return JSON.stringify({ ok: true, ...getCellAuthStatus(id, this.store) });
+  }
+
+  async runAuthOperation(
+    cellId: string,
+    bodyJson: string,
+    rpId: string,
+    origin: string,
+    canWrite: boolean,
+  ): Promise<{ status: number; body: string }> {
+    return this.runSerializedWrite(async () => {
+      const id = this.resolveCellId(cellId);
+      const parsed = JSON.parse(bodyJson || "{}") as Record<string, unknown>;
+      const envRec = this.env as unknown as Record<string, string | undefined>;
+      const allowSandboxOtp = envRec.MAIL_SANDBOX_RETURN_OTP !== "0";
+      const res = await handleCellAuthOperation({
+        cellId: id,
+        body: parsed,
+        store: this.store,
+        rpId,
+        origin,
+        canWrite,
+        allowSandboxOtp,
+      });
+      return { status: res.status, body: JSON.stringify(res.body) };
     });
   }
 

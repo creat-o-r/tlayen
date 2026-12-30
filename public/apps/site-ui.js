@@ -2337,4 +2337,7 @@ function registerSiteUI() {
   });
 }
 
-registerSiteUI();
+export function mountUi(scope) {
+  if (scope?.signal?.aborted) return;
+  registerSiteUI(scope);
+}

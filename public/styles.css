@@ -1,4 +1,4 @@
-﻿/* Open Space â€” Warm, calm, low-noise UX with modern CSS standards */
+/* Open Space â€” Warm, calm, low-noise UX with modern CSS standards */
 
 :root {
   color-scheme: light dark;
@@ -7773,21 +7773,21 @@ button.ops-kpi-card:hover {
   gap: 0.25rem;
   margin-block-end: 0.45rem;
 }
-.record-mail-fields {
+.record-channel-fields {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
   gap: 0.4rem;
   margin-block-end: 0.45rem;
 }
-.record-mail-fields input {
+.record-channel-fields input {
   font-size: 0.82rem;
   padding: 0.36rem 0.55rem;
 }
-.record-timeline-item.is-mail {
+.record-timeline-item.is-channel {
   border-inline-start: 3px solid var(--primary, #0f766e);
   padding-inline-start: 0.65rem;
 }
-.record-mail-head {
+.record-channel-head {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -7796,7 +7796,7 @@ button.ops-kpi-card:hover {
   color: var(--muted);
   margin-block-end: 0.2rem;
 }
-.record-mail-subject {
+.record-channel-subject {
   font-weight: 700;
   font-size: 0.84rem;
   color: var(--text);

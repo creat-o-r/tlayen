@@ -1469,4 +1469,7 @@ export function registerChatUI() {
   });
 }
 
-registerChatUI();
+export function mountUi(scope) {
+  if (scope?.signal?.aborted) return;
+  registerChatUI(scope);
+}

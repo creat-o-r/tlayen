@@ -887,27 +887,9 @@ describe("Cross-Layer Congruency Guard", () => {
     expect(issues).toEqual([]);
   });
 
-  it("includes standalone public/tour.html in Core Boundary, brand-free, and all-device congruency guards", async () => {
+  it("verifies legacy bespoke public/tour.html has been deleted in favor of canonical /s/:cellId Living Websites", async () => {
     const { fs, path } = await loadNodeModules();
-    const tourPath = path.join("public", "tour.html");
-    expect(fs.existsSync(tourPath)).toBe(true);
-    const html = fs.readFileSync(tourPath, "utf8");
-
-    expect(html).toContain('<meta name="color-scheme" content="light dark">');
-    expect(html).toMatch(/--target-size:\s*24px\s*;/);
-    expect(html).toMatch(/@media\s*\(\s*pointer:\s*coarse\s*\)[\s\S]*?--target-size:\s*44px\s*;/);
-    expect(html).toContain("prefers-color-scheme: dark");
-    expect(html).toContain("env(safe-area-inset-top");
-    expect(html).toContain("scroll-padding-top");
-    expect(html).not.toMatch(/\b100v[wh]\b/);
-    expect(html).not.toMatch(/repeat\(\s*auto-(?:fit|fill)\s*,\s*minmax\(\s*\d+px\s*,\s*1fr\s*\)\s*\)/);
-    expect(html).not.toMatch(/\b(person|personal|persons|citizen|citizens|legalName|corporation|resident|tlayen)\b/i);
-
-    const catalogSchema = composeApps(APP_REGISTRY.listPackages().map((p) => p.def));
-    const knownIntents = new Set(Object.keys(catalogSchema.intents));
-    for (const m of html.matchAll(/\bdispatchIntent\(\s*"([a-zA-Z0-9_.]+)"/g)) {
-      expect(knownIntents.has(m[1]), `public/tour.html references unknown intent "${m[1]}"`).toBe(true);
-    }
+    expect(fs.existsSync(path.join("public", "tour.html"))).toBe(false);
   });
 
   it("enforces Anti-Collapse Rules (frozen public/ root, STATIC_VIEWS, Layer-6 SQLite tables, and zero feature leakage)", async () => {
@@ -919,7 +901,7 @@ describe("Cross-Layer Congruency Guard", () => {
       .readdirSync("public")
       .filter((entry) => entry !== "apps" && entry !== "assets")
       .sort();
-    expect(publicRootFiles).toEqual(["app.js", "index.html", "styles.css", "tour.html"]);
+    expect(publicRootFiles).toEqual(["app.js", "index.html", "styles.css"]);
 
     // 2. Zero static import statements in public/app.js (100% manifest-driven dynamic imports)
     const staticImports = [...appJs.matchAll(/^\s*import\s+[^(\n]+$/gm)].map((m) => m[0].trim());
@@ -1021,6 +1003,7 @@ describe("Cross-Layer Congruency Guard", () => {
       "family-ui.js",
       "friends-ui.js",
       "insights-ui.js",
+      "mail-ui.js",
       "projects-ui.js",
       "site-ui.js",
       "social-ui.js",
@@ -1029,5 +1012,24 @@ describe("Cross-Layer Congruency Guard", () => {
     ];
     const missingProviders = expectedProviders.filter((file) => !uiByApp.get(file)?.includes("registerInboxProvider"));
     expect(missingProviders).toEqual([]);
+
+    // 5. Mandatory scoped mountUi(scope) across ALL public/apps/*.js modules (zero unguarded top-level boot)
+    const missingMountUi = appUiFiles
+      .filter((f) => !/\bexport\s+(?:async\s+)?function\s+mountUi\s*\(\s*scope\b/.test(f.code))
+      .map((f) => f.name);
+    expect(missingMountUi).toEqual([]);
+
+    // 6. Zero app-specific mail composer/timeline hardcoding in generic Layer-7 host or CSS
+    expect(appJs).not.toContain("mail.dispatch");
+    expect(appJs).not.toContain("mail.queueMessage");
+    expect(appJs).not.toContain("record-mail-");
+    const stylesCss = fs.readFileSync(path.join("public", "styles.css"), "utf8");
+    expect(stylesCss).not.toContain(".record-mail-");
+    expect(exposed.has("registerDiscussionProvider")).toBe(true);
+    expect(exposed.has("registerComposerChannel")).toBe(true);
+    expect(exposed.has("registerActivityProvider")).toBe(true);
+    expect(exposed.has("registerSiteCardDecorator")).toBe(true);
+    expect(exposed.has("registerSiteArticleSource")).toBe(true);
+    expect(exposed.has("registerSiteActionDefault")).toBe(true);
   });
 });

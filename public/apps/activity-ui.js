@@ -2925,4 +2925,7 @@ export function registerActivityUI() {
   });
 }
 
-registerActivityUI();
+export function mountUi(scope) {
+  if (scope?.signal?.aborted) return;
+  registerActivityUI(scope);
+}

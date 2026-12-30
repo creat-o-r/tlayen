@@ -1043,4 +1043,7 @@ function registerDevicesUI() {
   });
 }
 
-registerDevicesUI();
+export function mountUi(scope) {
+  if (scope?.signal?.aborted) return;
+  registerDevicesUI(scope);
+}

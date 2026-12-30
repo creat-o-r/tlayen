@@ -888,4 +888,7 @@ export function registerTradeUI() {
   });
 }
 
-registerTradeUI();
+export function mountUi(scope) {
+  if (scope?.signal?.aborted) return;
+  registerTradeUI(scope);
+}

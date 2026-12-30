@@ -5401,4 +5401,7 @@ function registerProjectsUI() {
   });
 }
 
-registerProjectsUI();
+export function mountUi(scope) {
+  if (scope?.signal?.aborted) return;
+  registerProjectsUI(scope);
+}

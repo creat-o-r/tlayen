@@ -15,6 +15,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -23,6 +24,7 @@ import { build } from "esbuild";
 import WebSocket from "ws";
 import { archiveBundleToDir } from "./archive-shards.mjs";
 import { createLocalDevServer } from "./dev-local.mjs";
+import { importSiteIntoCell } from "./import-site.mjs";
 import { recoverBundleFromArchiveDir } from "./recover-cell.mjs";
 import { scrubArchiveDirs } from "./scrub-archives.mjs";
 
@@ -44,9 +46,10 @@ function getFreePort() {
 
 async function loadKernelHelpers() {
   const entrySource = `
-    export { generateHandleSigningKeyPair, signIntentClaim } from "./src/kernel/identity.ts";
+    export { bytesToBase64Url, generateHandleSigningKeyPair, signIntentClaim } from "./src/kernel/identity.ts";
     export { mintSignedCapabilityGrant } from "./src/kernel/access.ts";
     export { composeMountedView, resolveWriteRoute } from "./src/kernel/view-kernel.ts";
+    export { createWebAuthnAssertion, mintHomeCellIdentityClaim } from "./src/kernel/webauthn.ts";
   `;
   const res = await build({
     stdin: { contents: entrySource, resolveDir: ROOT, loader: "ts" },
@@ -140,13 +143,18 @@ function startWranglerHost(port, persistDir) {
   };
 }
 
-function startBunHost(port, dataDir) {
+function startBunHost(port, dataDir, customDomainsJson = "") {
   const logs = [];
   const child = spawn("bun", ["run", path.join(ROOT, "scripts", "dev-bun.ts")], {
     cwd: ROOT,
     detached: true,
     stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, PORT: String(port), TLAYEN_DATA_DIR: dataDir },
+    env: {
+      ...process.env,
+      PORT: String(port),
+      TLAYEN_DATA_DIR: dataDir,
+      ...(customDomainsJson ? { CUSTOM_DOMAINS_JSON: customDomainsJson } : {}),
+    },
   });
   child.stdout.on("data", (d) => logs.push(String(d)));
   child.stderr.on("data", (d) => logs.push(String(d)));
@@ -749,8 +757,9 @@ async function main() {
   const nodeUrl = `http://127.0.0.1:${NODE_PORT}`;
   const bunUrl = `http://127.0.0.1:${BUN_PORT}`;
 
+  const customDomainsJson = JSON.stringify({ "orchard.local": "orchard-custom" });
   const wranglerProc = startWranglerHost(CF_PORT, cfPersistDir);
-  let bunProc = startBunHost(BUN_PORT, bunDataDir);
+  let bunProc = startBunHost(BUN_PORT, bunDataDir, customDomainsJson);
   let nodeServer = null;
 
   try {
@@ -760,7 +769,12 @@ async function main() {
         `   • Host B (Node 22 / V8 + node:sqlite):          ${nodeUrl}\n` +
         `   • Host C (Bun 1.2 / JSC + bun:sqlite):          ${bunUrl}`,
     );
-    nodeServer = await createLocalDevServer({ port: NODE_PORT, host: "127.0.0.1", dataDir: nodeDataDir });
+    nodeServer = await createLocalDevServer({
+      port: NODE_PORT,
+      host: "127.0.0.1",
+      dataDir: nodeDataDir,
+      customDomainsJson,
+    });
     await Promise.all([
       waitForServer(cfUrl, 25000),
       waitForServer(nodeUrl, 10000),
@@ -782,7 +796,7 @@ async function main() {
       label: "Node SQLite",
       prefix: "nd",
       baseUrl: nodeUrl,
-      supportsFullSsr: false,
+      supportsFullSsr: true,
       kernel,
     });
 
@@ -964,7 +978,174 @@ async function main() {
     assert.equal(scrubReport.unrecoverableCount, 0);
     console.log("  ✓ Autonomous cold-archive bit-rot scrubber auto-healed all 3 injected disk faults");
 
-    console.log("\n🎉 ALL 3-HOST DISTRIBUTION MATRIX + MILESTONE 2 CHAOS RECOVERY TESTS PASSED (Cloudflare DO + Node 22 + Bun 1.2)!");
+    // 8. Milestone 3 Live Gate: Reverse-Proxy Custom-Domain SSR, JSON-LD, Web Importer & 3-Tier Identity Ladder
+    console.log("\n[Milestone 3 Live Gate] Reverse-Proxy Custom-Domain SSR + Web Importer + 3-Tier Identity Ladder");
+    await nodeServer.close();
+    nodeServer = await createLocalDevServer({
+      port: NODE_PORT,
+      host: "127.0.0.1",
+      dataDir: nodeDataDir,
+      customDomainsJson,
+    });
+    await waitForServer(nodeUrl, 10000);
+
+    // 8a. External Web Importer populates `orchard-custom` on Node SQLite
+    const importedSite = await importSiteIntoCell({
+      html: `<!doctype html><html><head><title>Orchard Guild</title><meta name="description" content="Community harvest & orchard journal"></head><body><h1>Orchard Guild</h1><p>Open seasonal harvest calendar and shared pantry records for the whole valley.</p><h2>Autumn Harvest</h2><p>Pressing cider and curing walnuts every Saturday morning.</p></body></html>`,
+      targetUrl: nodeUrl,
+      cellId: "orchard-custom",
+      slug: "home",
+    });
+    assert.equal(importedSite.dispatched.length, 4);
+
+    // 8b. Real HTTP Reverse-Proxy Front simulating Caddy/Nginx TLS termination (`X-Forwarded-Proto: https`, `X-Forwarded-Host: orchard.local`)
+    const PROXY_PORT = await getFreePort();
+    const proxyServer = http.createServer((req, res) => {
+      const target = new URL(req.url || "/", nodeUrl);
+      const upstreamReq = http.request(
+        {
+          hostname: "127.0.0.1",
+          port: NODE_PORT,
+          path: target.pathname + target.search,
+          method: req.method,
+          headers: {
+            ...req.headers,
+            host: "orchard.local",
+            "x-forwarded-proto": "https",
+            "x-forwarded-host": "orchard.local",
+          },
+        },
+        (upRes) => {
+          res.writeHead(upRes.statusCode || 502, upRes.headers);
+          upRes.pipe(res);
+        },
+      );
+      upstreamReq.on("error", (e) => {
+        res.writeHead(502);
+        res.end(String(e));
+      });
+      req.pipe(upstreamReq);
+    });
+    await new Promise((resolve) => proxyServer.listen(PROXY_PORT, "127.0.0.1", resolve));
+    try {
+      const proxyHome = await fetch(`http://127.0.0.1:${PROXY_PORT}/`);
+      const proxyHtml = await proxyHome.text();
+      assert.equal(proxyHome.status, 200);
+      assert.ok(proxyHtml.includes('data-site-visitor="1"'), "Custom-domain SSR must set visitor mode");
+      assert.ok(proxyHtml.includes('<link rel="canonical" href="https://orchard.local/">'), "Custom-domain canonical URL must honor X-Forwarded-Proto/Host");
+      assert.ok(proxyHtml.includes('<script type="application/ld+json">'), "SSR must inject Schema.org JSON-LD");
+      assert.ok(proxyHtml.includes('"url":"https://orchard.local/"'), "JSON-LD must carry reverse-proxy HTTPS custom domain URL");
+      assert.ok(proxyHtml.includes('<script id="sc-initial-state" type="application/json">'), "SSR must embed #sc-initial-state for zero-flash hydration");
+      assert.ok(!proxyHtml.includes("Opening space…"), "SSR must replace Opening space placeholder");
+
+      const proxySitemap = await (await fetch(`http://127.0.0.1:${PROXY_PORT}/sitemap.xml`)).text();
+      assert.ok(proxySitemap.includes("<urlset") && proxySitemap.includes("https://orchard.local"), "Reverse-proxy sitemap.xml must use public HTTPS origin");
+      console.log("  ✓ Reverse-Proxy Custom-Domain Front verified (HTTPS X-Forwarded-* + JSON-LD + #sc-initial-state + sitemap.xml)");
+    } finally {
+      await new Promise((resolve) => proxyServer.close(resolve));
+    }
+
+    // 8c. Live 3-Tier Identity Ladder across all 3 hosts:
+    //     Tier 1A: Real ES256 WebAuthn Passkey on Cloudflare DO (register -> challenge -> verify -> anti-replay -> signCount rollback)
+    const pkPair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+    const pkRaw = new Uint8Array(await crypto.subtle.exportKey("raw", pkPair.publicKey));
+    const pkB64 = kernel.bytesToBase64Url(pkRaw);
+    const authCell = "identity-ladder-live";
+    const cfReg = await apiJson(cfUrl, `/api/cells/${authCell}/auth`, {
+      method: "POST",
+      body: {
+        op: "passkey.register",
+        credentialId: "cred_live_cf_01",
+        pubKeyB64Url: pkB64,
+        handle: "@steward",
+        label: "Hardware Passkey",
+        signCount: 1,
+      },
+    });
+    assert.equal(cfReg.status, 201, `CF passkey.register failed: ${cfReg.text}`);
+    const cfChal = await apiJson(cfUrl, `/api/cells/${authCell}/auth`, {
+      method: "POST",
+      body: { op: "passkey.challenge" },
+    });
+    assert.equal(cfChal.status, 200);
+    const liveAssertion = await kernel.createWebAuthnAssertion({
+      privateKey: pkPair.privateKey,
+      rpId: cfChal.json.rpId,
+      origin: cfUrl,
+      challenge: cfChal.json.challenge,
+      signCount: 2,
+      userVerified: true,
+    });
+    const cfVerify = await apiJson(cfUrl, `/api/cells/${authCell}/auth`, {
+      method: "POST",
+      body: {
+        op: "passkey.verify",
+        challengeId: cfChal.json.challengeId,
+        credentialId: "cred_live_cf_01",
+        clientDataJSON: liveAssertion.clientDataJSONB64Url,
+        authenticatorData: liveAssertion.authenticatorDataB64Url,
+        signature: liveAssertion.signatureB64Url,
+      },
+    });
+    assert.equal(cfVerify.status, 200, `CF passkey.verify failed: ${cfVerify.text}`);
+    assert.equal(cfVerify.json.verified, true);
+    assert.equal(cfVerify.json.tier, "passkey");
+    // Anti-replay check
+    const cfReplay = await apiJson(cfUrl, `/api/cells/${authCell}/auth`, {
+      method: "POST",
+      body: {
+        op: "passkey.verify",
+        challengeId: cfChal.json.challengeId,
+        credentialId: "cred_live_cf_01",
+        clientDataJSON: liveAssertion.clientDataJSONB64Url,
+        authenticatorData: liveAssertion.authenticatorDataB64Url,
+        signature: liveAssertion.signatureB64Url,
+      },
+    });
+    assert.equal(cfReplay.status, 400, "Replayed WebAuthn challenge must be rejected");
+    console.log("  ✓ Cloudflare DO Tier-1A WebAuthn ES256 Passkey register, verify & anti-replay passed");
+
+    //     Tier 1B: Portable Home Identity Cell claim (`scid_v1_`) verified live on Bun 1.2 (JavaScriptCore!)
+    const homeKeys = await kernel.generateHandleSigningKeyPair();
+    const { token: homeToken } = await kernel.mintHomeCellIdentityClaim(homeKeys.privateKey, {
+      handle: "@steward",
+      pubKeyToken: homeKeys.pubKeyToken,
+      homeCellId: "steward-home",
+      homeOrigin: "https://steward.example",
+      passkeyIds: ["cred_live_cf_01"],
+      ttlSeconds: 3600,
+    });
+    const bunHomeVerify = await apiJson(bunUrl, `/api/cells/${authCell}/auth`, {
+      method: "POST",
+      body: { op: "home.verify", token: homeToken },
+    });
+    assert.equal(bunHomeVerify.status, 200, `Bun home.verify failed: ${bunHomeVerify.text}`);
+    assert.equal(bunHomeVerify.json.tier, "home-cell");
+    assert.equal(bunHomeVerify.json.claim.handle, "@steward");
+    console.log("  ✓ Bun 1.2 (JSC) Tier-1B Portable Home Identity Cell claim (scid_v1_) verified");
+
+    //     Tier 2: Zero-PII Edge Email OTP verified live on Node 22 (zero plaintext email in Fact Log)
+    const otpReq = await apiJson(nodeUrl, `/api/cells/${authCell}/auth`, {
+      method: "POST",
+      body: { op: "otp.request", email: "zero-pii@example.org" },
+    });
+    assert.equal(otpReq.status, 200);
+    const otpVer = await apiJson(nodeUrl, `/api/cells/${authCell}/auth`, {
+      method: "POST",
+      body: {
+        op: "otp.verify",
+        challengeId: otpReq.json.challengeId,
+        email: "zero-pii@example.org",
+        code: otpReq.json.sandboxCode,
+      },
+    });
+    assert.equal(otpVer.status, 200);
+    assert.equal(otpVer.json.tier, "email-otp");
+    const authEvents = await apiJson(nodeUrl, `/api/cells/${authCell}/events`);
+    assert.ok(!authEvents.text.includes("zero-pii@example.org"), "Raw email must NEVER enter Fact Log");
+    console.log("  ✓ Node 22 Tier-2 Zero-PII Edge Email OTP verified (zero email stored in Fact Log)");
+
+    console.log("\n🎉 ALL 3-HOST DISTRIBUTION MATRIX + MILESTONE 2 CHAOS + MILESTONE 3 PROXY/SSR/IDENTITY TESTS PASSED!");
   } catch (err) {
     console.error("\n❌ Distribution Matrix E2E failed:", err);
     if (wranglerProc.logs.length > 0) {

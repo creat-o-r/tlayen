@@ -1617,4 +1617,7 @@ export function registerCoreDirectoryUI() {
   });
 }
 
-registerCoreDirectoryUI();
+export function mountUi(scope) {
+  if (scope?.signal?.aborted) return;
+  registerCoreDirectoryUI(scope);
+}

@@ -2023,4 +2023,7 @@ export function registerSocialUI() {
   });
 }
 
-registerSocialUI();
+export function mountUi(scope) {
+  if (scope?.signal?.aborted) return;
+  registerSocialUI(scope);
+}

@@ -148,6 +148,78 @@ export function parseSitePath(pathname: string): { cellId: string; slug: string 
   return { cellId: parsed.cellId, slug: parsed.slug };
 }
 
+export function resolvePublicOrigin(
+  url: URL,
+  headers?: { get?(name: string): string | null } | Record<string, string | string[] | undefined>,
+): { origin: string; hostname: string } {
+  const readHeader = (name: string): string => {
+    if (!headers) return "";
+    if (typeof (headers as { get?: unknown }).get === "function") {
+      return String((headers as { get(n: string): string | null }).get(name) ?? "").trim();
+    }
+    const rec = headers as Record<string, string | string[] | undefined>;
+    const raw = rec[name] ?? rec[name.toLowerCase()];
+    return Array.isArray(raw) ? String(raw[0] ?? "").trim() : String(raw ?? "").trim();
+  };
+  const fwdProto = readHeader("x-forwarded-proto").split(",")[0]?.trim().toLowerCase();
+  const fwdHost = readHeader("x-forwarded-host").split(",")[0]?.trim();
+  const reqHost = fwdHost || readHeader("host").split(",")[0]?.trim() || url.host;
+  const proto = fwdProto === "https" || fwdProto === "http" ? `${fwdProto}:` : url.protocol;
+  const hostname = reqHost.replace(/:\d+$/, "").toLowerCase();
+  return {
+    origin: `${proto}//${reqHost}`,
+    hostname,
+  };
+}
+
+export function resolveCustomDomainSurfacePath(
+  pathname: string,
+  hostname: string | undefined | null,
+  customDomainsJson?: string | null,
+  defaultPrefix = "/s",
+): ParsedSurfacePath | null {
+  const mappedCell = resolveCellIdFromHost(hostname, customDomainsJson);
+  if (!mappedCell) return null;
+  const clean = pathname.replace(/\/+$/, "") || "/";
+  if (clean === "/") {
+    return { prefix: defaultPrefix, cellId: mappedCell, slug: null };
+  }
+  const single = /^\/([^/]+)$/.exec(clean);
+  if (!single) return null;
+  let seg = single[1];
+  try {
+    seg = decodeURIComponent(seg).trim().toLowerCase();
+  } catch {
+    return null;
+  }
+  if (seg === "sitemap.xml" || seg === "feed.json") {
+    return { prefix: defaultPrefix, cellId: mappedCell, slug: null, special: seg };
+  }
+  if (SITE_SLUG_RE.test(seg) && !seg.includes(".")) {
+    return { prefix: defaultPrefix, cellId: mappedCell, slug: seg };
+  }
+  return null;
+}
+
+export function buildSiteJsonLd(input: {
+  cellId: string;
+  title?: string;
+  description?: string;
+  url?: string;
+  canonicalUrl?: string;
+  slug?: string | null;
+}): Record<string, unknown> {
+  const isSubpage = Boolean(input.slug);
+  return {
+    "@context": "https://schema.org",
+    "@type": isSubpage ? "WebPage" : "WebSite",
+    name: input.title || `@${input.cellId}`,
+    ...(input.description ? { description: input.description } : {}),
+    ...(input.canonicalUrl || input.url ? { url: input.canonicalUrl || input.url } : {}),
+    identifier: `@${input.cellId}${input.slug ? `/${input.slug}` : ""}`,
+  };
+}
+
 export function escapeHtmlAttr(raw: string): string {
   return String(raw ?? "")
     .replace(/&/g, "&amp;")
@@ -167,6 +239,7 @@ export function injectSiteHtmlMeta(
     visitorMode?: boolean;
     ssrFallbackHtml?: string;
     initialStateJson?: string;
+    jsonLd?: Record<string, unknown>;
   },
 ): string {
   let out = html;
@@ -190,6 +263,11 @@ export function injectSiteHtmlMeta(
   if (safeTitle || safeDesc) tags.push(`<meta property="og:type" content="website">`);
   if (safeUrl) tags.push(`<meta property="og:url" content="${safeUrl}">`);
   if (safeCanonical) tags.push(`<link rel="canonical" href="${safeCanonical}">`);
+  if (meta.jsonLd) {
+    tags.push(
+      `<script type="application/ld+json">${escapeJsonForScript(JSON.stringify(meta.jsonLd))}</script>`,
+    );
+  }
   if (tags.length > 0) {
     out = out.replace(/<\/head>/i, `    ${tags.join("\n    ")}\n  </head>`);
   }

@@ -18,6 +18,7 @@
     "archive:shards": "node scripts/archive-shards.mjs",
     "archive:recover": "node scripts/recover-cell.mjs",
     "archive:scrub": "node scripts/scrub-archives.mjs",
+    "site:import": "node scripts/import-site.mjs",
     "check": "tsc --noEmit && vitest run",
     "check:all": "wrangler types --include-runtime=false && tsc --noEmit && vitest run"
   },

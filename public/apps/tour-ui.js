@@ -2513,7 +2513,7 @@ function renderTourApp(ui, state, opts = {}) {
           <button type="button" class="kt-foot-link" data-kt-go-tab="profile">Profile</button>
           <button type="button" class="kt-foot-link" data-kt-go-tab="host">Host Portal</button>
           <button type="button" class="kt-foot-link" data-kt-open-workspace>Spaces</button>
-          <a class="kt-foot-link" href="/tour.html?cell=${cellParam}">Thin Webpage</a>
+          <a class="kt-foot-link" href="/s/${cellParam}">Living Website</a>
         </div>
       </div>
     </footer>`;
@@ -2724,7 +2724,7 @@ function wireTourApp(root, ui, mode = "shell") {
   root.querySelector("[data-kt-req-time]")?.addEventListener("input", (ev) => { tourLocal.requestedTime = ev.target.value; });
   root.querySelectorAll("[data-kt-share-stop]").forEach((btn) =>
     btn.addEventListener("click", () => {
-      const url = `${location.origin}/tour.html?cell=${encodeURIComponent(state.cellId || "kiwi-tour-2027")}&stop=${encodeURIComponent(btn.dataset.ktShareStop || "")}`;
+      const url = `${location.origin}/s/${encodeURIComponent(state.cellId || "kiwi-tour-2027")}?stop=${encodeURIComponent(btn.dataset.ktShareStop || "")}`;
       ui.copyTextWithFeedback(url, btn, "Copied");
     }),
   );
@@ -2976,7 +2976,7 @@ function wireTourApp(root, ui, mode = "shell") {
 
   root.querySelectorAll("[data-kt-copy-profile]").forEach((btn) =>
     btn.addEventListener("click", () => {
-      const url = `${location.origin}/tour.html?cell=${encodeURIComponent(state.cellId || "kiwi-tour-2027")}&profile=${encodeURIComponent(btn.dataset.ktCopyProfile || "")}`;
+      const url = `${location.origin}/s/${encodeURIComponent(state.cellId || "kiwi-tour-2027")}?profile=${encodeURIComponent(btn.dataset.ktCopyProfile || "")}`;
       ui.copyTextWithFeedback(url, btn, "Copied");
     }),
   );
@@ -3109,4 +3109,7 @@ function registerTourUI() {
   });
 }
 
-registerTourUI();
+export function mountUi(scope) {
+  if (scope?.signal?.aborted) return;
+  registerTourUI(scope);
+}

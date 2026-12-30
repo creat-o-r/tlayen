@@ -8,6 +8,7 @@ import { extractBearerToken, requiredScopeForIntent } from "./kernel/access";
 import { composeApps } from "./kernel/compose";
 import { SovereignCellDO } from "./runtime/cell-do";
 import {
+  buildSiteJsonLd,
   injectSiteHtmlMeta,
   isProtectedRootCell,
   normalizeCellId,
@@ -15,6 +16,8 @@ import {
   renderSiteJsonFeed,
   renderSiteSitemapXml,
   resolveCellIdFromHost,
+  resolveCustomDomainSurfacePath,
+  resolvePublicOrigin,
 } from "./runtime/routing";
 import type { CellProjection, CompiledCellSchema } from "./kernel/ir";
 import { APP_STORAGE_LIMITS, parseHttpByteRange } from "./runtime/app-storage";
@@ -601,7 +604,7 @@ export default {
       }
 
       // Cell REST endpoints: /api/cells/:cellId/:action
-      const cellMatch = /^\/api\/cells\/([^/]+)\/(state|intents|dry-run|mcp|seed|demo-suite|family-suite|replay|events|export|import|archive|tokens|access|access-log|invites\/redeem|envelopes|grants|sessions)$/.exec(pathname);
+      const cellMatch = /^\/api\/cells\/([^/]+)\/(state|intents|dry-run|mcp|seed|demo-suite|family-suite|replay|events|export|import|archive|auth|tokens|access|access-log|invites\/redeem|envelopes|grants|sessions)$/.exec(pathname);
       if (cellMatch) {
         const cellId = normalizeCellId(decodeURIComponent(cellMatch[1]));
         if (!cellId) {
@@ -1066,6 +1069,28 @@ export default {
           return rawJsonResponse(result.body, result.status);
         }
 
+        if (action === "auth" && request.method === "GET") {
+          const auth = await stub.authorize(cellId, "read", rawToken);
+          if (!auth.ok) {
+            return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+          }
+          return rawJsonResponse(await stub.getAuthStatus(cellId), 200);
+        }
+
+        if (action === "auth" && request.method === "POST") {
+          const body = await readJsonBody(request);
+          const writeAuth = await stub.authorize(cellId, "write", rawToken);
+          const { origin: reqOrigin, hostname: reqHost } = resolvePublicOrigin(url, request.headers);
+          const result = await stub.runAuthOperation(
+            cellId,
+            JSON.stringify(body),
+            reqHost || url.hostname,
+            reqOrigin,
+            Boolean(writeAuth.ok),
+          );
+          return rawJsonResponse(result.body, result.status);
+        }
+
         return jsonResponse({ error: "Method not allowed." }, 405);
       }
 
@@ -1073,29 +1098,41 @@ export default {
         return jsonResponse({ error: "API endpoint not found." }, 404);
       }
 
-      // Declarative custom-domain or bare-root redirect to the target Space's public surface
-      if (pathname === "/" && request.method === "GET" && !url.search) {
-        const envVars = env as unknown as { ROOT_CELL_ID?: string; CUSTOM_DOMAINS_JSON?: string };
-        const mappedCell =
-          resolveCellIdFromHost(url.hostname, envVars.CUSTOM_DOMAINS_JSON) ??
-          normalizeCellId(envVars.ROOT_CELL_ID ?? "");
-        const defaultAdapter = APP_REGISTRY.listPackages().find((p) => p.surfaceAdapter)?.surfaceAdapter;
-        if (mappedCell && defaultAdapter) {
-          return Response.redirect(`${url.origin}${defaultAdapter.routePrefix}/${mappedCell}`, 302);
-        }
-      }
-
-      // Generic AppPackage.surfaceAdapter SSR, prehydration, sitemap.xml & feed.json (zero hardcoded app schemas)
+      // Generic AppPackage.surfaceAdapter SSR, prehydration, JSON-LD, sitemap.xml & feed.json (zero hardcoded app schemas)
+      const envVars = env as unknown as { ROOT_CELL_ID?: string; CUSTOM_DOMAINS_JSON?: string };
+      const { origin: publicOrigin, hostname: publicHostname } = resolvePublicOrigin(url, request.headers);
       const registeredAdapters = APP_REGISTRY.listPackages()
         .map((p) => ({ appId: p.def.id, adapter: p.surfaceAdapter }))
         .filter((entry): entry is { appId: string; adapter: NonNullable<typeof entry.adapter> } => Boolean(entry.adapter));
+      const defaultAdapter = registeredAdapters[0]?.adapter;
+
+      // Custom domains serve the mapped Cell's SSR surface directly at `/` and `/:slug` (and `/sitemap.xml`, `/feed.json`)
+      const customDomainRoute =
+        request.method === "GET" && defaultAdapter && envVars.CUSTOM_DOMAINS_JSON
+          ? resolveCustomDomainSurfacePath(
+              pathname,
+              publicHostname,
+              envVars.CUSTOM_DOMAINS_JSON,
+              defaultAdapter.routePrefix,
+            )
+          : null;
+
+      // Bare-root redirect to ROOT_CELL_ID when not served by a custom domain
+      if (!customDomainRoute && pathname === "/" && request.method === "GET" && !url.search) {
+        const mappedCell = normalizeCellId(envVars.ROOT_CELL_ID ?? "");
+        if (mappedCell && defaultAdapter) {
+          return Response.redirect(`${publicOrigin}${defaultAdapter.routePrefix}/${mappedCell}`, 302);
+        }
+      }
+
       const surfaceRoute =
-        request.method === "GET"
+        customDomainRoute ??
+        (request.method === "GET"
           ? parseSurfacePath(
               pathname,
               registeredAdapters.map((entry) => entry.adapter.routePrefix),
             )
-          : null;
+          : null);
       if (surfaceRoute) {
         const matchedAdapterEntry = registeredAdapters.find(
           (entry) => entry.adapter.routePrefix === surfaceRoute.prefix,
@@ -1136,7 +1173,7 @@ export default {
                   cellId: surfaceRoute.cellId,
                   projection: proj,
                 }) ?? [{ slug: "", path: `${adapter.routePrefix}/${surfaceRoute.cellId}` }];
-                return new Response(renderSiteSitemapXml(url.origin, routes), {
+                return new Response(renderSiteSitemapXml(publicOrigin, routes), {
                   status: 200,
                   headers: {
                     "Content-Type": "application/xml; charset=utf-8",
@@ -1154,7 +1191,7 @@ export default {
                 projection: proj,
               }) ?? [];
               return new Response(
-                renderSiteJsonFeed(url.origin, {
+                renderSiteJsonFeed(publicOrigin, {
                   title: meta.title || `@${surfaceRoute.cellId}`,
                   description: meta.description,
                   homePath: `${adapter.routePrefix}/${surfaceRoute.cellId}`,
@@ -1181,6 +1218,7 @@ export default {
               let visitorMode = true;
               let ssrFallbackHtml: string | undefined;
               let initialStateJson: string | undefined;
+              let jsonLd: Record<string, unknown> | undefined;
               if (auth.ok) {
                 const rawState = JSON.parse(await stub.getState(surfaceRoute.cellId, lensJson)) as Record<string, unknown> & {
                   schema?: CompiledCellSchema;
@@ -1194,8 +1232,20 @@ export default {
                   });
                   title = meta.title;
                   description = meta.description;
-                  canonicalUrl = meta.canonicalPath ? `${url.origin}${meta.canonicalPath}` : undefined;
+                  canonicalUrl = customDomainRoute
+                    ? `${publicOrigin}${surfaceRoute.slug ? `/${surfaceRoute.slug}` : "/"}`
+                    : meta.canonicalPath
+                      ? `${publicOrigin}${meta.canonicalPath}`
+                      : undefined;
                   visitorMode = meta.visitorMode ?? true;
+                  jsonLd = buildSiteJsonLd({
+                    cellId: surfaceRoute.cellId,
+                    title,
+                    description,
+                    url: `${publicOrigin}${pathname}`,
+                    canonicalUrl,
+                    slug: surfaceRoute.slug,
+                  });
                   if (rawState.schema && adapter.renderSsrFallback) {
                     ssrFallbackHtml = adapter.renderSsrFallback({
                       cellId: surfaceRoute.cellId,
@@ -1213,11 +1263,12 @@ export default {
               const enrichedHtml = injectSiteHtmlMeta(baseHtml, {
                 title,
                 description,
-                url: auth.ok ? url.toString() : undefined,
+                url: auth.ok ? `${publicOrigin}${pathname}` : undefined,
                 canonicalUrl,
                 visitorMode,
                 ssrFallbackHtml,
                 initialStateJson,
+                jsonLd,
               });
               const headers = new Headers(assetRes.headers);
               headers.set("Content-Type", "text/html; charset=utf-8");
