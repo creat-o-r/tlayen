@@ -6,6 +6,11 @@
 
 import { composeApps } from "./compose";
 import {
+  aggregateRollupRows,
+  verifyRegisterRollupProof,
+  type RollupCheckpointRecord,
+} from "./rollup";
+import {
   GENESIS_HASH,
   canonicalJson,
   computeEventHash,
@@ -947,6 +952,41 @@ export class CellEngine {
     return this.getInstalledApps().map((p) => p.appId);
   }
 
+  getRollupCheckpoints(registerId?: string): RollupCheckpointRecord[] {
+    const out: RollupCheckpointRecord[] = [];
+    for (const ev of this.store.getAllEvents()) {
+      if (ev.intentId !== "kernel.recordRollup") continue;
+      const p = ev.payload ?? {};
+      const evRegId = String(p.registerId ?? "").trim();
+      if (registerId && evRegId !== registerId) continue;
+      let rows: RegisterRow[] = [];
+      try {
+        const parsed = typeof p.rowsJson === "string" ? JSON.parse(p.rowsJson) : p.rowsJson;
+        if (Array.isArray(parsed)) rows = parsed as RegisterRow[];
+      } catch {
+        continue;
+      }
+      out.push({
+        eventId: ev.id,
+        seq: ev.seq,
+        sourceCellId: String(p.sourceCellId ?? ""),
+        sourceHeadHash: String(p.sourceHeadHash ?? ""),
+        sourceSeq: Number(p.sourceSeq ?? 0),
+        registerId: evRegId,
+        effectiveDate: ev.effectiveDate,
+        ...(typeof p.periodLabel === "string" && p.periodLabel ? { periodLabel: p.periodLabel } : {}),
+        rows,
+        digest: String(p.digest ?? ""),
+        createdAt: ev.createdAt,
+      });
+    }
+    return out;
+  }
+
+  getAggregatedRollupRows(registerId: string): RegisterRow[] {
+    return aggregateRollupRows(this.getRollupCheckpoints(registerId));
+  }
+
   get schema(): CompiledCellSchema {
     const cacheKey = this.readCacheKey();
     if (this.cachedSchema && this.matchesCacheKey(cacheKey)) {
@@ -1357,6 +1397,67 @@ export class CellEngine {
         ...(idempotencyKey ? { idempotencyKey } : {}),
         ...(normalizedCausality ? { causality: normalizedCausality } : {}),
         payload: cleaned,
+      });
+      return { event, events: [event], projection: this.computeProjection() };
+    }
+
+    if (req.intentId === "kernel.recordRollup") {
+      const sourceCellId = String(normalized.sourceCellId ?? "").trim().replace(/^@+/, "").toLowerCase();
+      const sourceHeadHash = String(normalized.sourceHeadHash ?? "").trim();
+      const sourceSeq = Number(normalized.sourceSeq);
+      const registerId = String(normalized.registerId ?? "").trim();
+      const periodLabel =
+        typeof normalized.periodLabel === "string" && normalized.periodLabel.trim()
+          ? normalized.periodLabel.trim()
+          : undefined;
+      const digest = String(normalized.digest ?? "").trim();
+      let rows: RegisterRow[];
+      try {
+        const parsedRows =
+          typeof normalized.rowsJson === "string"
+            ? JSON.parse(normalized.rowsJson)
+            : normalized.rowsJson;
+        if (!Array.isArray(parsedRows)) {
+          throw new Error("rowsJson must decode to a JSON array.");
+        }
+        rows = parsedRows as RegisterRow[];
+      } catch (err) {
+        throw new IntentValidationError(
+          `Invalid rollup rowsJson: ${err instanceof Error ? err.message : String(err)}`,
+          { rowsJson: "Expected a valid JSON array of register rows." },
+        );
+      }
+      const check = await verifyRegisterRollupProof({
+        sourceCellId,
+        sourceHeadHash,
+        sourceSeq,
+        registerId,
+        effectiveDate,
+        periodLabel,
+        rows,
+        digest,
+      });
+      if (!check.valid) {
+        throw new IntentValidationError(check.reason ?? "Invalid register rollup proof.", {
+          digest: check.reason ?? "Rollup digest verification failed.",
+        });
+      }
+      const event = await this.appendChainedEvent({
+        intentId: "kernel.recordRollup",
+        appId: "kernel",
+        effectiveDate,
+        actor: req.actor,
+        ...(idempotencyKey ? { idempotencyKey } : {}),
+        ...(normalizedCausality ? { causality: normalizedCausality } : {}),
+        payload: {
+          sourceCellId,
+          sourceHeadHash,
+          sourceSeq,
+          registerId,
+          ...(periodLabel ? { periodLabel } : {}),
+          digest,
+          rowsJson: JSON.stringify(rows),
+        },
       });
       return { event, events: [event], projection: this.computeProjection() };
     }

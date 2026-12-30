@@ -730,6 +730,66 @@ export const KERNEL_INTENTS: CompiledIntent[] = [
       },
     ],
   },
+  {
+    id: "kernel.recordRollup",
+    appId: "kernel",
+    label: "Record Register Rollup",
+    description: "Anchor a hash-verified register checkpoint rollup from a prior period or unit Cell.",
+    category: "kernel",
+    feedVisibility: "milestone",
+    fields: [
+      {
+        name: "sourceCellId",
+        label: "Source Cell ID",
+        type: "string",
+        required: true,
+        sourceAppId: "kernel",
+        placeholder: "ops-2026-q1",
+      },
+      {
+        name: "sourceHeadHash",
+        label: "Source Head Hash",
+        type: "string",
+        required: true,
+        sourceAppId: "kernel",
+      },
+      {
+        name: "sourceSeq",
+        label: "Source Seq",
+        type: "integer",
+        required: true,
+        sourceAppId: "kernel",
+      },
+      {
+        name: "registerId",
+        label: "Register ID",
+        type: "string",
+        required: true,
+        sourceAppId: "kernel",
+      },
+      {
+        name: "periodLabel",
+        label: "Period Label",
+        type: "string",
+        sourceAppId: "kernel",
+        placeholder: "2026-Q1",
+      },
+      {
+        name: "digest",
+        label: "Rollup Digest (SHA-256)",
+        type: "string",
+        required: true,
+        sourceAppId: "kernel",
+      },
+      {
+        name: "rowsJson",
+        label: "Rollup Rows JSON",
+        type: "text",
+        required: true,
+        sourceAppId: "kernel",
+      },
+    ],
+  },
 ];
 
 export interface ResolvedLiveDraftEntity {

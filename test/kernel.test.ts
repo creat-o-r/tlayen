@@ -30,11 +30,13 @@ describe("Empty-First Sovereign Cell Kernel (Layers 1-5)", () => {
     expect(Object.keys(engine.schema.intents).sort()).toEqual([
       "kernel.configureUi",
       "kernel.installApp",
+      "kernel.recordRollup",
       "kernel.uninstallApp",
     ]);
     expect(engine.schema.mcpTools.map((t) => t.intentId).sort()).toEqual([
       "kernel.configureUi",
       "kernel.installApp",
+      "kernel.recordRollup",
       "kernel.uninstallApp",
     ]);
 
