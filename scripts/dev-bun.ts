@@ -10,12 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AccessCheckResult } from "../src/kernel/access";
-import { normalizeCellId } from "../src/runtime/routing";
-import {
-  createStandaloneHost,
-  type SocketEvictionRule,
-  type SocketPayloadBuilder,
-} from "../src/runtime/standalone-host";
+import { createStandaloneHost } from "../src/runtime/standalone-host";
 import { BunSqliteFactLogStore, deleteSqliteDatabaseFiles } from "./bun-sqlite-store";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -37,30 +32,21 @@ const MIME_TYPES: Record<string, string> = {
 };
 
 interface BunWsData {
-  cellId: string;
   sessionId: string;
-  alias: string;
-  color: string;
-  activeView: string;
-  auth: AccessCheckResult;
-}
-
-function shouldEvictSocket(data: BunWsData, rule: SocketEvictionRule): boolean {
-  if (rule.all) return true;
-  if (rule.sessionId && data.sessionId === rule.sessionId) return true;
-  if (rule.deviceId && (data as unknown as { deviceId?: string }).deviceId === rule.deviceId) {
-    return true;
-  }
-  if (rule.requireAuthenticated && !data.auth?.authenticated) return true;
-  if (rule.revokedTokenId && data.auth?.tokenId === rule.revokedTokenId) return true;
-  if (
-    rule.revokedGrantJti &&
-    (data.auth?.grantJti === rule.revokedGrantJti ||
-      data.auth?.grantChainJtis?.includes(rule.revokedGrantJti))
-  ) {
-    return true;
-  }
-  return false;
+  ticket: {
+    cellId: string;
+    auth: AccessCheckResult;
+    deviceId?: string;
+    tabId?: string;
+    platformLabel?: string;
+    formFactor?: string;
+    activeView: string;
+    alias: string;
+    color: string;
+    mcpClient: boolean;
+    isAutomation: boolean;
+    pendingApproval: boolean;
+  };
 }
 
 export function createBunHostServer(opts?: {
@@ -75,47 +61,6 @@ export function createBunHostServer(opts?: {
   const hostname = opts?.host ?? process.env.HOST ?? "127.0.0.1";
   const dataDir = opts?.dataDir ?? process.env.TLAYEN_DATA_DIR ?? path.join(ROOT, ".tlayen-bun-data");
   fs.mkdirSync(dataDir, { recursive: true });
-
-  const socketsByCell = new Map<string, Set<Bun.ServerWebSocket<BunWsData>>>();
-  const broadcastWs = (
-    cellId: string,
-    buildPayload: SocketPayloadBuilder,
-    excludeSessionId?: string,
-  ) => {
-    const sockets = socketsByCell.get(cellId);
-    if (!sockets || sockets.size === 0) return;
-    for (const ws of sockets) {
-      if (excludeSessionId && ws.data.sessionId === excludeSessionId) continue;
-      Promise.resolve(buildPayload(ws.data.auth))
-        .then((msg) => {
-          if (msg) {
-            try {
-              ws.send(JSON.stringify(msg));
-            } catch {
-              // ignore closed socket
-            }
-          }
-        })
-        .catch(() => {
-          // ignore closed socket
-        });
-    }
-  };
-
-  const evictWs = (cellId: string, rule: SocketEvictionRule) => {
-    const sockets = socketsByCell.get(cellId);
-    if (!sockets) return;
-    for (const ws of [...sockets]) {
-      if (!shouldEvictSocket(ws.data, rule)) continue;
-      try {
-        ws.close(rule.code ?? 4001, rule.reason ?? "Session invalidated");
-      } catch {
-        // ignore
-      }
-      sockets.delete(ws);
-    }
-    if (sockets.size === 0) socketsByCell.delete(cellId);
-  };
 
   const host = createStandaloneHost({
     createStore: (cellId) => new BunSqliteFactLogStore(path.join(dataDir, `${cellId}.sqlite`)),
@@ -151,8 +96,6 @@ export function createBunHostServer(opts?: {
     trustProxy: opts?.trustProxy ?? process.env.TRUST_PROXY === "1",
     rootCellId: process.env.ROOT_CELL_ID ?? null,
     allowSandboxOtp: opts?.allowSandboxOtp ?? process.env.MAIL_SANDBOX_RETURN_OTP === "1",
-    onBroadcast: broadcastWs,
-    onEvictSockets: evictWs,
   });
 
   const server = Bun.serve<BunWsData>({
@@ -163,19 +106,14 @@ export function createBunHostServer(opts?: {
       if (url.pathname.startsWith("/ws/cells/")) {
         const match = /^\/ws\/cells\/([^/]+)$/.exec(url.pathname);
         if (!match) return new Response("Invalid WebSocket path", { status: 400 });
-        const cellId = normalizeCellId(decodeURIComponent(match[1]));
-        if (!cellId) return new Response("Invalid cellId", { status: 400 });
-        const cell = host.getCell(cellId);
-        const auth = await host.authorizeCell(cell, "read", req.headers, url);
-        if (!auth.ok) return new Response(auth.error || "Unauthorized", { status: auth.status ?? 401 });
+        const ticket = await host.ws.authorize(decodeURIComponent(match[1]), req.headers, url);
+        if (!ticket.ok) {
+          return new Response(ticket.error || "Unauthorized", { status: ticket.status ?? 401 });
+        }
         const upgraded = srv.upgrade(req, {
           data: {
-            cellId: cell.id,
             sessionId: crypto.randomUUID(),
-            alias: auth.principalAlias || url.searchParams.get("alias") || "@guest",
-            color: url.searchParams.get("color") || "#0ea5e9",
-            activeView: url.searchParams.get("view") || "overview",
-            auth,
+            ticket,
           },
         });
         return upgraded ? undefined : new Response("WebSocket upgrade failed", { status: 500 });
@@ -184,45 +122,38 @@ export function createBunHostServer(opts?: {
     },
     websocket: {
       async open(ws) {
-        const cell = host.getLoadedCell(ws.data.cellId) ?? host.getCell(ws.data.cellId);
-        let set = socketsByCell.get(cell.id);
-        if (!set) {
-          set = new Set();
-          socketsByCell.set(cell.id, set);
-        }
-        set.add(ws);
-        cell.presence.set(ws.data.sessionId, {
-          sessionId: ws.data.sessionId,
-          alias: ws.data.alias,
-          color: ws.data.color,
-          activeView: ws.data.activeView,
-          connectedAt: new Date().toISOString(),
-        });
-        const st = await host.buildState(cell, ws.data.auth);
-        ws.send(JSON.stringify({ type: "cell:sync", sessionId: ws.data.sessionId, ...st }));
+        await host.ws.open(
+          ws.data.ticket,
+          {
+            send: (json) => {
+              try {
+                ws.send(json);
+              } catch {
+                // ignore closed socket
+              }
+            },
+            close: (code, reason) => {
+              try {
+                ws.close(code, reason);
+              } catch {
+                // ignore already-closing socket
+              }
+            },
+          },
+          ws.data.sessionId,
+        );
       },
-      message(ws, message) {
-        const text = String(message);
-        if (text === "ping") {
-          ws.send("pong");
-          return;
-        }
-        try {
-          const parsed = JSON.parse(text);
-          if (parsed?.type === "ping") ws.send(JSON.stringify({ type: "pong" }));
-        } catch {
-          // ignore malformed frames
-        }
+      async message(ws, message) {
+        const payload =
+          typeof message === "string"
+            ? message
+            : message instanceof ArrayBuffer
+              ? message
+              : Buffer.from(message).toString("utf8");
+        await host.ws.message(ws.data.ticket.cellId, ws.data.sessionId, payload);
       },
       close(ws) {
-        const set = socketsByCell.get(ws.data.cellId);
-        if (set) {
-          set.delete(ws);
-          if (set.size === 0) socketsByCell.delete(ws.data.cellId);
-        }
-        // Never call getCell() on close so closed sockets cannot resurrect deleted cells
-        const cell = host.getLoadedCell(ws.data.cellId);
-        cell?.presence.delete(ws.data.sessionId);
+        host.ws.close(ws.data.ticket.cellId, ws.data.sessionId);
       },
     },
   });
@@ -231,8 +162,8 @@ export function createBunHostServer(opts?: {
     server,
     port: server.port,
     close() {
-      server.stop(true);
       host.closeAll();
+      server.stop(true);
     },
   };
 }

@@ -504,4 +504,244 @@ describe("Slice 1D: Runtime Hardening (Verified importBundle, Persistent node:sq
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("enforces full WebSocket protocol parity via standalone host.ws (OT, presence, signals, lens, deviceId disconnect)", async () => {
+    const { fs, os, path, NodeSqliteFactLogStore } = await loadNodeModules();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tlayen-ws-parity-"));
+    try {
+      const host = createStandaloneHost({
+        createStore: (id) =>
+          new NodeSqliteFactLogStore(path.join(tmpDir, `${id}.sqlite`)) as unknown as StandaloneCellStore,
+        readBaseHtml: async () => "<!doctype html><html><body></body></html>",
+      });
+
+      // Install collab app & create a note to test live OT patching
+      const cell = host.getCell("ws-cell");
+      await installApps(cell.engine, ["core", "collab"], ACTOR);
+
+      const createNoteRes = await host.handleRequest(
+        new Request("http://local/api/cells/ws-cell/intents", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            intentId: "collab.createNote",
+            payload: { alias: "#draft", tag: "guide", content: "Hello" },
+          }),
+        }),
+      );
+      expect(createNoteRes.status).toBe(201);
+      const createNoteJson = (await createNoteRes.json()) as {
+        event?: { payload?: { id?: string } };
+        projection?: { entities?: Record<string, Record<string, unknown>> };
+      };
+      const noteId =
+        createNoteJson.event?.payload?.id ??
+        Object.keys(createNoteJson.projection?.entities?.["collab.note"] ?? {})[0];
+      expect(noteId).toBeTruthy();
+
+      // Helper to capture frames from mock sinks
+      const makeSink = () => {
+        const frames: string[] = [];
+        const closed: Array<{ code?: number; reason?: string }> = [];
+        return {
+          frames,
+          closed,
+          sink: {
+            send: (json: string) => frames.push(json),
+            close: (code?: number, reason?: string) => closed.push({ code, reason }),
+          },
+          parsed: () =>
+            frames.map((f) => {
+              if (f === "pong") return { type: "raw:pong" };
+              return JSON.parse(f) as Record<string, unknown>;
+            }),
+        };
+      };
+
+      const peerA = makeSink();
+      const peerB = makeSink();
+      const peerReadOnly = makeSink();
+      const peerScopedOut = makeSink();
+
+      const tA = await host.ws.authorize(
+        "ws-cell",
+        new Headers(),
+        new URL("http://local/ws/cells/ws-cell?alias=@alice&deviceId=dev-alice-1"),
+      );
+      expect(tA.ok).toBe(true);
+      if (!tA.ok) return;
+      const sA = await host.ws.open(tA, peerA.sink, "sess-a");
+
+      const tB = await host.ws.authorize(
+        "ws-cell",
+        new Headers(),
+        new URL("http://local/ws/cells/ws-cell?alias=@bob&deviceId=dev-bob-1"),
+      );
+      expect(tB.ok).toBe(true);
+      if (!tB.ok) return;
+      const sB = await host.ws.open(tB, peerB.sink, "sess-b");
+
+      // Open frames include auth:challenge, cell:init, and presence:update
+      expect(peerA.parsed().some((m) => m.type === "auth:challenge")).toBe(true);
+      expect(peerA.parsed().some((m) => m.type === "cell:init")).toBe(true);
+      expect(peerA.parsed().some((m) => m.type === "presence:update")).toBe(true);
+
+      // Plain text & JSON ping/pong
+      await host.ws.message("ws-cell", sA.sessionId, "ping");
+      await host.ws.message("ws-cell", sA.sessionId, JSON.stringify({ type: "ping" }));
+      expect(peerA.parsed().some((m) => m.type === "raw:pong")).toBe(true);
+      expect(peerA.parsed().some((m) => m.type === "pong")).toBe(true);
+
+      // presence:set broadcasts presence:update with updated view
+      peerB.frames.length = 0;
+      await host.ws.message(
+        "ws-cell",
+        sA.sessionId,
+        JSON.stringify({ type: "presence:set", activeView: "events", alias: "@alice-v2" }),
+      );
+      const presUpdate = peerB.parsed().find((m) => m.type === "presence:update") as
+        | { presence: Array<{ sessionId: string; activeView: string; alias: string }> }
+        | undefined;
+      expect(presUpdate?.presence.some((p) => p.sessionId === "sess-a" && p.activeView === "events" && p.alias === "@alice-v2")).toBe(true);
+
+      // ephemeral:signal & chat:typing fan out to peerB but not back to sender
+      peerA.frames.length = 0;
+      peerB.frames.length = 0;
+      await host.ws.message(
+        "ws-cell",
+        sA.sessionId,
+        JSON.stringify({ type: "ephemeral:signal", topic: "cursor", roomKey: "#main", payload: { x: 42 } }),
+      );
+      await host.ws.message(
+        "ws-cell",
+        sA.sessionId,
+        JSON.stringify({ type: "chat:typing", roomKey: "#main", typing: true }),
+      );
+      expect(peerA.frames).toHaveLength(0);
+      expect(peerB.parsed().some((m) => m.type === "ephemeral:signal" && m.topic === "cursor")).toBe(true);
+      expect(peerB.parsed().some((m) => m.type === "chat:typing" && m.typing === true)).toBe(true);
+
+      // Read-only & lens-scoped peers
+      await host.ws.open(
+        {
+          cellId: "ws-cell",
+          auth: { ok: true, authenticated: true, scopes: ["read"], principalAlias: "@reader" },
+          activeView: "overview",
+          alias: "@reader",
+          color: "#10b981",
+          mcpClient: false,
+          isAutomation: false,
+          pendingApproval: false,
+        },
+        peerReadOnly.sink,
+        "sess-ro",
+      );
+      await host.ws.open(
+        {
+          cellId: "ws-cell",
+          auth: {
+            ok: true,
+            authenticated: true,
+            scopes: ["read", "write"],
+            principalAlias: "@scoped",
+            lens: { scopeRefs: ["note-other"], intents: ["collab.createNote"] },
+          },
+          activeView: "overview",
+          alias: "@scoped",
+          color: "#8b5cf6",
+          mcpClient: false,
+          isAutomation: false,
+          pendingApproval: false,
+        },
+        peerScopedOut.sink,
+        "sess-scoped",
+      );
+
+      // Read-only peer cannot send collab:patch or intent:dispatch
+      peerReadOnly.frames.length = 0;
+      await host.ws.message(
+        "ws-cell",
+        "sess-ro",
+        JSON.stringify({ type: "collab:patch", noteId, field: "content", baseRev: 0, op: { start: 5, delCount: 0, ins: "!" } }),
+      );
+      expect(peerReadOnly.parsed().some((m) => m.type === "error")).toBe(true);
+      await host.ws.message(
+        "ws-cell",
+        "sess-ro",
+        JSON.stringify({ type: "intent:dispatch", requestId: "r1", intentId: "collab.updateNote", payload: { id: noteId, alias: "#x", content: "bad" } }),
+      );
+      expect(peerReadOnly.parsed().some((m) => m.type === "intent:ack" && m.requestId === "r1" && m.ok === false)).toBe(true);
+
+      // Lens-restricted peer cannot dispatch disallowed intent
+      peerScopedOut.frames.length = 0;
+      await host.ws.message(
+        "ws-cell",
+        "sess-scoped",
+        JSON.stringify({ type: "intent:dispatch", requestId: "r2", intentId: "collab.updateNote", payload: { id: noteId, alias: "#x", content: "bad" } }),
+      );
+      expect(peerScopedOut.parsed().some((m) => m.type === "intent:ack" && m.requestId === "r2" && m.ok === false)).toBe(true);
+
+      // Concurrent OT collab:patch from A and B both baseRev=0 -> merged without losing either edit; scoped-out peer does NOT receive it
+      peerA.frames.length = 0;
+      peerB.frames.length = 0;
+      peerScopedOut.frames.length = 0;
+      await host.ws.message(
+        "ws-cell",
+        sA.sessionId,
+        JSON.stringify({ type: "collab:patch", noteId, field: "content", baseRev: 0, op: { start: 5, delCount: 0, ins: " world" } }),
+      );
+      await host.ws.message(
+        "ws-cell",
+        sB.sessionId,
+        JSON.stringify({ type: "collab:patch", noteId, field: "content", baseRev: 0, op: { start: 5, delCount: 0, ins: "!" } }),
+      );
+      expect(peerA.parsed().some((m) => m.type === "collab:ack" && m.rev === 1)).toBe(true);
+      expect(peerB.parsed().some((m) => m.type === "collab:ack" && m.rev === 2)).toBe(true);
+      const patchToA = peerA.parsed().find((m) => m.type === "collab:patch") as { content?: string; rev?: number } | undefined;
+      expect(patchToA?.rev).toBe(2);
+      expect(patchToA?.content).toContain("world");
+      expect(patchToA?.content).toContain("!");
+      expect(peerScopedOut.parsed().some((m) => m.type === "collab:patch")).toBe(false);
+
+      // Live draft is exposed via buildState and cleared when collab.updateNote commits via HTTP
+      const stBefore = await host.buildState(host.getCell("ws-cell"));
+      expect((stBefore.liveDrafts as Record<string, unknown>)[noteId]).toBeTruthy();
+
+      const commitRes = await host.handleRequest(
+        new Request("http://local/api/cells/ws-cell/intents", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            intentId: "collab.updateNote",
+            payload: { id: noteId, alias: "#final", content: "Committed" },
+          }),
+        }),
+      );
+      expect(commitRes.status).toBe(201);
+      const stAfter = await host.buildState(host.getCell("ws-cell"));
+      expect((stAfter.liveDrafts as Record<string, unknown>)[noteId]).toBeUndefined();
+
+      // POST /sessions disconnect by deviceId closes matching sink & broadcasts presence:update
+      peerA.frames.length = 0;
+      const discRes = await host.handleRequest(
+        new Request("http://local/api/cells/ws-cell/sessions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ deviceId: "dev-bob-1" }),
+        }),
+      );
+      expect(discRes.status).toBe(200);
+      expect(((await discRes.json()) as { disconnected: number }).disconnected).toBe(1);
+      expect(peerB.closed.length).toBe(1);
+      expect(peerB.closed[0].code).toBe(4001);
+      const afterDisc = peerA.parsed().find((m) => m.type === "presence:update") as
+        | { presence: Array<{ sessionId: string }> }
+        | undefined;
+      expect(afterDisc?.presence.some((p) => p.sessionId === "sess-b")).toBe(false);
+
+      host.closeAll();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -39,6 +39,7 @@ import {
   sealAndReplicateSegments,
   type ArchiveSink,
 } from "../kernel/archive";
+import type { LiveDraftOpEntry, LiveDraftRecord } from "../kernel/collab-text";
 import { composeApps } from "../kernel/compose";
 import {
   CausalConflictError,
@@ -63,6 +64,7 @@ import { handleCellMcpJsonRpc, type McpJsonRpcRequest } from "../kernel/mcp";
 import type { EventCausality, FactLogStore, StoredEvent } from "../kernel/storage";
 import {
   emptyTokenPolicyMeta,
+  evaluateCredentialPolicy,
   sanitizeCredentialPolicy,
   summarizeAccessAlerts,
   type AccessLogEntry,
@@ -88,6 +90,27 @@ import {
   type DomainResolver,
 } from "./routing";
 import { handleSurfaceRequest } from "./surface-router";
+import {
+  broadcastPresence,
+  buildPresenceList,
+  createInitialWsSession,
+  evictSameTabGhostSockets,
+  handleWsClose,
+  handleWsMessage,
+  sanitizeAlias,
+  sanitizeColor,
+  sanitizeDeviceId,
+  sanitizeFormFactor,
+  sanitizePlatformLabel,
+  sanitizeTabId,
+  sanitizeView,
+  sendWsOpenFrames,
+  shouldEvictWsSession,
+  type PresenceEntry,
+  type WsProtocolDeps,
+  type WsSessionRecord,
+  type WsTransport,
+} from "./ws-protocol";
 
 interface RevokedGrantEntry {
   jti: string;
@@ -243,6 +266,11 @@ export interface StandaloneHostOptions {
   onEvictSockets?: (cellId: string, rule: SocketEvictionRule) => void;
 }
 
+export interface StandaloneWsSink {
+  send(json: string): void;
+  close(code?: number, reason?: string): void;
+}
+
 export interface LiveCellRecord {
   id: string;
   store: StandaloneCellStore;
@@ -253,6 +281,10 @@ export interface LiveCellRecord {
   envelopes: StoredEnvelope[];
   writeTail: Promise<void>;
   presence: Map<string, Record<string, unknown>>;
+  wsSessions: Map<string, WsSessionRecord>;
+  wsSinks: Map<string, StandaloneWsSink>;
+  liveDrafts: Map<string, LiveDraftRecord>;
+  recentOps: Map<string, LiveDraftOpEntry[]>;
 }
 
 export function createStandaloneHost(opts: StandaloneHostOptions) {
@@ -270,6 +302,16 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
     cell.store.setMeta("envelopes_json", JSON.stringify(cell.envelopes));
   }
 
+  function loadTokenPolicyMap(cell: LiveCellRecord): Record<string, TokenPolicyMeta> {
+    try {
+      const raw = cell.store.getMeta("token_policies_json");
+      const parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === "object" ? (parsed as Record<string, TokenPolicyMeta>) : {};
+    } catch {
+      return {};
+    }
+  }
+
   function touchLru(id: string, cell: LiveCellRecord): void {
     cells.delete(id);
     cells.set(id, cell);
@@ -279,7 +321,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
     while (cells.size >= maxLoadedCells) {
       let evictedKey: string | null = null;
       for (const [k, rec] of cells.entries()) {
-        if (rec.presence.size === 0) {
+        if (rec.presence.size === 0 && rec.wsSessions.size === 0) {
           evictedKey = k;
           break;
         }
@@ -333,6 +375,10 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       envelopes: parseArr<StoredEnvelope>("envelopes_json"),
       writeTail: Promise.resolve(),
       presence: new Map(),
+      wsSessions: new Map(),
+      wsSinks: new Map(),
+      liveDrafts: new Map(),
+      recentOps: new Map(),
     };
     cells.set(id, cell);
     return cell;
@@ -354,11 +400,295 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
     return prev.then(fn).finally(() => release());
   }
 
+  function sessionToAccessCheck(session: WsSessionRecord): AccessCheckResult {
+    return {
+      ok: true,
+      authenticated: Boolean(session.authenticated),
+      scopes: session.grantedScopes ?? ["read"],
+      principalAlias: session.alias,
+      ...(session.tokenId ? { tokenId: session.tokenId } : {}),
+      ...(session.grantJti ? { grantJti: session.grantJti } : {}),
+      ...(session.grantChainJtis ? { grantChainJtis: session.grantChainJtis } : {}),
+      ...(session.allowedIntents ? { allowedIntents: session.allowedIntents } : {}),
+      ...(session.lens ? { lens: session.lens } : {}),
+    };
+  }
+
+  function createStandaloneWsTransport(cell: LiveCellRecord): WsTransport {
+    return {
+      send: (sessionId, json) => {
+        const sink = cell.wsSinks.get(sessionId);
+        if (!sink) return;
+        try {
+          sink.send(json);
+        } catch {
+          // ignore closed socket
+        }
+      },
+      close: (sessionId, code, reason) => {
+        const sink = cell.wsSinks.get(sessionId);
+        cell.wsSessions.delete(sessionId);
+        cell.wsSinks.delete(sessionId);
+        cell.presence.delete(sessionId);
+        if (!sink) return;
+        try {
+          sink.close(code, reason);
+        } catch {
+          // ignore already-closing socket
+        }
+      },
+      listSessions: () => Array.from(cell.wsSessions.values()),
+      getSession: (sessionId) => cell.wsSessions.get(sessionId),
+      saveSession: (session) => {
+        cell.wsSessions.set(session.sessionId, session);
+        cell.presence.set(session.sessionId, {
+          sessionId: session.sessionId,
+          alias: session.alias,
+          color: session.color,
+          activeView: session.activeView,
+          activeNoteId: session.activeNoteId,
+          connectedAt: session.connectedAt,
+          ...(session.verifiedDeviceDid || session.deviceId
+            ? { deviceId: session.verifiedDeviceDid || session.deviceId }
+            : {}),
+          ...(session.pendingApproval ? { pendingApproval: true } : {}),
+          ...(session.platformLabel ? { platformLabel: session.platformLabel } : {}),
+          ...(session.formFactor ? { formFactor: session.formFactor } : {}),
+        });
+      },
+    };
+  }
+
+  function getCellPresenceList(cell: LiveCellRecord): Record<string, unknown>[] {
+    const posture = cell.engine.collectSigningKeyPosture();
+    const wsList: PresenceEntry[] = buildPresenceList(
+      createStandaloneWsTransport(cell),
+      posture.trusted,
+    );
+    const seen = new Set(wsList.map((e) => e.sessionId));
+    const extras: Record<string, unknown>[] = [];
+    for (const [sid, entry] of cell.presence.entries()) {
+      if (!seen.has(sid)) extras.push(entry);
+    }
+    return [...(wsList as unknown as Record<string, unknown>[]), ...extras];
+  }
+
+  function createStandaloneWsDeps(cell: LiveCellRecord): WsProtocolDeps {
+    const transport = createStandaloneWsTransport(cell);
+    return {
+      cellId: cell.id,
+      transport,
+      getStateJson: async (session) => JSON.stringify(await buildState(cell, sessionToAccessCheck(session))),
+      isAuthorized: (session) => {
+        if (cell.accessMode === "token-required" && !session.authenticated) {
+          return { ok: false, code: 4001, reason: "Workspace locked — access token required" };
+        }
+        if (session.tokenId) {
+          const tok = cell.tokens.find((t) => t.id === session.tokenId);
+          if (!tok || tok.revokedAt !== null) {
+            return { ok: false, code: 4001, reason: "Access token revoked" };
+          }
+          const pol = loadTokenPolicyMap(cell)[session.tokenId];
+          if (pol?.policy?.paused) {
+            return { ok: false, code: 4001, reason: "Access token paused" };
+          }
+        }
+        if (session.grantJti) {
+          const revokedSet = new Set(cell.revokedGrants.map((g) => g.jti));
+          if (
+            revokedSet.has(session.grantJti) ||
+            session.grantChainJtis?.some((j) => revokedSet.has(j))
+          ) {
+            return { ok: false, code: 4001, reason: "Capability grant revoked" };
+          }
+        }
+        return { ok: true };
+      },
+      getSigningKeyPosture: () => cell.engine.collectSigningKeyPosture(),
+      getTokenPolicyMeta: (tokenId) => loadTokenPolicyMap(cell)[tokenId] ?? emptyTokenPolicyMeta(),
+      executeMcp: async (msg, session) => {
+        const callerIsAdmin =
+          cell.accessMode === "open" ||
+          Boolean(session.authenticated && session.grantedScopes?.includes("admin"));
+        const res = await handleCellMcpJsonRpc(
+          cell.engine,
+          msg as unknown as McpJsonRpcRequest,
+          {
+            scopes: session.grantedScopes ?? ["read"],
+            allowedIntents: session.allowedIntents,
+            lens: session.lens,
+            actor: {
+              id: session.tokenId ? `token:${session.tokenId}` : `session:${session.sessionId}`,
+              alias: session.alias || "@agent",
+              role: callerIsAdmin ? "owner" : "member",
+            },
+            lockedWorkspaceNonAdmin: cell.accessMode !== "open" && !callerIsAdmin,
+          },
+          {
+            dispatchIntent: async (req) => {
+              try {
+                const dispatched = await runSerializedWrite(cell, () =>
+                  cell.engine.dispatchIntent({
+                    ...req,
+                    allowExplicitEventId: false,
+                  }),
+                );
+                broadcastCellSync(cell);
+                return { ok: true, ...dispatched };
+              } catch (err) {
+                return {
+                  ok: false,
+                  error: err instanceof Error ? err.message : String(err),
+                };
+              }
+            },
+          },
+        );
+        return res ? JSON.stringify(res) : null;
+      },
+      executeIntent: async (input) => {
+        return runSerializedWrite(cell, async () => {
+          try {
+            const res = await cell.engine.dispatchIntent({
+              intentId: input.intentId,
+              payload: input.payload,
+              effectiveDate: input.effectiveDate,
+              actor: input.actor,
+              actorPubKey: input.actorPubKey,
+              actorSig: input.actorSig,
+              idempotencyKey: input.idempotencyKey,
+              lens: input.lens,
+              maxAgentHops: input.lens?.maxHops,
+              lockedWorkspaceNonAdmin: cell.accessMode !== "open" && !input.callerIsAdmin,
+              allowExplicitEventId: false,
+            });
+            if (!res.deduplicated && input.intentId === "collab.updateNote") {
+              const noteId = String(input.payload?.id ?? "").trim();
+              if (noteId) {
+                cell.liveDrafts.delete(noteId);
+                cell.recentOps.delete(noteId);
+              }
+            }
+            const chain = await cell.engine.verifyChain({ fromCheckpoint: true });
+            const installedApps = cell.engine.getInstalledApps();
+            const fullSchema = cell.engine.schema;
+            if (!res.deduplicated) {
+              broadcastPerSocket(cell.id, (peerAuth) => {
+                const peerLens = peerAuth?.lens;
+                const peerRestricted = Boolean(peerLens && hasDataRestrictionOnLens(peerLens));
+                if (peerRestricted && peerLens) {
+                  const projected = projectCellThroughLens({
+                    schema: fullSchema,
+                    projection: res.projection,
+                    lens: peerLens,
+                    scopes: peerAuth?.scopes,
+                    allowedIntents: peerAuth?.allowedIntents,
+                  });
+                  const filteredDeltas = filterEventsThroughLens(res.events, {
+                    fullSchema,
+                    lensedSchema: projected.schema,
+                    lensedProjection: projected.projection,
+                    lens: peerLens,
+                  });
+                  return {
+                    type: "cell:update",
+                    ...(filteredDeltas.length > 0
+                      ? { event: filteredDeltas[filteredDeltas.length - 1] }
+                      : {}),
+                    deltaEvents: filteredDeltas,
+                    projection: projected.projection,
+                    schema: projected.schema,
+                    chain,
+                    installedAppIds: installedApps.map((a) => a.appId),
+                    installedApps,
+                    accessMode: cell.accessMode,
+                  };
+                }
+                return {
+                  type: "cell:update",
+                  event: res.event,
+                  deltaEvents: res.events,
+                  projection: res.projection,
+                  schema: fullSchema,
+                  chain,
+                  installedAppIds: installedApps.map((a) => a.appId),
+                  installedApps,
+                  accessMode: cell.accessMode,
+                };
+              });
+            }
+            return {
+              ok: true,
+              event: res.event,
+              events: res.events,
+              projection: res.projection,
+              schema: fullSchema,
+              chain,
+              deduplicated: res.deduplicated,
+            };
+          } catch (err) {
+            return {
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+              ...(err instanceof CausalConflictError ? { code: "causal_conflict" } : {}),
+            };
+          }
+        });
+      },
+      getSchemaAndProjection: () => ({
+        schema: cell.engine.schema,
+        computeProjection: () => cell.engine.computeProjection(),
+      }),
+      drafts: {
+        get: (noteId) => cell.liveDrafts.get(noteId) ?? null,
+        upsert: (draft) => {
+          cell.liveDrafts.set(draft.noteId, draft);
+        },
+        getRecentOps: (noteId) => cell.recentOps.get(noteId) ?? [],
+        setRecentOps: (noteId, ops) => {
+          cell.recentOps.set(noteId, ops);
+        },
+      },
+    };
+  }
+
+  function evictCellSockets(cellId: string, rule: SocketEvictionRule): void {
+    const cell = getLoadedCell(cellId);
+    if (cell && cell.wsSessions.size > 0) {
+      const transport = createStandaloneWsTransport(cell);
+      let evictedAny = false;
+      for (const session of [...cell.wsSessions.values()]) {
+        if (!shouldEvictWsSession(session, rule)) continue;
+        transport.close(session.sessionId, rule.code ?? 4001, rule.reason ?? "Session invalidated");
+        evictedAny = true;
+      }
+      if (evictedAny) {
+        broadcastPresence(createStandaloneWsDeps(cell));
+      }
+    }
+    opts.onEvictSockets?.(cellId, rule);
+  }
+
   function broadcastPerSocket(
     cellId: string,
     buildPayload: SocketPayloadBuilder,
     excludeSessionId?: string,
   ): void {
+    const cell = getLoadedCell(cellId);
+    if (cell && cell.wsSessions.size > 0) {
+      const transport = createStandaloneWsTransport(cell);
+      for (const session of cell.wsSessions.values()) {
+        if (excludeSessionId && session.sessionId === excludeSessionId) continue;
+        if (session.pendingApproval) continue;
+        Promise.resolve(buildPayload(sessionToAccessCheck(session)))
+          .then((msg) => {
+            if (msg) transport.send(session.sessionId, JSON.stringify(msg));
+          })
+          .catch(() => {
+            // ignore closed socket
+          });
+      }
+    }
     opts.onBroadcast?.(cellId, buildPayload, excludeSessionId);
   }
 
@@ -462,6 +792,21 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       (cell.accessMode === "open" ||
         Boolean(auth?.authenticated && auth.scopes?.includes("admin")));
 
+    const liveDrafts: Record<string, LiveDraftRecord> = {};
+    if (!hasRestrictedLens || schema.entities["collab.note"]) {
+      for (const [noteId, draft] of cell.liveDrafts.entries()) {
+        if (
+          hasRestrictedLens &&
+          activeLens &&
+          (activeLens.scopeRefs !== undefined || activeLens.where !== undefined) &&
+          !projection.entities["collab.note"]?.[noteId]
+        ) {
+          continue;
+        }
+        liveDrafts[noteId] = draft;
+      }
+    }
+
     return {
       cellId: cell.id,
       schema,
@@ -479,8 +824,8 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       accessMode: cell.accessMode,
       tokens: isAdmin ? cell.tokens.map(toPublicAccessToken) : [],
       envelopes: hasRestrictedLens ? [] : cell.envelopes,
-      presence: Array.from(cell.presence.values()),
-      liveDrafts: {},
+      presence: getCellPresenceList(cell),
+      liveDrafts,
       ...(activeLens ? { activeLens } : {}),
     };
   }
@@ -612,7 +957,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
         if (typeof body.paused === "boolean") {
           if (body.paused) {
             meta.policy = { ...meta.policy, paused: true };
-            opts.onEvictSockets?.(cell.id, {
+            evictCellSockets(cell.id, {
               revokedTokenId: tokenId,
               code: 4001,
               reason: "Access token paused",
@@ -636,7 +981,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
           const did = body.denyDeviceDid.trim();
           meta.pendingDevices = meta.pendingDevices.filter((d: { deviceDid: string }) => d.deviceDid !== did);
           meta.approvedDevices = meta.approvedDevices.filter((d: string) => d !== did);
-          opts.onEvictSockets?.(cell.id, {
+          evictCellSockets(cell.id, {
             deviceId: did,
             code: 4001,
             reason: "Device denied",
@@ -1034,7 +1379,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
           };
         }
         broadcastPerSocket(cell.id, () => ({ type: "cell:deleted", cellId: cell.id }));
-        opts.onEvictSockets?.(cell.id, { all: true, code: 1000, reason: "Workspace deleted" });
+        evictCellSockets(cell.id, { all: true, code: 1000, reason: "Workspace deleted" });
         cell.store.close?.();
         cells.delete(cellId);
         opts.deleteStore?.(cellId);
@@ -1102,7 +1447,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
         }
         target.revokedAt = new Date().toISOString();
         persistCellSecurity(cell);
-        opts.onEvictSockets?.(cell.id, {
+        evictCellSockets(cell.id, {
           revokedTokenId: tokenId,
           code: 4001,
           reason: "Token revoked",
@@ -1206,7 +1551,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
           });
           persistCellSecurity(cell);
         }
-        opts.onEvictSockets?.(cell.id, {
+        evictCellSockets(cell.id, {
           revokedGrantJti: jti,
           code: 4001,
           reason: "Grant revoked",
@@ -1278,7 +1623,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       if (action === "sessions" && request.method === "GET") {
         const auth = await authorizeCell(cell, "admin", request.headers, url);
         if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
-        return jsonResponse({ ok: true, presence: Array.from(cell.presence.values()) });
+        return jsonResponse({ ok: true, presence: getCellPresenceList(cell) });
       }
 
       if (action === "sessions" && request.method === "POST") {
@@ -1301,7 +1646,8 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
         const isAdmin = auth.scopes.includes("admin");
         const callerDeviceId = typeof body.callerDeviceId === "string" ? body.callerDeviceId.trim() : "";
         let disconnected = 0;
-        for (const [sid, entry] of Array.from(cell.presence.entries())) {
+        for (const entry of getCellPresenceList(cell)) {
+          const sid = String(entry.sessionId ?? "");
           const entryDevice = String(entry.deviceId ?? "");
           const entryAlias = String(entry.alias ?? "");
           const matches = (sessionId && sid === sessionId) || (deviceId && entryDevice === deviceId);
@@ -1320,23 +1666,26 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
           disconnected += 1;
         }
         if (sessionId) {
-          opts.onEvictSockets?.(cell.id, {
+          evictCellSockets(cell.id, {
             sessionId,
             code: 4001,
             reason: "Session disconnected via Device Manager",
           });
         }
         if (deviceId) {
-          opts.onEvictSockets?.(cell.id, {
+          evictCellSockets(cell.id, {
             deviceId,
             code: 4001,
             reason: "Session disconnected via Device Manager",
           });
         }
+        if (disconnected > 0) {
+          broadcastPresence(createStandaloneWsDeps(cell));
+        }
         return jsonResponse({
           ok: true,
           disconnected,
-          presence: Array.from(cell.presence.values()),
+          presence: getCellPresenceList(cell),
         });
       }
 
@@ -1424,7 +1773,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
             });
             persistCellSecurity(cell);
           }
-          opts.onEvictSockets?.(cell.id, {
+          evictCellSockets(cell.id, {
             revokedGrantJti: jti,
             code: 4001,
             reason: "Grant revoked",
@@ -1506,7 +1855,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
           cell.accessMode = nextMode;
           persistCellSecurity(cell);
           if (nextMode === "token-required") {
-            opts.onEvictSockets?.(cell.id, {
+            evictCellSockets(cell.id, {
               requireAuthenticated: true,
               code: 4001,
               reason: "Workspace locked",
@@ -1706,6 +2055,13 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
               lockedWorkspaceNonAdmin: cell.accessMode !== "open" && !isAuthenticatedAdmin,
               allowExplicitEventId: false,
             });
+            if (!res.deduplicated && intentId === "collab.updateNote") {
+              const noteId = String((body.payload as Record<string, unknown> | undefined)?.id ?? "").trim();
+              if (noteId) {
+                cell.liveDrafts.delete(noteId);
+                cell.recentOps.delete(noteId);
+              }
+            }
             const chain = await engine.verifyChain({ fromCheckpoint: true });
             const installedApps = engine.getInstalledApps();
             const fullSchema = engine.schema;
@@ -1970,14 +2326,173 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
     return new Response("Not Found", { status: 404 });
   }
 
+  const wsHub = {
+    async authorize(
+      rawCellId: string,
+      headers: Headers,
+      url: URL,
+    ): Promise<
+      | { ok: false; status: number; error: string; code?: string }
+      | {
+          ok: true;
+          cellId: string;
+          auth: AccessCheckResult;
+          deviceId?: string;
+          tabId?: string;
+          platformLabel?: string;
+          formFactor?: string;
+          activeView: string;
+          alias: string;
+          color: string;
+          mcpClient: boolean;
+          isAutomation: boolean;
+          pendingApproval: boolean;
+        }
+    > {
+      const cellId = normalizeCellId(rawCellId);
+      if (!cellId) return { ok: false, status: 400, error: "Invalid cellId" };
+      const cell = getCell(cellId);
+      const auth = await authorizeCell(cell, "read", headers, url);
+      if (!auth.ok) {
+        return { ok: false, status: auth.status ?? 401, error: auth.error || "Unauthorized" };
+      }
+      const deviceId = sanitizeDeviceId(url.searchParams.get("deviceId"));
+      const tabId = sanitizeTabId(url.searchParams.get("tabId"));
+      const platformLabel = sanitizePlatformLabel(url.searchParams.get("platform"));
+      const formFactor = sanitizeFormFactor(url.searchParams.get("form"));
+      const activeView = sanitizeView(url.searchParams.get("view"));
+      const mcpClient = url.searchParams.get("mode") === "mcp";
+      let pendingApproval = false;
+      let isAutomation = mcpClient;
+      if (auth.tokenId) {
+        const meta = loadTokenPolicyMap(cell)[auth.tokenId] ?? emptyTokenPolicyMeta();
+        if (meta.policy.isAutomation) isAutomation = true;
+        const pRes = evaluateCredentialPolicy(meta, { deviceDid: deviceId, isRedeem: false });
+        if (!pRes.ok) {
+          if (pRes.pendingApproval) {
+            pendingApproval = true;
+          } else {
+            return {
+              ok: false,
+              status: pRes.status ?? 403,
+              error: pRes.error ?? "Access policy denied.",
+              code: pRes.code,
+            };
+          }
+        }
+      }
+      const alias = sanitizeAlias(
+        auth.authenticated && auth.principalAlias
+          ? auth.principalAlias
+          : url.searchParams.get("alias") ?? auth.principalAlias ?? "@guest",
+      );
+      const color = sanitizeColor(url.searchParams.get("color"));
+      return {
+        ok: true,
+        cellId: cell.id,
+        auth,
+        ...(deviceId ? { deviceId } : {}),
+        ...(tabId ? { tabId } : {}),
+        ...(platformLabel ? { platformLabel } : {}),
+        ...(formFactor ? { formFactor } : {}),
+        activeView,
+        alias,
+        color,
+        mcpClient,
+        isAutomation,
+        pendingApproval,
+      };
+    },
+    async open(
+      ticket: {
+        cellId: string;
+        auth: AccessCheckResult;
+        deviceId?: string;
+        tabId?: string;
+        platformLabel?: string;
+        formFactor?: string;
+        activeView: string;
+        alias: string;
+        color: string;
+        mcpClient: boolean;
+        isAutomation: boolean;
+        pendingApproval: boolean;
+      },
+      sink: StandaloneWsSink,
+      sessionId?: string,
+    ): Promise<WsSessionRecord> {
+      const cell = getLoadedCell(ticket.cellId) ?? getCell(ticket.cellId);
+      const session = createInitialWsSession(cell.id, {
+        ...(sessionId ? { sessionId } : {}),
+        alias: ticket.alias,
+        color: ticket.color,
+        activeView: ticket.activeView,
+        deviceId: ticket.deviceId,
+        tabId: ticket.tabId,
+        platformLabel: ticket.platformLabel,
+        formFactor: ticket.formFactor,
+        authenticated: Boolean(ticket.auth.authenticated),
+        tokenId: ticket.auth.tokenId,
+        grantJti: ticket.auth.grantJti,
+        grantChainJtis: ticket.auth.grantChainJtis,
+        grantedScopes: ticket.auth.scopes,
+        allowedIntents: ticket.auth.allowedIntents,
+        lens: ticket.auth.lens,
+        mcpClient: ticket.mcpClient,
+        isAutomation: ticket.isAutomation,
+        pendingApproval: ticket.pendingApproval,
+      });
+      const deps = createStandaloneWsDeps(cell);
+      evictSameTabGhostSockets(
+        deps.transport,
+        session.sessionId,
+        ticket.deviceId,
+        ticket.tabId,
+        ticket.activeView === "mounted",
+      );
+      cell.wsSinks.set(session.sessionId, sink);
+      deps.transport.saveSession(session);
+      await sendWsOpenFrames(deps, session);
+      return session;
+    },
+    async message(rawCellId: string, sessionId: string, rawMessage: ArrayBuffer | string): Promise<void> {
+      // Never call getCell() here so late frames cannot resurrect deleted cells
+      const cell = getLoadedCell(rawCellId);
+      if (!cell) return;
+      await handleWsMessage(createStandaloneWsDeps(cell), sessionId, rawMessage);
+    },
+    close(rawCellId: string, sessionId: string): void {
+      // Never call getCell() on close so closed sockets cannot resurrect deleted cells
+      const cell = getLoadedCell(rawCellId);
+      if (!cell) return;
+      cell.wsSessions.delete(sessionId);
+      cell.wsSinks.delete(sessionId);
+      cell.presence.delete(sessionId);
+      handleWsClose(createStandaloneWsDeps(cell));
+    },
+    evict(rawCellId: string, rule: SocketEvictionRule): void {
+      evictCellSockets(rawCellId, rule);
+    },
+  };
+
   return {
     getCell,
     getLoadedCell,
     authorizeCell,
     buildState,
     handleRequest,
+    ws: wsHub,
     closeAll() {
       for (const cell of cells.values()) {
+        for (const sink of cell.wsSinks.values()) {
+          try {
+            sink.close(1001, "Server shutting down");
+          } catch {
+            // ignore
+          }
+        }
+        cell.wsSinks.clear();
+        cell.wsSessions.clear();
         cell.store.close?.();
       }
       cells.clear();

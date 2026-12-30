@@ -89,24 +89,6 @@ function nodeHeadersToWebHeaders(rawHeaders) {
   return headers;
 }
 
-function shouldEvictEntry(entry, rule) {
-  if (rule.all) return true;
-  if (rule.sessionId && entry.sessionId === rule.sessionId) return true;
-  if (rule.deviceId && (entry.deviceId === rule.deviceId || entry.auth?.deviceDid === rule.deviceId)) {
-    return true;
-  }
-  if (rule.requireAuthenticated && !entry.auth?.authenticated) return true;
-  if (rule.revokedTokenId && entry.auth?.tokenId === rule.revokedTokenId) return true;
-  if (
-    rule.revokedGrantJti &&
-    (entry.auth?.grantJti === rule.revokedGrantJti ||
-      entry.auth?.grantChainJtis?.includes(rule.revokedGrantJti))
-  ) {
-    return true;
-  }
-  return false;
-}
-
 export async function createLocalDevServer({
   port = Number(process.env.PORT || 8787),
   host = process.env.HOST || "127.0.0.1",
@@ -116,42 +98,8 @@ export async function createLocalDevServer({
   allowSandboxOtp = process.env.MAIL_SANDBOX_RETURN_OTP === "1",
   archiveSinks = [],
 } = {}) {
-  const { createStandaloneHost, normalizeCellId } = await loadSharedHostBundle();
+  const { createStandaloneHost } = await loadSharedHostBundle();
   fs.mkdirSync(dataDir, { recursive: true });
-
-  const socketsByCell = new Map();
-  const broadcastWs = (cellId, buildPayload, excludeSessionId) => {
-    const sockets = socketsByCell.get(cellId);
-    if (!sockets || sockets.size === 0) return;
-    for (const entry of sockets) {
-      if (excludeSessionId && entry.sessionId === excludeSessionId) continue;
-      if (entry.ws.readyState !== 1) continue;
-      Promise.resolve(buildPayload(entry.auth))
-        .then((msg) => {
-          if (msg && entry.ws.readyState === 1) {
-            entry.ws.send(JSON.stringify(msg));
-          }
-        })
-        .catch(() => {
-          // ignore closed socket
-        });
-    }
-  };
-
-  const evictWs = (cellId, rule) => {
-    const sockets = socketsByCell.get(cellId);
-    if (!sockets) return;
-    for (const entry of [...sockets]) {
-      if (!shouldEvictEntry(entry, rule)) continue;
-      try {
-        entry.ws.close(rule.code ?? 4001, rule.reason ?? "Session invalidated");
-      } catch {
-        // ignore
-      }
-      sockets.delete(entry);
-    }
-    if (sockets.size === 0) socketsByCell.delete(cellId);
-  };
 
   const standalone = createStandaloneHost({
     createStore: (cellId) => new NodeSqliteFactLogStore(path.join(dataDir, `${cellId}.sqlite`)),
@@ -188,8 +136,6 @@ export async function createLocalDevServer({
     rootCellId: process.env.ROOT_CELL_ID ?? null,
     archiveSinks,
     allowSandboxOtp,
-    onBroadcast: broadcastWs,
-    onEvictSockets: evictWs,
   });
 
   const server = http.createServer(async (req, res) => {
@@ -231,60 +177,61 @@ export async function createLocalDevServer({
         socket.destroy();
         return;
       }
-      const cid = normalizeCellId(decodeURIComponent(match[1]));
-      if (!cid) {
-        socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
-        socket.destroy();
-        return;
-      }
-      // Enforce authorization BEFORE completing the 101 WebSocket handshake!
-      const cell = standalone.getCell(cid);
-      const auth = await standalone.authorizeCell(cell, "read", nodeHeadersToWebHeaders(req.headers), url);
-      if (!auth.ok) {
-        const status = auth.status ?? 401;
-        socket.write(`HTTP/1.1 ${status} Unauthorized\r\nConnection: close\r\n\r\n`);
+      // Enforce authorization + credential policy BEFORE completing the 101 WebSocket handshake!
+      const ticket = await standalone.ws.authorize(
+        decodeURIComponent(match[1]),
+        nodeHeadersToWebHeaders(req.headers),
+        url,
+      );
+      if (!ticket.ok) {
+        const status = ticket.status ?? 401;
+        const reason = status === 403 ? "Forbidden" : status === 400 ? "Bad Request" : "Unauthorized";
+        socket.write(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\n\r\n`);
         socket.destroy();
         return;
       }
       wss.handleUpgrade(req, socket, head, async (ws) => {
         const sessionId = crypto.randomUUID();
-        let set = socketsByCell.get(cell.id);
-        if (!set) {
-          set = new Set();
-          socketsByCell.set(cell.id, set);
-        }
-        const sockEntry = { sessionId, ws, auth };
-        set.add(sockEntry);
-        cell.presence.set(sessionId, {
-          sessionId,
-          alias: auth.principalAlias || url.searchParams.get("alias") || "@guest",
-          color: url.searchParams.get("color") || "#0ea5e9",
-          activeView: url.searchParams.get("view") || "overview",
-          connectedAt: new Date().toISOString(),
-        });
-
-        const st = await standalone.buildState(cell, auth);
-        ws.send(JSON.stringify({ type: "cell:sync", sessionId, ...st }));
-
         ws.on("message", (raw) => {
-          const text = String(raw);
-          if (text === "ping") {
-            ws.send("pong");
-            return;
-          }
+          const payload = typeof raw === "string" ? raw : Buffer.from(raw).toString("utf8");
+          standalone.ws.message(ticket.cellId, sessionId, payload).catch(() => {
+            // ignore errors on closing socket
+          });
+        });
+        ws.on("close", () => {
+          standalone.ws.close(ticket.cellId, sessionId);
+        });
+        ws.on("error", () => {
           try {
-            const parsed = JSON.parse(text);
-            if (parsed?.type === "ping") ws.send(JSON.stringify({ type: "pong" }));
+            ws.close(1011, "WebSocket error");
           } catch {
             // ignore
           }
+          standalone.ws.close(ticket.cellId, sessionId);
         });
-        ws.on("close", () => {
-          set.delete(sockEntry);
-          if (set.size === 0) socketsByCell.delete(cell.id);
-          const loaded = standalone.getLoadedCell(cell.id);
-          loaded?.presence.delete(sessionId);
-        });
+        await standalone.ws.open(
+          ticket,
+          {
+            send: (json) => {
+              if (ws.readyState === 1) {
+                try {
+                  ws.send(json);
+                } catch {
+                  // ignore closed socket
+                }
+              }
+            },
+            close: (code, reason) => {
+              try {
+                if (code !== undefined) ws.close(code, reason);
+                else ws.close();
+              } catch {
+                // ignore already-closing socket
+              }
+            },
+          },
+          sessionId,
+        );
       });
     } catch {
       socket.destroy();
@@ -298,16 +245,6 @@ export async function createLocalDevServer({
     server,
     port: actualPort,
     async close() {
-      for (const set of socketsByCell.values()) {
-        for (const entry of set) {
-          try {
-            entry.ws.close();
-          } catch {
-            // ignore
-          }
-        }
-      }
-      socketsByCell.clear();
       standalone.closeAll();
       server.closeAllConnections?.();
       await new Promise((resolve) => server.close(() => resolve()));

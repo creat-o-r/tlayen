@@ -29,10 +29,8 @@ import {
   type PublicAccessToken,
 } from "../kernel/access";
 import {
-  applyTextPatch,
-  transformPatch,
+  type LiveDraftOpEntry,
   type LiveDraftRecord,
-  type TextPatchOp,
 } from "../kernel/collab-text";
 import {
   CausalConflictError,
@@ -54,7 +52,6 @@ import { normalizeHandle, type Principal } from "../kernel/identity";
 import type { CellProjection, CompiledCellSchema, InstalledAppPin } from "../kernel/ir";
 import {
   checkEnvelopeAgainstLens,
-  checkIntentAgainstLens,
   filterEnvelopesThroughLens,
   filterEventsThroughLens,
   hasDataRestrictionOnLens,
@@ -86,12 +83,10 @@ import { SqliteFactLogStore } from "./sqlite-store";
 import {
   classifyAccessTier,
   evaluateCredentialPolicy,
-  generateWsChallengeNonce,
   isHighSignalAnomaly,
   resolveCredentialPreset,
   sanitizeCredentialPolicy,
   summarizeAccessAlerts,
-  verifyWsDeviceProof,
   type AccessAuthKind,
   type AccessLogEntry,
   type AccessLogKind,
@@ -106,6 +101,28 @@ import {
   sanitizeSafeBlobMime,
   sanitizeStorageSegment,
 } from "./app-storage";
+import {
+  buildPresenceList,
+  buildWsAttachmentLensJson,
+  createInitialWsSession,
+  evictSameTabGhostSockets,
+  handleWsClose,
+  handleWsMessage,
+  sanitizeAlias,
+  sanitizeColor,
+  sanitizeDeviceId,
+  sanitizeFormFactor,
+  sanitizePlatformLabel,
+  sanitizeTabId,
+  sanitizeView,
+  sendWsOpenFrames,
+  type PresenceEntry,
+  type WsProtocolDeps,
+  type WsSessionRecord,
+  type WsTransport,
+} from "./ws-protocol";
+
+export type { PresenceEntry };
 
 export interface DecoratedPublicAccessToken extends PublicAccessToken {
   policy: CredentialPolicy;
@@ -127,38 +144,7 @@ export interface AccessAlertSummary {
   recentDenied: number;
 }
 
-export interface PresenceEntry {
-  sessionId: string;
-  alias: string;
-  color: string;
-  activeView: string;
-  activeNoteId: string | null;
-  connectedAt: string;
-  deviceId?: string;
-  deviceVerified?: boolean;
-  tier?: TrustTier;
-  pendingApproval?: boolean;
-  isAutomation?: boolean;
-  platformLabel?: string;
-  formFactor?: string;
-  colo?: string;
-}
-
-interface WsAttachment extends PresenceEntry {
-  cellId: string;
-  tabId?: string;
-  authenticated?: boolean;
-  tokenId?: string;
-  grantJti?: string;
-  grantedScopes?: AccessScope[];
-  allowedIntents?: string[];
-  lens?: ScopeLensSpec;
-  mcpClient?: boolean;
-  wsNonce?: string;
-  wsNonceIssuedAt?: string;
-  verifiedDeviceDid?: string;
-  verifiedPubKey?: string;
-}
+type WsAttachment = WsSessionRecord;
 
 export interface CellStateResponse {
   cellId: string;
@@ -188,72 +174,6 @@ const SYSTEM_ACTOR: Principal = {
   role: "owner",
 };
 
-const PALETTE = [
-  "#0ea5e9",
-  "#10b981",
-  "#f59e0b",
-  "#ec4899",
-  "#8b5cf6",
-  "#ef4444",
-  "#14b8a6",
-  "#6366f1",
-];
-
-function sanitizeAlias(raw: string | null): string {
-  const cleaned = (raw ?? "").trim().replace(/\s+/g, "-").slice(0, 32);
-  if (!cleaned) return "@guest";
-  return cleaned.startsWith("@") || cleaned.startsWith("#") ? cleaned : `@${cleaned}`;
-}
-
-function sanitizeColor(raw: string | null): string {
-  if (raw && /^#[0-9a-fA-F]{6}$/.test(raw)) return raw;
-  const idx = crypto.getRandomValues(new Uint8Array(1))[0] % PALETTE.length;
-  return PALETTE[idx];
-}
-
-const ENTITY_VIEW_RE = /^entity:[a-z0-9_.-]{1,56}$/;
-
-function sanitizeView(raw: string | null): string {
-  const allowed = new Set([
-    "apps",
-    "cross-space",
-    "overview",
-    "registers",
-    "events",
-    "schema",
-  ]);
-  if (!raw) return "overview";
-  if (allowed.has(raw) || ENTITY_VIEW_RE.test(raw)) return raw;
-  return "overview";
-}
-
-function sanitizeDeviceId(raw: unknown): string | undefined {
-  if (typeof raw !== "string") return undefined;
-  const trimmed = raw.trim();
-  return /^[A-Za-z0-9:._-]{4,96}$/.test(trimmed) ? trimmed : undefined;
-}
-
-function sanitizeTabId(raw: unknown): string | undefined {
-  if (typeof raw !== "string") return undefined;
-  const trimmed = raw.trim();
-  return /^[A-Za-z0-9._-]{4,64}$/.test(trimmed) ? trimmed : undefined;
-}
-
-function sanitizePlatformLabel(raw: unknown): string | undefined {
-  if (typeof raw !== "string") return undefined;
-  const cleaned = raw.replace(/[^\x20-\x7E·]/g, "").trim().slice(0, 48);
-  return cleaned || undefined;
-}
-
-function sanitizeFormFactor(raw: unknown): string | undefined {
-  if (typeof raw !== "string") return undefined;
-  const norm = raw.trim().toLowerCase();
-  return ["desktop", "mobile", "tablet", "pwa", "cli", "bridge"].includes(norm) ? norm : undefined;
-}
-
-const MAX_RECENT_OPS = 40;
-const MAX_ALIAS_CHARS = 80;
-const MAX_CONTENT_CHARS = 65536;
 const MAX_PENDING_UNSIGNED_INBOUND_ENVELOPES = 100;
 const MAX_PENDING_INBOUND_ENVELOPES = 200;
 const STATE_EVENTS_TAIL_LIMIT = 120;
@@ -264,10 +184,7 @@ export class SovereignCellDO extends DurableObject<Env> {
   private cachedEngine: ReturnType<typeof createCellEngine> | null = null;
   private cachedEngineCellId = "";
   private readonly mcpSseControllers = new Set<ReadableStreamDefaultController<Uint8Array>>();
-  private readonly recentOps = new Map<
-    string,
-    Array<{ rev: number; field: "alias" | "content"; op: TextPatchOp; sessionId?: string }>
-  >();
+  private readonly recentOps = new Map<string, LiveDraftOpEntry[]>();
   private writeTail: Promise<void> = Promise.resolve();
 
   private getEngine(cellId: string): ReturnType<typeof createCellEngine> {
@@ -395,64 +312,119 @@ export class SovereignCellDO extends DurableObject<Env> {
     });
   }
 
-  private getPresenceList(): PresenceEntry[] {
-    const cellId = this.resolveCellId();
-    const posture = createCellEngine(cellId, this.store).collectSigningKeyPosture();
-    const trustedKeys = new Set(posture.trusted);
-    const list: PresenceEntry[] = [];
-    for (const ws of this.ctx.getWebSockets()) {
-      const att = ws.deserializeAttachment() as (WsAttachment & { userName?: string }) | null;
-      if (!att) continue;
-      const isTrustedKey = Boolean(att.verifiedPubKey && trustedKeys.has(att.verifiedPubKey));
-      const isAutomation = Boolean(att.isAutomation || att.mcpClient);
-      const tier = classifyAccessTier({
-        deviceVerified: Boolean(att.deviceVerified),
-        isTrustedKey,
-        isAutomation,
-        isPending: Boolean(att.pendingApproval),
-      });
-      list.push({
-        sessionId: att.sessionId,
-        alias: sanitizeAlias(att.alias ?? att.userName ?? null),
-        color: att.color,
-        activeView: att.activeView,
-        activeNoteId: att.activeNoteId,
-        connectedAt: att.connectedAt,
-        ...(att.verifiedDeviceDid || att.deviceId
-          ? { deviceId: att.verifiedDeviceDid || att.deviceId }
-          : {}),
-        deviceVerified: Boolean(att.deviceVerified && isTrustedKey),
-        tier,
-        ...(att.pendingApproval ? { pendingApproval: true } : {}),
-        ...(isAutomation ? { isAutomation: true } : {}),
-        ...(att.platformLabel ? { platformLabel: att.platformLabel } : {}),
-        ...(att.formFactor ? { formFactor: att.formFactor } : {}),
-        ...(att.colo ? { colo: att.colo } : {}),
-      });
-    }
-    return list;
-  }
-
-  private evictSameTabGhostSockets(
-    keepWs: WebSocket,
-    deviceId?: string,
-    tabId?: string,
-    isMounted = false,
-  ): void {
-    if (!deviceId || !tabId) return;
-    for (const other of this.ctx.getWebSockets()) {
-      if (other === keepWs) continue;
-      const att = other.deserializeAttachment() as WsAttachment | null;
-      if (!att) continue;
-      const otherIsMounted = att.activeView === "mounted";
-      if (att.deviceId === deviceId && att.tabId === tabId && otherIsMounted === isMounted) {
+  private createWsTransport(directWs?: WebSocket, directSessionId?: string): WsTransport {
+    const findSocket = (sessionId: string): WebSocket | undefined => {
+      if (directWs && directSessionId === sessionId) return directWs;
+      for (const ws of this.ctx.getWebSockets()) {
+        const att = ws.deserializeAttachment() as WsAttachment | null;
+        if (att?.sessionId === sessionId) return ws;
+      }
+      return undefined;
+    };
+    return {
+      send: (sessionId, json) => {
+        const ws = findSocket(sessionId);
+        if (!ws) return;
         try {
-          other.close(1000, "Superseded by tab reload");
+          ws.send(json);
+        } catch {
+          // ignore closed socket
+        }
+      },
+      close: (sessionId, code, reason) => {
+        const ws = findSocket(sessionId);
+        if (!ws) return;
+        try {
+          if (code !== undefined) ws.close(code, reason);
+          else ws.close();
         } catch {
           // ignore already-closing socket
         }
-      }
-    }
+      },
+      listSessions: () => {
+        const out: WsSessionRecord[] = [];
+        for (const ws of this.ctx.getWebSockets()) {
+          const att = ws.deserializeAttachment() as WsAttachment | null;
+          if (att) out.push(att);
+        }
+        return out;
+      },
+      getSession: (sessionId) => {
+        const ws = findSocket(sessionId);
+        return (ws?.deserializeAttachment() as WsAttachment | null) ?? undefined;
+      },
+      saveSession: (session) => {
+        const ws = findSocket(session.sessionId);
+        ws?.serializeAttachment(session);
+      },
+    };
+  }
+
+  private createWsProtocolDeps(
+    cellId: string,
+    directWs?: WebSocket,
+    directSessionId?: string,
+  ): WsProtocolDeps {
+    const transport = this.createWsTransport(directWs, directSessionId);
+    return {
+      cellId,
+      transport,
+      getStateJson: (session) => this.getState(cellId, buildWsAttachmentLensJson(session)),
+      isAuthorized: (session) => {
+        if (this.store.getAccessMode() === "token-required" && !session.authenticated) {
+          return { ok: false, code: 4001, reason: "Workspace locked — access token required" };
+        }
+        if (session.tokenId) {
+          const tok = this.store.getAccessTokenById(session.tokenId);
+          if (!tok || tok.revokedAt !== null) {
+            return { ok: false, code: 4001, reason: "Access token revoked" };
+          }
+        }
+        if (session.grantJti && this.store.isGrantRevoked(session.grantJti)) {
+          return { ok: false, code: 4001, reason: "Capability grant revoked" };
+        }
+        return { ok: true };
+      },
+      getSigningKeyPosture: () => createCellEngine(cellId, this.store).collectSigningKeyPosture(),
+      getTokenPolicyMeta: (tokenId) => this.store.getTokenPolicyMeta(tokenId),
+      recordAccessLog: (entry) => this.recordAccessLog(entry),
+      executeMcp: async (msg, session) => {
+        const res = await this.handleMcpPost(
+          cellId,
+          JSON.stringify(msg),
+          JSON.stringify({
+            scopes: session.grantedScopes ?? ["read"],
+            allowedIntents: session.allowedIntents,
+            lens: session.lens,
+            principalAlias: session.alias,
+            authenticated: Boolean(session.authenticated),
+          }),
+        );
+        return res.body || null;
+      },
+      executeIntent: (input) => this.executeIntentInternal(cellId, input),
+      getSchemaAndProjection: () => {
+        const eng = this.getEngine(cellId);
+        return {
+          schema: eng.schema,
+          computeProjection: () => eng.computeProjection(),
+        };
+      },
+      drafts: {
+        get: (noteId) => this.store.getLiveDraft(noteId),
+        upsert: (draft) => this.store.upsertLiveDraft(draft),
+        getRecentOps: (noteId) => this.recentOps.get(noteId) ?? [],
+        setRecentOps: (noteId, ops) => {
+          this.recentOps.set(noteId, ops);
+        },
+      },
+    };
+  }
+
+  private getPresenceList(): PresenceEntry[] {
+    const cellId = this.resolveCellId();
+    const posture = createCellEngine(cellId, this.store).collectSigningKeyPosture();
+    return buildPresenceList(this.createWsTransport(), posture.trusted);
   }
 
   private closeSocketsForDeviceId(deviceId: string, reason = "Device revoked"): number {
@@ -505,47 +477,8 @@ export class SovereignCellDO extends DurableObject<Env> {
     return closed;
   }
 
-  private isWsAttachmentAuthorized(ws: WebSocket, att: WsAttachment): boolean {
-    if (this.store.getAccessMode() === "token-required" && !att.authenticated) {
-      try {
-        ws.close(4001, "Workspace locked — access token required");
-      } catch {
-        // ignore
-      }
-      return false;
-    }
-    if (att.tokenId) {
-      const tok = this.store.getAccessTokenById(att.tokenId);
-      if (!tok || tok.revokedAt !== null) {
-        try {
-          ws.close(4001, "Access token revoked");
-        } catch {
-          // ignore
-        }
-        return false;
-      }
-    }
-    if (att.grantJti && this.store.isGrantRevoked(att.grantJti)) {
-      try {
-        ws.close(4001, "Capability grant revoked");
-      } catch {
-        // ignore
-      }
-      return false;
-    }
-    return true;
-  }
-
   private buildAttachmentLensJson(att: WsAttachment | null | undefined): string | undefined {
-    if (!att) return undefined;
-    if (att.lens || (att.allowedIntents && att.allowedIntents.length > 0) || att.authenticated) {
-      return JSON.stringify({
-        lens: att.lens,
-        scopes: att.grantedScopes,
-        allowedIntents: att.allowedIntents,
-      });
-    }
-    return undefined;
+    return buildWsAttachmentLensJson(att);
   }
 
   private broadcastCellStateMessage(
@@ -3895,90 +3828,41 @@ export class SovereignCellDO extends DurableObject<Env> {
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
 
-    this.evictSameTabGhostSockets(server, deviceId, tabId, activeView === "mounted");
-    this.ctx.acceptWebSocket(server);
-
-    const wsNonce = generateWsChallengeNonce();
-    const wsNonceIssuedAt = new Date().toISOString();
-
-    const attachment: WsAttachment = {
-      sessionId: crypto.randomUUID(),
-      cellId,
-      alias: sanitizeAlias(
+    const attachment = createInitialWsSession(cellId, {
+      alias:
         auth.authenticated && auth.principalAlias
           ? auth.principalAlias
-          : url.searchParams.get("alias") ?? auth.principalAlias ?? null,
-      ),
-      color: sanitizeColor(url.searchParams.get("color")),
+          : url.searchParams.get("alias") ?? auth.principalAlias ?? "@guest",
+      color: url.searchParams.get("color") ?? "",
       activeView,
-      activeNoteId: null,
-      connectedAt: wsNonceIssuedAt,
-      ...(deviceId ? { deviceId } : {}),
-      ...(tabId ? { tabId } : {}),
-      ...(platformLabel ? { platformLabel } : {}),
-      ...(formFactor ? { formFactor } : {}),
-      ...(colo ? { colo } : {}),
+      deviceId,
+      tabId,
+      platformLabel,
+      formFactor,
+      colo,
       authenticated: Boolean(auth.authenticated),
-      ...(auth.tokenId ? { tokenId: auth.tokenId } : {}),
-      ...(auth.grantJti ? { grantJti: auth.grantJti } : {}),
+      tokenId: auth.tokenId,
+      grantJti: auth.grantJti,
       grantedScopes: auth.scopes,
       allowedIntents: auth.allowedIntents,
-      ...(auth.lens ? { lens: auth.lens } : {}),
+      lens: auth.lens,
       mcpClient: url.searchParams.get("mode") === "mcp",
       isAutomation,
       pendingApproval,
-      deviceVerified: false,
-      wsNonce,
-      wsNonceIssuedAt,
-    };
-    server.serializeAttachment(attachment);
-
-    // Send hibernation-safe ECDSA challenge immediately on connect
-    server.send(
-      JSON.stringify({
-        type: "auth:challenge",
-        nonce: wsNonce,
-        cellId,
-      }),
-    );
-
-    this.recordAccessLog({
-      kind: "ws_connect",
-      authKind: auth.grantJti ? "grant" : auth.tokenId ? "token" : "open",
-      credId: auth.tokenId ?? auth.grantJti ?? null,
-      claimedAlias: attachment.alias,
-      verifiedDid: null,
-      deviceVerified: false,
-      clientKind: isAutomation ? "script" : "browser",
-      platformLabel: platformLabel ?? null,
-      colo: colo ?? null,
-      outcome: pendingApproval ? "pending" : "ok",
-      tier: pendingApproval ? "pending" : isAutomation ? "automation" : "unknown",
     });
 
-    if (pendingApproval) {
-      server.send(
-        JSON.stringify({
-          type: "auth:pending",
-          sessionId: attachment.sessionId,
-          tokenId: auth.tokenId,
-          message: "Waiting for workspace admin approval for this device.",
-        }),
-      );
-    } else {
-      const state = JSON.parse(
-        await this.getState(cellId, this.buildAttachmentLensJson(attachment)),
-      ) as CellStateResponse;
-      server.send(
-        JSON.stringify({
-          type: "cell:init",
-          sessionId: attachment.sessionId,
-          ...state,
-        }),
-      );
-    }
+    const deps = this.createWsProtocolDeps(cellId, server, attachment.sessionId);
+    evictSameTabGhostSockets(
+      deps.transport,
+      attachment.sessionId,
+      deviceId,
+      tabId,
+      activeView === "mounted",
+    );
+    this.ctx.acceptWebSocket(server);
+    server.serializeAttachment(attachment);
 
-    this.broadcastPresence();
+    await sendWsOpenFrames(deps, attachment);
 
     return new Response(null, {
       status: 101,
@@ -3989,502 +3873,11 @@ export class SovereignCellDO extends DurableObject<Env> {
   async webSocketMessage(ws: WebSocket, rawMessage: ArrayBuffer | string): Promise<void> {
     const att = ws.deserializeAttachment() as WsAttachment | null;
     if (!att) return;
-
-    const text = typeof rawMessage === "string" ? rawMessage : new TextDecoder().decode(rawMessage);
-    if (text === "ping") {
-      ws.send("pong");
-      return;
-    }
-
-    let msg: Record<string, unknown>;
-    try {
-      msg = JSON.parse(text) as Record<string, unknown>;
-    } catch {
-      ws.send(JSON.stringify({ type: "error", error: "Invalid JSON message." }));
-      return;
-    }
-
-    const msgType = String(msg.type ?? "");
-
-    if (msgType === "auth:prove") {
-      if (!att.wsNonce) return;
-      const proof = await verifyWsDeviceProof({
-        cellId: att.cellId,
-        nonce: att.wsNonce,
-        nonceIssuedAt: att.wsNonceIssuedAt,
-        pubKey: String(msg.pubKey ?? ""),
-        sig: String(msg.sig ?? ""),
-      });
-      if (!proof.ok || !proof.did || !proof.pubKey) {
-        this.recordAccessLog({
-          kind: "auth_fail",
-          authKind: "signed_key",
-          credId: att.tokenId ?? att.grantJti ?? null,
-          claimedAlias: att.alias,
-          clientKind: "browser",
-          platformLabel: att.platformLabel ?? null,
-          colo: att.colo ?? null,
-          outcome: "denied",
-          detail: "bad_ws_sig",
-          tier: "unknown",
-        });
-        ws.send(JSON.stringify({ type: "auth:verified", ok: false, error: proof.error }));
-        return;
-      }
-
-      const posture = createCellEngine(att.cellId, this.store).collectSigningKeyPosture();
-      const isRevoked = posture.revoked.includes(proof.pubKey);
-      const isTrusted = !isRevoked && posture.trusted.includes(proof.pubKey);
-      if (isRevoked) {
-        this.recordAccessLog({
-          kind: "auth_fail",
-          authKind: "signed_key",
-          credId: att.tokenId ?? att.grantJti ?? null,
-          claimedAlias: att.alias,
-          verifiedDid: proof.did,
-          clientKind: "browser",
-          platformLabel: att.platformLabel ?? null,
-          colo: att.colo ?? null,
-          outcome: "denied",
-          detail: "revoked_key",
-          tier: "unknown",
-        });
-        ws.close(4003, "Device key revoked");
-        return;
-      }
-
-      const nextTabId = sanitizeTabId(msg.tabId) ?? att.tabId;
-      const nextPlatform = sanitizePlatformLabel(msg.platformLabel) ?? att.platformLabel;
-      const nextForm = sanitizeFormFactor(msg.formFactor) ?? att.formFactor;
-      const updated: WsAttachment = {
-        ...att,
-        deviceId: proof.did,
-        verifiedDeviceDid: proof.did,
-        verifiedPubKey: proof.pubKey,
-        deviceVerified: true,
-        wsNonce: undefined,
-        wsNonceIssuedAt: undefined,
-        ...(nextTabId ? { tabId: nextTabId } : {}),
-        ...(nextPlatform ? { platformLabel: nextPlatform } : {}),
-        ...(nextForm ? { formFactor: nextForm } : {}),
-      };
-
-      // If this socket was using a token with Waiting Room policy, record proof and check approval
-      if (updated.tokenId) {
-        const meta = this.store.getTokenPolicyMeta(updated.tokenId);
-        const pRes = evaluateCredentialPolicy(meta, {
-          deviceDid: proof.did,
-          isTrustedDevice: isTrusted,
-          isRedeem: false,
-        });
-        if (!pRes.ok && pRes.pendingApproval) {
-          updated.pendingApproval = true;
-        } else if (pRes.ok && updated.pendingApproval) {
-          updated.pendingApproval = false;
-          ws.serializeAttachment(updated);
-          const initState = JSON.parse(
-            await this.getState(att.cellId, this.buildAttachmentLensJson(updated)),
-          ) as CellStateResponse;
-          ws.send(JSON.stringify({ type: "cell:init", sessionId: updated.sessionId, ...initState }));
-        }
-      }
-
-      ws.serializeAttachment(updated);
-      this.evictSameTabGhostSockets(ws, proof.did, nextTabId, updated.activeView === "mounted");
-      ws.send(
-        JSON.stringify({
-          type: "auth:verified",
-          ok: true,
-          deviceDid: proof.did,
-          trusted: isTrusted,
-          pendingApproval: Boolean(updated.pendingApproval),
-        }),
-      );
-      this.broadcastPresence();
-      return;
-    }
-
-    // Block all state-bearing or mutation WS messages while a socket is in the Waiting Room
-    if (att.pendingApproval && msgType !== "presence:set") {
-      ws.send(
-        JSON.stringify({
-          type: "auth:pending",
-          sessionId: att.sessionId,
-          tokenId: att.tokenId,
-          message: "Waiting for workspace admin approval for this device.",
-        }),
-      );
-      return;
-    }
-
-    if (msg.jsonrpc === "2.0" && typeof msg.method === "string") {
-      if (!this.isWsAttachmentAuthorized(ws, att)) return;
-      if (!att.mcpClient) {
-        ws.serializeAttachment({ ...att, mcpClient: true });
-      }
-      const res = await this.handleMcpPost(
-        att.cellId,
-        JSON.stringify(msg),
-        JSON.stringify({
-          scopes: att.grantedScopes ?? ["read"],
-          allowedIntents: att.allowedIntents,
-          lens: att.lens,
-          principalAlias: att.alias,
-          authenticated: Boolean(att.authenticated),
-        }),
-      );
-      if (res.body) ws.send(res.body);
-      return;
-    }
-
-    if (msgType === "presence:set") {
-      if (!this.isWsAttachmentAuthorized(ws, att)) return;
-      const legacyAtt = att as WsAttachment & { userName?: string };
-      const nextDeviceId = sanitizeDeviceId(msg.deviceId) ?? att.deviceId;
-      const nextTabId = sanitizeTabId(msg.tabId) ?? att.tabId;
-      const nextPlatform = sanitizePlatformLabel(msg.platformLabel) ?? att.platformLabel;
-      const nextForm = sanitizeFormFactor(msg.formFactor) ?? att.formFactor;
-      const nextView = msg.activeView !== undefined ? sanitizeView(String(msg.activeView)) : att.activeView;
-      const updated: WsAttachment = {
-        ...att,
-        alias:
-          msg.alias !== undefined
-            ? sanitizeAlias(String(msg.alias))
-            : sanitizeAlias(legacyAtt.alias ?? legacyAtt.userName ?? null),
-        color: msg.color !== undefined ? sanitizeColor(String(msg.color)) : att.color,
-        activeView: nextView,
-        activeNoteId:
-          msg.activeNoteId === null
-            ? null
-            : typeof msg.activeNoteId === "string"
-              ? msg.activeNoteId.slice(0, 64)
-              : att.activeNoteId,
-        ...(nextDeviceId ? { deviceId: nextDeviceId } : {}),
-        ...(nextTabId ? { tabId: nextTabId } : {}),
-        ...(nextPlatform ? { platformLabel: nextPlatform } : {}),
-        ...(nextForm ? { formFactor: nextForm } : {}),
-      };
-      ws.serializeAttachment(updated);
-      this.evictSameTabGhostSockets(ws, nextDeviceId, nextTabId, nextView === "mounted");
-      this.broadcastPresence();
-      return;
-    }
-
-    if (msgType === "ephemeral:signal") {
-      if (!this.isWsAttachmentAuthorized(ws, att)) return;
-      const topic = String(msg.topic ?? "").trim().slice(0, 64);
-      if (!topic) return;
-      const roomKey = String(msg.roomKey ?? "#general").slice(0, 128);
-      const payload =
-        msg.payload && typeof msg.payload === "object" ? (msg.payload as Record<string, unknown>) : {};
-      this.broadcast(
-        {
-          type: "ephemeral:signal",
-          topic,
-          roomKey,
-          payload,
-          sessionId: att.sessionId,
-          alias: att.alias,
-          color: att.color,
-          at: new Date().toISOString(),
-        },
-        ws,
-      );
-      return;
-    }
-
-    if (msgType === "chat:typing") {
-      if (!this.isWsAttachmentAuthorized(ws, att)) return;
-      const roomKey = String(msg.roomKey ?? "#general").slice(0, 128);
-      const typing = Boolean(msg.typing);
-      const at = new Date().toISOString();
-      this.broadcast(
-        {
-          type: "ephemeral:signal",
-          topic: "chat:typing",
-          roomKey,
-          payload: { typing },
-          sessionId: att.sessionId,
-          alias: att.alias,
-          color: att.color,
-          at,
-        },
-        ws,
-      );
-      this.broadcast(
-        {
-          type: "chat:typing",
-          sessionId: att.sessionId,
-          alias: att.alias,
-          color: att.color,
-          roomKey,
-          typing,
-          at,
-        },
-        ws,
-      );
-      return;
-    }
-
-    if (msgType === "collab:signal") {
-      if (!this.isWsAttachmentAuthorized(ws, att)) return;
-      this.broadcast(
-        {
-          type: "collab:signal",
-          sessionId: att.sessionId,
-          alias: att.alias,
-          color: att.color,
-          noteId: typeof msg.noteId === "string" ? msg.noteId.slice(0, 64) : null,
-          field: typeof msg.field === "string" ? msg.field.slice(0, 32) : "content",
-          typing: Boolean(msg.typing),
-          at: new Date().toISOString(),
-        },
-        ws,
-      );
-      return;
-    }
-
-    if (msgType === "collab:patch") {
-      if (!this.isWsAttachmentAuthorized(ws, att)) return;
-      const wsScopes = att.grantedScopes ?? ["read", "write", "admin"];
-      if (!hasRequiredScope(wsScopes, "write")) {
-        ws.send(JSON.stringify({ type: "error", error: 'Write scope required to edit live notes.' }));
-        return;
-      }
-      const patchEngine = this.getEngine(att.cellId);
-      const patchSchema = patchEngine.schema;
-      if (!patchSchema.entities["collab.note"]) return;
-      let lazyPatchProj: ReturnType<typeof patchEngine.computeProjection> | null = null;
-      const getPatchProjection = () => {
-        if (!lazyPatchProj) lazyPatchProj = patchEngine.computeProjection();
-        return lazyPatchProj;
-      };
-      const noteId = typeof msg.noteId === "string" ? msg.noteId.trim().slice(0, 64) : "";
-      const field: "alias" | "content" = msg.field === "alias" ? "alias" : "content";
-      const rawOp = (msg.op ?? {}) as Record<string, unknown>;
-      if (!noteId || typeof rawOp.ins !== "string") return;
-      if (
-        Array.isArray(att.allowedIntents) &&
-        att.allowedIntents.length > 0 &&
-        !matchesScopePattern(att.allowedIntents, "collab.updateNote")
-      ) {
-        ws.send(JSON.stringify({ type: "error", error: "Token is not permitted to edit notes." }));
-        return;
-      }
-      if (att.lens) {
-        const lensCheck = checkIntentAgainstLens(
-          { intentId: "collab.updateNote", payload: { id: noteId } },
-          patchSchema,
-          getPatchProjection().entities,
-          att.lens,
-        );
-        if (!lensCheck.ok) {
-          ws.send(JSON.stringify({ type: "error", error: lensCheck.message }));
-          return;
-        }
-      }
-
-      const baseRev = Number.isFinite(Number(msg.baseRev)) ? Math.max(0, Math.trunc(Number(msg.baseRev))) : 0;
-      let op: TextPatchOp = {
-        start: Number.isFinite(Number(rawOp.start)) ? Math.max(0, Math.trunc(Number(rawOp.start))) : 0,
-        delCount: Number.isFinite(Number(rawOp.delCount)) ? Math.max(0, Math.trunc(Number(rawOp.delCount))) : 0,
-        ins: rawOp.ins.slice(0, MAX_CONTENT_CHARS),
-      };
-
-      let draft = this.store.getLiveDraft(noteId);
-      if (!draft) {
-        const committed = getPatchProjection().entities["collab.note"]?.[noteId];
-        draft = {
-          noteId,
-          alias: String(committed?.data.alias ?? "#note"),
-          content: String(committed?.data.content ?? ""),
-          rev: 0,
-          updatedBy: att.alias,
-          updatedAt: new Date().toISOString(),
-        };
-      }
-
-      const history = (this.recentOps.get(noteId) ?? draft.recentOps ?? []).slice();
-      for (const item of history) {
-        if (item.rev > baseRev && item.field === field) {
-          op = transformPatch(op, item.op, att.sessionId < (item.sessionId ?? ""));
-        }
-      }
-
-      const maxLen = field === "alias" ? MAX_ALIAS_CHARS : MAX_CONTENT_CHARS;
-      const rawNextText = applyTextPatch(draft[field], op);
-      const nextText = rawNextText.slice(0, maxLen);
-      const updatedAt = new Date().toISOString();
-      const nextRev = draft.rev + 1;
-
-      history.push({ rev: nextRev, field, op, sessionId: att.sessionId });
-      if (history.length > MAX_RECENT_OPS) {
-        history.splice(0, history.length - MAX_RECENT_OPS);
-      }
-      this.recentOps.set(noteId, history);
-
-      const nextDraft: LiveDraftRecord = {
-        noteId,
-        alias: field === "alias" ? nextText : draft.alias,
-        content: field === "content" ? nextText : draft.content,
-        rev: nextRev,
-        updatedBy: att.alias,
-        updatedAt,
-        recentOps: history,
-      };
-
-      this.store.upsertLiveDraft(nextDraft);
-
-      const rawCaret = (msg.caret ?? null) as Record<string, unknown> | null;
-      const caret = rawCaret
-        ? {
-            pos: Number.isFinite(Number(rawCaret.pos)) ? Math.max(0, Math.trunc(Number(rawCaret.pos))) : 0,
-            line: Number.isFinite(Number(rawCaret.line)) ? Math.max(1, Math.trunc(Number(rawCaret.line))) : 1,
-            col: Number.isFinite(Number(rawCaret.col)) ? Math.max(1, Math.trunc(Number(rawCaret.col))) : 1,
-          }
-        : null;
-
-      const patchBroadcastJson = JSON.stringify({
-        type: "collab:patch",
-        noteId,
-        field,
-        op,
-        rev: nextDraft.rev,
-        noteAlias: nextDraft.alias,
-        content: nextDraft.content,
-        sessionId: att.sessionId,
-        alias: att.alias,
-        color: att.color,
-        caret,
-        updatedAt,
-      });
-      for (const peerWs of this.ctx.getWebSockets()) {
-        if (peerWs === ws) continue;
-        const peerAtt = peerWs.deserializeAttachment() as WsAttachment | null;
-        if (peerAtt?.pendingApproval) continue;
-        if (peerAtt?.lens && hasDataRestrictionOnLens(peerAtt.lens)) {
-          const peerLensed = projectCellThroughLens({
-            schema: patchSchema,
-            projection: getPatchProjection(),
-            lens: peerAtt.lens,
-            scopes: peerAtt.grantedScopes,
-            allowedIntents: peerAtt.allowedIntents,
-          });
-          if (!peerLensed.schema.entities["collab.note"]) continue;
-          if (
-            (peerAtt.lens.scopeRefs !== undefined || peerAtt.lens.where !== undefined) &&
-            !peerLensed.projection.entities["collab.note"]?.[noteId]
-          ) {
-            continue;
-          }
-        }
-        try {
-          peerWs.send(patchBroadcastJson);
-        } catch {
-          // ignore closing socket
-        }
-      }
-
-      ws.send(
-        JSON.stringify({
-          type: "collab:ack",
-          noteId,
-          rev: nextDraft.rev,
-          updatedAt,
-        }),
-      );
-      return;
-    }
-
-    if (msgType === "intent:dispatch") {
-      const requestId = typeof msg.requestId === "string" ? msg.requestId : undefined;
-      if (!this.isWsAttachmentAuthorized(ws, att)) {
-        ws.send(
-          JSON.stringify({
-            type: "intent:ack",
-            requestId,
-            ok: false,
-            error: "Session authorization is no longer valid.",
-          }),
-        );
-        return;
-      }
-      const intentId = String(msg.intentId ?? "");
-      const wsScopes = att.grantedScopes ?? [];
-      const needed = requiredScopeForIntent(intentId);
-      if (!hasRequiredScope(wsScopes, needed)) {
-        ws.send(
-          JSON.stringify({
-            type: "intent:ack",
-            requestId,
-            ok: false,
-            error: `Token scope insufficient. Requires "${needed}" scope.`,
-          }),
-        );
-        return;
-      }
-      if (
-        att.allowedIntents &&
-        att.allowedIntents.length > 0 &&
-        !wsScopes.includes("admin") &&
-        !matchesScopePattern(att.allowedIntents, intentId)
-      ) {
-        ws.send(
-          JSON.stringify({
-            type: "intent:ack",
-            requestId,
-            ok: false,
-            error: `Token is not permitted to dispatch intent "${intentId}".`,
-          }),
-        );
-        return;
-      }
-      if (
-        att.lens?.intents &&
-        att.lens.intents.length > 0 &&
-        !matchesScopePattern(att.lens.intents, intentId)
-      ) {
-        ws.send(
-          JSON.stringify({
-            type: "intent:ack",
-            requestId,
-            ok: false,
-            error: `ScopeLens does not permit intent "${intentId}".`,
-          }),
-        );
-        return;
-      }
-      const wsActorId =
-        typeof msg.actorId === "string" && msg.actorId.trim()
-          ? msg.actorId.trim()
-          : `session:${att.sessionId}`;
-      const isWsAdmin = Boolean(att.authenticated && wsScopes.includes("admin"));
-      const result = await this.executeIntentInternal(att.cellId, {
-        intentId,
-        payload: (msg.payload ?? {}) as Record<string, unknown>,
-        effectiveDate: typeof msg.effectiveDate === "string" ? msg.effectiveDate : undefined,
-        actorPubKey: typeof msg.actorPubKey === "string" ? msg.actorPubKey : undefined,
-        actorSig: typeof msg.actorSig === "string" ? msg.actorSig : undefined,
-        idempotencyKey:
-          typeof msg.idempotencyKey === "string" && msg.idempotencyKey.trim()
-            ? msg.idempotencyKey.trim()
-            : undefined,
-        ...(att.lens ? { lens: att.lens } : {}),
-        callerIsAdmin: isWsAdmin,
-        actor: {
-          id: wsActorId,
-          alias: att.alias,
-          role: isWsAdmin ? "owner" : "member",
-        },
-      });
-      ws.send(
-        JSON.stringify({
-          type: "intent:ack",
-          requestId,
-          ...result,
-        }),
-      );
-    }
+    await handleWsMessage(
+      this.createWsProtocolDeps(att.cellId, ws, att.sessionId),
+      att.sessionId,
+      rawMessage,
+    );
   }
 
   async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
@@ -4493,7 +3886,8 @@ export class SovereignCellDO extends DurableObject<Env> {
     } else {
       ws.close();
     }
-    this.broadcastPresence();
+    const cellId = this.resolveCellId();
+    handleWsClose(this.createWsProtocolDeps(cellId));
   }
 
   async webSocketError(ws: WebSocket): Promise<void> {
@@ -4502,6 +3896,7 @@ export class SovereignCellDO extends DurableObject<Env> {
     } catch {
       // Ignore already closed sockets
     }
-    this.broadcastPresence();
+    const cellId = this.resolveCellId();
+    handleWsClose(this.createWsProtocolDeps(cellId));
   }
 }

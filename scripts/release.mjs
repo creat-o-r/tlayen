@@ -14,7 +14,8 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 
 const args = process.argv.slice(2);
 function getFlagValue(flag, fallback = "") {
@@ -23,19 +24,29 @@ function getFlagValue(flag, fallback = "") {
 }
 const hasFlag = (flag) => args.includes(flag);
 
+function gitText(gitArgs, fallback = "") {
+  const res = spawnSync("git", gitArgs, { encoding: "utf8" });
+  return res.status === 0 ? String(res.stdout || "").trim() || fallback : fallback;
+}
+
 const BASE_URL = (process.env.CELL_BASE_URL || getFlagValue("--url", "https://tlayen-sovereign-cell.tlayenplatform.workers.dev")).replace(/\/+$/, "");
 const TARGET_CELL = (process.env.CELL_ID || getFlagValue("--cell", "tlayen")).trim().toLowerCase();
 const CELL_TOKEN = process.env.TLAYEN_CELL_TOKEN || process.env.CELL_TOKEN || getFlagValue("--token", "");
 const DRY_RUN = hasFlag("--dry-run");
 const SYNC_ONLY = hasFlag("--sync-only");
 const SKIP_TESTS = hasFlag("--skip-tests");
+const SKIP_DOCS = hasFlag("--skip-docs");
+const DEPLOYED_AT_OVERRIDE = getFlagValue("--deployed-at", "");
 const ROLLBACK_CODE = getFlagValue("--rollback", "");
 const EXPORT_PATH = getFlagValue("--export", "");
-const RELEASE_TAG = getFlagValue("--tag", "v0.3.0");
-const HEADLINE = getFlagValue(
-  "--headline",
-  "Development Project Sites (projects.portal, User/Gradual/Developer Angles & Live Scope/Velocity) Decoupled from Generic Site Engine",
-);
+const GIT_SHA = gitText(["rev-parse", "--short", "HEAD"], "unknown");
+const RELEASE_TAG =
+  getFlagValue("--tag", "") ||
+  gitText(["describe", "--tags", "--exact-match"], "") ||
+  `git-${GIT_SHA}`;
+const HEADLINE =
+  getFlagValue("--headline", "") ||
+  gitText(["log", "-1", "--pretty=%s"], `Release ${RELEASE_TAG}`);
 
 const isWin = process.platform === "win32";
 const npmCmd = isWin ? "npm.cmd" : "npm";
@@ -418,32 +429,44 @@ async function main() {
     }
   }
 
-  // Sync WHITEPAPER.md directly into @tlayen as a live `#protocol-whitepaper` collab.note
-  const whitepaperMd = readFileSync("WHITEPAPER.md", "utf8").trim();
-  const existingWpNote = Object.values(projEntities["collab.note"] || {}).find(
-    (n) => String(n.data?.alias || "").toLowerCase() === "#protocol-whitepaper",
-  );
-  if (!existingWpNote) {
-    await dispatchCellIntent(
-      "collab.createNote",
-      {
-        alias: "#protocol-whitepaper",
-        tag: "guide",
-        content: whitepaperMd,
-      },
-      `release-wp-note-create:${TARGET_CELL}`,
-    );
-  } else if (String(existingWpNote.data?.content || "").trim() !== whitepaperMd) {
-    await dispatchCellIntent(
-      "collab.updateNote",
-      {
-        id: existingWpNote.id,
-        alias: "#protocol-whitepaper",
-        tag: "guide",
-        content: whitepaperMd,
-      },
-      `release-wp-note-sync:${TARGET_CELL}:${versionId || Date.now()}`,
-    );
+  // Sync key repository markdown docs directly into @tlayen as live collab.note records
+  const TLAYEN_SYNCED_DOCS = [
+    { file: "WHITEPAPER.md", alias: "#protocol-whitepaper", tag: "guide" },
+    { file: "docs/AUDIT.md", alias: "#codebase-audit", tag: "ops" },
+    { file: "docs/IMPLEMENTATION_PLAN.md", alias: "#implementation-plan", tag: "roadmap" },
+    { file: "docs/SCOPES.md", alias: "#scopes-spec", tag: "guide" },
+    { file: "docs/UX_CONGRUENCY.md", alias: "#ux-congruency", tag: "guide" },
+    { file: "docs/WEB_MIGRATION.md", alias: "#web-migration", tag: "guide" },
+    { file: "ARCHITECTURE_RULES.md", alias: "#architecture-rules", tag: "guide" },
+    { file: "CORE_NOTES.md", alias: "#core-notes", tag: "guide" },
+  ];
+  const syncedDocAliases = [];
+  if (!SKIP_DOCS) {
+    for (const doc of TLAYEN_SYNCED_DOCS) {
+      if (!existsSync(doc.file)) continue;
+      const content = readFileSync(doc.file, "utf8").trim();
+      const digest = createHash("sha256").update(content).digest("hex").slice(0, 12);
+      const existingNote = Object.values(projEntities["collab.note"] || {}).find(
+        (n) => String(n.data?.alias || "").toLowerCase() === doc.alias.toLowerCase(),
+      );
+      if (!existingNote) {
+        await dispatchCellIntent(
+          "collab.createNote",
+          { alias: doc.alias, tag: doc.tag, content },
+          `release-doc-create:${TARGET_CELL}:${doc.alias}:${digest}`,
+        );
+        syncedDocAliases.push(`${doc.alias} (new)`);
+        console.log(`    Synced doc ${doc.file} -> ${doc.alias} (created)`);
+      } else if (String(existingNote.data?.content || "").trim() !== content) {
+        await dispatchCellIntent(
+          "collab.updateNote",
+          { id: existingNote.id, alias: doc.alias, tag: doc.tag, content },
+          `release-doc-sync:${TARGET_CELL}:${doc.alias}:${digest}`,
+        );
+        syncedDocAliases.push(`${doc.alias} (updated)`);
+        console.log(`    Synced doc ${doc.file} -> ${doc.alias} (updated)`);
+      }
+    }
   }
 
   // Provision / reconcile 5-page /s/tlayen Living Website Views (including live Protocol Paper)
@@ -551,7 +574,7 @@ async function main() {
           environment: "production",
           versionId,
           releaseTag: RELEASE_TAG,
-          deployedAtIso: new Date().toISOString(),
+          deployedAtIso: DEPLOYED_AT_OVERRIDE || new Date().toISOString(),
           deployerAlias: "@tlayen-ops",
           trafficPct: 100,
           status: "verified",
@@ -562,6 +585,8 @@ async function main() {
         `deploy:${TARGET_CELL}:${versionId}`,
       );
 
+      const docsSummary =
+        syncedDocAliases.length > 0 ? ` Synced docs: ${syncedDocAliases.join(", ")}.` : "";
       await dispatchCellIntent(
         "projects.addDeploymentNote",
         {
@@ -571,7 +596,7 @@ async function main() {
           noteKind: "verification",
           authorAlias: "@tlayen-ops",
           summary: `${deployCode} (${RELEASE_TAG})${telemetry ? ` · ${telemetry}` : ""}`,
-          body: `Cloudflare Version ID ${versionId} verified live via scripts/release.mjs (/api/health OK, SHA-256 chain valid, /s/${TARGET_CELL} Development Project Site & Living Website Views active).`,
+          body: `Cloudflare Version ID ${versionId} verified live via scripts/release.mjs (/api/health OK, SHA-256 chain valid, /s/${TARGET_CELL} Development Project Site & Living Website Views active).${docsSummary}`,
         },
         `deploy-note:${TARGET_CELL}:${versionId}`,
       );
