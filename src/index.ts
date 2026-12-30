@@ -1169,14 +1169,18 @@ async function handleWorkerFetch(request: Request, env: Env): Promise<Response> 
               ? "ndjson"
               : formatParam === "jsonld" || accept.includes("application/ld+json")
                 ? "jsonld"
-                : "json";
+                : formatParam === "csv" || accept.includes("text/csv")
+                  ? "csv"
+                  : formatParam === "parquet-schema"
+                    ? "parquet-schema"
+                    : "json";
           if (format === "json") {
             return rawJsonResponse(bundleJson, 200, {
               "Content-Disposition": `attachment; filename="sovereign-cell-${cellId}.json"`,
             });
           }
           const bundle = JSON.parse(bundleJson) as Parameters<typeof formatCellExportResponse>[0]["bundle"];
-          if (format === "jsonld") {
+          if (format === "jsonld" || format === "csv" || format === "parquet-schema") {
             const stateJson = await stub.getState(cellId);
             const state = JSON.parse(stateJson) as {
               projection?: Parameters<typeof formatCellExportResponse>[0]["projection"];
@@ -1187,10 +1191,11 @@ async function handleWorkerFetch(request: Request, env: Env): Promise<Response> 
               bundle,
               projection: state.projection,
               schema: state.schema,
+              entityId: url.searchParams.get("entity") ?? undefined,
               baseUrl: resolvePublicOrigin(url, request.headers, {
                 trustProxy: (env as unknown as { TRUST_PROXY?: string }).TRUST_PROXY === "1",
               }).origin,
-              format: "jsonld",
+              format,
             });
           }
           return formatCellExportResponse({ cellId, bundle, format: "ndjson" });

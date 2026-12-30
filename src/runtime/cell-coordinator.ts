@@ -14,6 +14,7 @@ import type { CellEngine } from "../kernel/engine";
 import type { StoredEnvelope } from "../kernel/envelope";
 import { findLiveDraftEntity } from "../kernel/ir";
 import { buildJsonLdExport } from "../kernel/indexer";
+import { buildParquetSchemaSpec, exportEntityTable, formatEntityCsv } from "../kernel/tabular";
 import {
   filterEnvelopesThroughLens,
   filterEventsThroughLens,
@@ -412,6 +413,7 @@ export function formatCellExportResponse(input: {
   bundle: { events?: StoredEvent[] } & Record<string, unknown>;
   projection?: Parameters<typeof buildJsonLdExport>[1];
   schema?: Parameters<typeof buildJsonLdExport>[2];
+  entityId?: string;
   baseUrl?: string;
   format?: string;
   corsHeaders?: Record<string, string>;
@@ -442,6 +444,33 @@ export function formatCellExportResponse(input: {
       headers: {
         "Content-Type": "application/ld+json; charset=utf-8",
         "Content-Disposition": `attachment; filename="sovereign-cell-${input.cellId}.jsonld"`,
+        ...baseHeaders,
+      },
+    });
+  }
+
+  if (format === "parquet-schema" && input.schema) {
+    const schemas = buildParquetSchemaSpec(input.schema);
+    return new Response(JSON.stringify({ format: "sovereign-cell-parquet-schema/v1", cellId: input.cellId, schemas }, null, 2), {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        ...baseHeaders,
+      },
+    });
+  }
+
+  if (format === "csv" && input.projection && input.schema) {
+    const entityId =
+      input.entityId && input.schema.entities[input.entityId]
+        ? input.entityId
+        : Object.keys(input.schema.entities)[0] || "";
+    const table = exportEntityTable(entityId, input.projection, input.schema);
+    return new Response(formatEntityCsv(table), {
+      status: 200,
+      headers: {
+        "Content-Type": "text/csv; charset=utf-8",
+        "Content-Disposition": `attachment; filename="sovereign-cell-${input.cellId}-${entityId || "empty"}.csv"`,
         ...baseHeaders,
       },
     });

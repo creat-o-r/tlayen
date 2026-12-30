@@ -20,6 +20,13 @@ import {
   resolveTrustedIssuerPubKeys,
 } from "./cell-coordinator";
 import {
+  RELAY_EPOCHS_META_KEY,
+  parseRelayEpochState,
+  serializeRelayEpochState,
+  upsertRelayEpoch,
+} from "./e2ee-relay";
+import type { RelayEpochEnvelope } from "../kernel/e2ee";
+import {
   APP_PACKS,
   APP_REGISTRY,
   createCellEngine,
@@ -1701,7 +1708,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
 
     // Cell REST API: /api/cells/:cellId/:action
     const cellMatch =
-      /^\/api\/cells\/([^/]+)\/(state|intents|dry-run|events\/stream|events|export|import|archive|auth|tokens|access|access-log|sessions|grants|envelopes|mcp|replay|seed|demo-suite|family-suite|pack)$/.exec(
+      /^\/api\/cells\/([^/]+)\/(state|intents|dry-run|events\/stream|events|export|import|archive|auth|tokens|access|access-log|sessions|grants|envelopes|e2ee\/epochs|mcp|replay|seed|demo-suite|family-suite|pack)$/.exec(
         pathname,
       );
     if (cellMatch) {
@@ -2067,19 +2074,62 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
             ? "ndjson"
             : formatParam === "jsonld" || accept.includes("application/ld+json")
               ? "jsonld"
-              : "json";
+              : formatParam === "csv" || accept.includes("text/csv")
+                ? "csv"
+                : formatParam === "parquet-schema"
+                  ? "parquet-schema"
+                  : "json";
         const bundle = await engine.exportBundle();
         return formatCellExportResponse({
           cellId: cell.id,
           bundle: bundle as unknown as Parameters<typeof formatCellExportResponse>[0]["bundle"],
-          ...(format === "jsonld"
+          ...(format === "jsonld" || format === "csv" || format === "parquet-schema"
             ? {
                 projection: engine.computeProjection(),
                 schema: engine.schema,
+                entityId: url.searchParams.get("entity") ?? undefined,
                 baseUrl: resolvePublicOrigin(url, request.headers, { trustProxy }).origin,
               }
             : {}),
           format,
+        });
+      }
+
+      if (action === "e2ee/epochs" && request.method === "GET") {
+        const auth = await authorizeCell(cell, "read", request.headers, url);
+        if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+        const state = parseRelayEpochState(cell.store.getMeta(RELAY_EPOCHS_META_KEY));
+        return jsonResponse({
+          ok: true,
+          cellId: cell.id,
+          activeEpochId: state.activeEpochId,
+          epochCount: Object.keys(state.epochs).length,
+          epochs: state.epochs,
+          updatedAt: state.updatedAt,
+        });
+      }
+
+      if (action === "e2ee/epochs" && request.method === "POST") {
+        const auth = await authorizeCell(cell, "admin", request.headers, url);
+        if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+        const body = (await request.json().catch(() => null)) as {
+          epoch?: RelayEpochEnvelope;
+          makeActive?: boolean;
+        } | null;
+        if (!body?.epoch?.epochId || typeof body.epoch.epochNumber !== "number" || !body.epoch.wrappedKeyBox) {
+          return jsonResponse({ ok: false, error: "Valid encrypted RelayEpochEnvelope is required." }, 400);
+        }
+        return runSerializedWrite(cell, async () => {
+          const prev = parseRelayEpochState(cell.store.getMeta(RELAY_EPOCHS_META_KEY));
+          const next = upsertRelayEpoch(prev, body.epoch!, body.makeActive !== false);
+          cell.store.setMeta(RELAY_EPOCHS_META_KEY, serializeRelayEpochState(next));
+          return jsonResponse({
+            ok: true,
+            cellId: cell.id,
+            activeEpochId: next.activeEpochId,
+            epochCount: Object.keys(next.epochs).length,
+            updatedAt: next.updatedAt,
+          });
         });
       }
 
