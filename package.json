@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "version": "0.1.0",
+  "license": "unliesense",
   "description": "Open 7-layer Sovereign Cell Protocol on Cloudflare Workers + SQLite Durable Objects with Scope Lenses and Streamable Push MCP",
   "scripts": {
     "dev": "wrangler dev",

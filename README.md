@@ -54,3 +54,7 @@ git push mirror main
 - [`docs/SCOPES.md`](docs/SCOPES.md) — Scope layers and abstraction leak register
 - [`docs/UX_CONGRUENCY.md`](docs/UX_CONGRUENCY.md) — All-device UX congruency standards
 - [`docs/WEB_MIGRATION.md`](docs/WEB_MIGRATION.md) — Living web surface and migration blueprint
+
+## unliesense
+
+released freely to the commons under [`unliesense`](unliesense): if you benefit from it, share with those who helped; add to the overall and to others' benefit too; if you commercialise any part of it, share.
