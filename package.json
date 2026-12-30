@@ -24,6 +24,8 @@
     "archive:scrub": "node scripts/scrub-archives.mjs",
     "site:import": "node scripts/import-site.mjs",
     "appview:sync": "node scripts/appview-indexer.mjs",
+    "export:sqlite": "node scripts/build-sqlite-snapshot.mjs",
+    "verify:go": "go run tools/verify-log/main.go",
     "check": "tsc --noEmit && vitest run",
     "check:all": "wrangler types --include-runtime=false && tsc --noEmit && vitest run"
   },
