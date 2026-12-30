@@ -6,6 +6,7 @@
 import { APP_PACKS, APP_REGISTRY, getAppPack } from "./apps";
 import { extractBearerToken, requiredScopeForIntent } from "./kernel/access";
 import { composeApps } from "./kernel/compose";
+import { buildFederationManifest } from "./kernel/e2ee";
 import { SovereignCellDO } from "./runtime/cell-do";
 import {
   createJsonDomainResolver,
@@ -118,6 +119,19 @@ export default {
     }
 
     try {
+      // Cross-host federation discovery manifest
+      if (pathname === "/.well-known/sovereign-cell.json" && request.method === "GET") {
+        const trustProxy = (env as unknown as { TRUST_PROXY?: string }).TRUST_PROXY === "1";
+        const { origin } = resolvePublicOrigin(url, request.headers, { trustProxy });
+        return jsonResponse(
+          buildFederationManifest({
+            origin,
+            runtime: "cloudflare-workers-durable-objects",
+            catalogApps: APP_REGISTRY.listCatalog().map((a) => `${a.id}@${a.version}`),
+          }),
+        );
+      }
+
       // Health check
       if (pathname === "/api/health" && request.method === "GET") {
         const emptySchema = composeApps([]);

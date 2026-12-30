@@ -41,6 +41,7 @@ import {
 } from "../kernel/archive";
 import type { LiveDraftOpEntry, LiveDraftRecord } from "../kernel/collab-text";
 import { composeApps } from "../kernel/compose";
+import { buildFederationManifest } from "../kernel/e2ee";
 import {
   CausalConflictError,
   IntentValidationError,
@@ -865,6 +866,17 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
 
     const url = new URL(request.url);
     const pathname = url.pathname;
+
+    if (pathname === "/.well-known/sovereign-cell.json" && request.method === "GET") {
+      const { origin } = resolvePublicOrigin(url, request.headers, { trustProxy });
+      return jsonResponse(
+        buildFederationManifest({
+          origin,
+          runtime: "standalone-sovereign-cell",
+          catalogApps: APP_REGISTRY.listCatalog().map((a) => `${a.id}@${a.version}`),
+        }),
+      );
+    }
 
     if (pathname === "/api/health" && request.method === "GET") {
       return jsonResponse({
