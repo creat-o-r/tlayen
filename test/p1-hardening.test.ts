@@ -191,4 +191,45 @@ describe("P1 Hardening: Archive Pagination, Configurable CORS & Slim SSR", () =>
     expect(hydrated.projection.registers["demo.reg"]).toHaveLength(1);
     expect(html.length).toBeLessThan(5_000);
   });
+
+  it("S3ArchiveSink.listShards skips corrupt shard JSON and SurfaceRouter redirects /tour.html -> /s/tour (301)", async () => {
+    const sink = new S3ArchiveSink(
+      {
+        endpoint: "https://s3.example.test",
+        bucket: "test-bucket",
+        region: "auto",
+        accessKeyId: "AKIAEXAMPLE",
+        secretAccessKey: "SECRETEXAMPLE",
+      },
+      async (url) => {
+        const m = /\/(\d+)\.shard\.json$/.exec(String(url));
+        const idx = m ? Number(m[1]) : -1;
+        if (idx === 1) return new Response("{not valid json", { status: 200 });
+        if (idx === 2) return new Response(JSON.stringify(makeShard(2)), { status: 200 });
+        return new Response("Not Found", { status: 404 });
+      },
+    );
+    const shards = await sink.listShards("cell-a", "seg_test", 8);
+    expect(shards.map((s) => s.index)).toEqual([2]);
+
+    const redirectRes = await handleSurfaceRequest({
+      method: "GET",
+      url: new URL("https://example.test/tour.html"),
+      headers: new Headers(),
+      adapters: [
+        {
+          appId: "site",
+          adapter: {
+            shellId: "site",
+            routePrefix: "/s",
+            resolveMeta: () => ({ title: "Demo" }),
+          },
+        },
+      ],
+      loadCellSurface: async () => ({ authorized: false, status: 404 }),
+      readBaseHtml: async () => null,
+    });
+    expect(redirectRes?.status).toBe(301);
+    expect(redirectRes?.headers.get("Location")).toBe("https://example.test/s/tour");
+  });
 });

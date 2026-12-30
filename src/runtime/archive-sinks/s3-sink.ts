@@ -275,17 +275,26 @@ export class S3ArchiveSink implements ArchiveSink {
     const text = await this.getText(
       `${this.base(cellId)}/shards/${segmentCid}/${index}.shard.json`,
     );
-    return text ? (JSON.parse(text) as ErasureShard) : null;
+    if (!text) return null;
+    try {
+      return JSON.parse(text) as ErasureShard;
+    } catch {
+      return null;
+    }
   }
 
   async listShards(cellId: string, segmentCid: string, maxShards = 32): Promise<ErasureShard[]> {
-    // Scan full slot range without early exit so losing shards 0..3 never hides higher-index parity shards
+    // Scan full slot range in bounded parallel batches so losing shards 0..3 never hides parity shards
     const out: ErasureShard[] = [];
     const limit = Math.max(1, Math.min(256, Math.trunc(maxShards)));
-    for (let idx = 0; idx < limit; idx += 1) {
-      const shard = await this.getShard(cellId, segmentCid, idx);
-      if (shard) {
-        out.push(shard);
+    const batchSize = 8;
+    for (let start = 0; start < limit; start += batchSize) {
+      const end = Math.min(limit, start + batchSize);
+      const batch = await Promise.all(
+        Array.from({ length: end - start }, (_, i) => this.getShard(cellId, segmentCid, start + i)),
+      );
+      for (const shard of batch) {
+        if (shard) out.push(shard);
       }
     }
     return out;

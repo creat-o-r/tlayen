@@ -2,6 +2,8 @@
 
 This document captures our **enforced all-device UX invariants**, **high-leverage immediate UX improvements**, and **known UX defects** across workspace shells and public Living Website Views. For scope boundaries see [SCOPES.md](SCOPES.md); for full web parity see [WEB_MIGRATION.md](WEB_MIGRATION.md).
 
+> **Status Reconciliation (Post-M4):** `public/tour.html` is **deleted** (with `301` redirect to `/s/tour`), `#sc-initial-state` synchronous hydration is **live** (slimmed to omit raw `events` & `registerHistory` — root `/s/:rootCell` SSR cut from `1.42 MB` → `~596 KB`), `mail-ui.js` registers `registerDiscussionProvider` + `registerComposerChannel`, and `sanitizeView()` lives in shared `src/runtime/ws-protocol.ts`. Still open: `public/app.js` `eventsTruncated` pagination loader, `public/styles.css` app selectors (`67`), and Playwright browser E2E verification.
+
 ---
 
 ## 1. Enforced All-Device Invariants

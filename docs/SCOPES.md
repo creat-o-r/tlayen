@@ -3,6 +3,8 @@
 This document maps all four operational scope layers of the protocol, distinguishes **enforced invariants** from **tracked abstraction leaks**, and defines the target zero-exception contracts. See [ARCHITECTURE_RULES.md](../ARCHITECTURE_RULES.md) for machine-enforced rules and [CORE_NOTES.md](../CORE_NOTES.md) for the non-negotiable Core Boundary Invariant.
 
 > **Live Counts Rule:** Never hardcode catalog totals here. Inspect live scope counts dynamically via `GET /api/catalog`, `APP_REGISTRY` in `src/apps/index.ts`, or `{{catalog.*}}` tokens on Living Website Views.
+>
+> **Status Reconciliation (Post-M4):** Backend leaks tracked below (`src/kernel/envelope.ts`, `src/runtime/cell-do.ts` domain switches, `src/index.ts` direct `site.page` reads, and `public/apps/*.js` eager global registration) are **closed** (`0` app-namespace refs in `src/kernel/*` and `src/runtime/*`; `17/17` modules on `mountUi(scope, scopedUi)`). Still open: `public/app.js` (`277` cross-app refs, `ENTITY_PRIMARY_SHELL_MAP`, `deriveContextTopic`), `public/apps/site-ui.js` (`38` non-`site` lines, `0` callers of `registerSite*` hooks), `public/styles.css` (`67` app-specific selectors), and `"open"` default / `?token=` query auth (deferred).
 
 ---
 

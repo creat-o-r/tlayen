@@ -3505,7 +3505,7 @@ function initHostInsights(ui) {
   syncRecorderLifecycle(ui.getState());
 }
 
-// ---------- Standalone Mount (e.g. public/tour.html when `insights` is installed in that Space) ----------
+// ---------- Standalone Mount (for custom surfaces embedding `insights` when installed in that Space) ----------
 export function mountStandaloneInsights(opts) {
   injectStandaloneStyle();
   const cellId = encodeURIComponent(String(opts?.cellId || "demo"));

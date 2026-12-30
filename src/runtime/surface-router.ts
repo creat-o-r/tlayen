@@ -214,7 +214,12 @@ export async function handleSurfaceRequest(input: SurfaceRouterRequest): Promise
     ? parseCustomDomainPath(pathname, customDomainCellId, defaultAdapter.routePrefix)
     : null;
 
-  // 2. Bare-root redirect to ROOT_CELL_ID when not served via a custom domain
+  // 2. Legacy standalone /tour.html -> canonical /s/tour 301 redirect
+  if (pathname === "/tour.html") {
+    return Response.redirect(`${publicOrigin}${defaultAdapter.routePrefix}/tour`, 301);
+  }
+
+  // 2b. Bare-root redirect to ROOT_CELL_ID when not served via a custom domain
   if (!customDomainRoute && pathname === "/" && !url.search) {
     const mappedRoot = normalizeCellId(input.rootCellId ?? "");
     if (mappedRoot) {

@@ -16,7 +16,7 @@ Every user-facing capability MUST be delivered as an opt-in **Layer-5 App** (`sr
 ## 2. Host Freeze (Layer 6 & Host Layer 7)
 The runtime host (`src/runtime/*`, `src/index.ts`) and Layer-7 shell host (`public/app.js`, `public/index.html`, `public/styles.css`) are **strictly domain-agnostic**.
 
-- **`public/` root allowlist**: Only `app.js`, `index.html`, `styles.css`, and `tour.html` may live directly in `public/`. All app modules live in `public/apps/`.
+- **`public/` root allowlist**: Only `app.js`, `index.html`, and `styles.css` may live directly in `public/` (`tour.html` was retired in favor of `/s/tour`, with a `301` redirect). All app modules live in `public/apps/`, and shared browser core modules live in `public/core/`.
 - **`STATIC_VIEWS` allowlist**: Frozen to `["apps", "cross-space", "events", "schema"]`. Every other workspace view is a declarative `ShellDef`, entity view, or `registerStageSlot` owned by an installed app.
 - **SQLite table allowlist**: `src/runtime/sqlite-store.ts` may only define generic Cell protocol tables (`events`, `cell_meta`, `cell_shred_keys`, `cell_archive_state`, `live_drafts`, `cell_tokens`, `cell_envelopes`, `cell_checkpoints`, `cell_revoked_grants`, `cell_access_log`) and generic app-scoped storage primitives (`cell_app_streams`, `cell_app_stream_items`, `cell_app_blobs`, `cell_app_blob_chunks`).
 
@@ -25,7 +25,7 @@ The runtime host (`src/runtime/*`, `src/index.ts`) and Layer-7 shell host (`publ
 ## 3. The Missing-Primitive Protocol
 If an app needs a capability the kernel or host does not yet provide (for example: high-frequency erasable streams, binary media blobs with HTTP `206` Range streaming, lifecycle hooks, or site extension actions):
 
-1. **Extract the smallest generic, domain-agnostic primitive** into Layer 6 (`src/runtime/*`) or Host Layer 7 (`window.SovereignCellUI`).
+1. **Extract the smallest generic, domain-agnostic primitive** into Layer 6 (`src/runtime/*`) or Host Layer 7 (`scopedUi` facade passed to `mountUi(scope, scopedUi)`).
 2. **Gate every Layer-6 app primitive on installed app membership** (`isAppInstalledInCell(cellId, appId)`). If an app is not installed in a Space, its storage endpoints return `404` and its UI hooks dispose cleanly.
 3. **Keep 100% of domain logic, sanitization, aggregation, and UI inside the Layer-5/7 App** (`src/apps/<id>.ts` + `public/apps/<id>-ui.js`).
 

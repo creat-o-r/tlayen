@@ -89,6 +89,33 @@ describe("Milestone 4E: Register Checkpoint Rollups & Local-First Replica Sync",
     expect(checkpoints).toHaveLength(2);
     expect(hq.getAggregatedRollupRows("treasury.balance")).toEqual(agg);
     expect((await hq.verifyChain()).valid).toBe(true);
+
+    // A forged kernel.recordRollup event with a recomputed outer Merkle hash must STILL fail verifyChain()
+    const { computeEventHash, computePayloadDigest, GENESIS_HASH } = await import("../src/kernel/identity");
+    const badStore = new MemoryFactLogStore();
+    const badPayload = {
+      ...buildRollupIntentPayload(proofA),
+      rowsJson: JSON.stringify([{ groupKey: "NZD", values: { balance: 999999 } }]),
+    };
+    const payloadDigest = await computePayloadDigest(badPayload);
+    const body = {
+      id: "ev_forged_rollup",
+      cellId: "hq-forged",
+      intentId: "kernel.recordRollup",
+      appId: "kernel",
+      schemaVersion: 1,
+      effectiveDate: "2026-03-31",
+      createdAt: "2026-03-31T00:00:00.000Z",
+      actorId: ACTOR.id,
+      actorAlias: ACTOR.alias,
+      payloadDigest,
+    };
+    const hash = await computeEventHash([GENESIS_HASH], body);
+    badStore.appendEvent({ ...body, payload: badPayload, parents: [GENESIS_HASH], prevHash: GENESIS_HASH, hash });
+    const forgedEngine = createCellEngine("hq-forged", badStore);
+    const forgedCheck = await forgedEngine.verifyChain();
+    expect(forgedCheck.valid).toBe(false);
+    expect(forgedCheck.reason).toMatch(/recordRollup/i);
   });
 
   it("verifies Merkle-DAG hashes on fast-forward sync, detects divergence, and reconciles offline queues", async () => {

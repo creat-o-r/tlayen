@@ -2108,6 +2108,44 @@ export class CellEngine {
           };
         }
         installedAtSeq.delete(appId);
+      } else if (event.intentId === "kernel.recordRollup") {
+        const p = event.payload ?? {};
+        let rows: RegisterRow[];
+        try {
+          const parsedRows = typeof p.rowsJson === "string" ? JSON.parse(p.rowsJson) : p.rowsJson;
+          if (!Array.isArray(parsedRows)) throw new Error("rowsJson must be a JSON array.");
+          rows = parsedRows as RegisterRow[];
+        } catch (err) {
+          return {
+            valid: false,
+            checked: totalCount,
+            headHash,
+            brokenAtSeq: event.seq,
+            reason: `Event #${event.seq} invalid kernel.recordRollup rowsJson: ${err instanceof Error ? err.message : String(err)}`,
+          };
+        }
+        const rollupCheck = await verifyRegisterRollupProof({
+          sourceCellId: String(p.sourceCellId ?? ""),
+          sourceHeadHash: String(p.sourceHeadHash ?? ""),
+          sourceSeq: Number(p.sourceSeq),
+          registerId: String(p.registerId ?? ""),
+          effectiveDate: event.effectiveDate,
+          periodLabel:
+            typeof p.periodLabel === "string" && p.periodLabel.trim()
+              ? p.periodLabel.trim()
+              : undefined,
+          rows,
+          digest: String(p.digest ?? ""),
+        });
+        if (!rollupCheck.valid) {
+          return {
+            valid: false,
+            checked: totalCount,
+            headHash,
+            brokenAtSeq: event.seq,
+            reason: `Event #${event.seq} invalid kernel.recordRollup proof: ${rollupCheck.reason ?? "digest mismatch"}`,
+          };
+        }
       } else if (event.appId !== "kernel") {
         if (!installedAtSeq.has(event.appId)) {
           return {

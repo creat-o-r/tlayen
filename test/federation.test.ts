@@ -311,6 +311,49 @@ describe("Milestone 4D: Cross-Host Federation Transport, Retry/DLQ & Remote Moun
     );
     expect(blockedRes.status).toBe(400);
 
+    // Spoofed pre-signed wire.fromCell must be rejected with 400 on StandaloneHost (matching DO)
+    const spoofedWire = await createSignedEnvelope({
+      fromCell: "other-cell",
+      toCell: "receiver",
+      fromAlias: "@other-cell",
+      fromActorId: "cell:other-cell",
+      kind: "message",
+      summary: "spoof attempt",
+    });
+    const spoofRes = await hostA.host.handleRequest(
+      new Request("https://host-a.example/api/cells/sender/envelopes/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ wire: spoofedWire }),
+      }),
+    );
+    expect(spoofRes.status).toBe(400);
+
+    // Verify mergeFederationOutboxJobs preserves both jobs across concurrent awaits
+    const { mergeFederationOutboxJobs } = await import("../src/runtime/federation");
+    const wireX = await createSignedEnvelope({
+      fromCell: "sender",
+      toCell: "receiver",
+      fromAlias: "@sender",
+      fromActorId: "cell:sender",
+      kind: "message",
+      summary: "concurrent-x",
+    });
+    const wireY = await createSignedEnvelope({
+      fromCell: "sender",
+      toCell: "receiver",
+      fromAlias: "@sender",
+      fromActorId: "cell:sender",
+      kind: "message",
+      summary: "concurrent-y",
+    });
+    const qX = enqueueOutboundFederationJob([], { targetOrigin: "https://host-b.example", wire: wireX });
+    const qY = enqueueOutboundFederationJob(qX.jobs, { targetOrigin: "https://host-b.example", wire: wireY });
+    const merged = mergeFederationOutboxJobs(qY.jobs, [{ ...qX.job, attempts: 1, status: "delivered" }]);
+    expect(merged).toHaveLength(2);
+    expect(merged.find((j) => j.id === qX.job.id)?.status).toBe("delivered");
+    expect(merged.find((j) => j.id === qY.job.id)?.status).toBe("pending");
+
     // Verify zero app-namespace references inside src/runtime/federation.ts
     const { fs, path } = await loadNodeModules();
     const fedSrc = fs.readFileSync(

@@ -97,6 +97,7 @@ import {
   drainFederationOutbox,
   enqueueOutboundFederationJob,
   loadFederationOutbox,
+  mergeFederationOutboxJobs,
   parseFederationConfigFromEnv,
   saveFederationOutbox,
   type FederationConfig,
@@ -1271,6 +1272,12 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
           senderPubKey: typeof input.senderPubKey === "string" ? input.senderPubKey : undefined,
         })) as StoredEnvelope;
       }
+      if (wire.fromCell !== cell.id) {
+        return jsonResponse(
+          { ok: false, error: `Envelope fromCell "${wire.fromCell}" does not match "${cell.id}".` },
+          400,
+        );
+      }
       if (auth.lens) {
         const lensCheck = checkEnvelopeAgainstLens({
           direction: "send",
@@ -1302,21 +1309,24 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
         resolvedAt: null,
       };
       if (validatedTargetOrigin) {
+        let queuedJob!: ReturnType<typeof enqueueOutboundFederationJob>["job"];
         await runSerializedWrite(cell, async () => {
           cell.envelopes.push(outbound);
           persistCellSecurity(cell);
           broadcastCellSync(cell);
+          const existing = loadFederationOutbox(cell.store);
+          const enqueued = enqueueOutboundFederationJob(existing, {
+            targetOrigin: validatedTargetOrigin,
+            wire,
+          });
+          queuedJob = enqueued.job;
+          saveFederationOutbox(cell.store, enqueued.jobs);
         });
-        const existing = loadFederationOutbox(cell.store);
-        const { jobs, job } = enqueueOutboundFederationJob(existing, {
-          targetOrigin: validatedTargetOrigin,
-          wire,
+        const attempted = await deliverEnvelopeCrossHost(queuedJob, federationConfig);
+        await runSerializedWrite(cell, async () => {
+          const latest = loadFederationOutbox(cell.store);
+          saveFederationOutbox(cell.store, mergeFederationOutboxJobs(latest, [attempted]));
         });
-        const attempted = await deliverEnvelopeCrossHost(job, federationConfig);
-        saveFederationOutbox(
-          cell.store,
-          [...jobs.filter((j) => j.id !== attempted.id), attempted],
-        );
         const status =
           attempted.status === "delivered" ? 201 : attempted.status === "pending" ? 202 : 502;
         return jsonResponse(
@@ -1384,14 +1394,19 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       if (fedMatch[2] === "drain" && request.method === "POST") {
         const existing = loadFederationOutbox(cell.store);
         const drained = await drainFederationOutbox(existing, federationConfig);
-        saveFederationOutbox(cell.store, drained.updatedQueue);
+        let merged = drained.updatedQueue;
+        await runSerializedWrite(cell, async () => {
+          const latest = loadFederationOutbox(cell.store);
+          merged = mergeFederationOutboxJobs(latest, drained.updatedQueue);
+          saveFederationOutbox(cell.store, merged);
+        });
         return jsonResponse({
           ok: true,
           delivered: drained.delivered,
           retried: drained.retried,
           deadLettered: drained.deadLettered,
           nextDueAt: drained.nextDueAt,
-          jobs: drained.updatedQueue,
+          jobs: merged,
         });
       }
       return jsonResponse({ error: "Method not allowed." }, 405);

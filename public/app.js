@@ -7685,7 +7685,9 @@ function hydrateFromSsrInitialState() {
     ensureValidActiveView();
     updateChrome();
     renderView();
-    saveCachedCellSnapshot(state.cellId, data);
+    if ((data.events && data.events.length > 0) || !data.eventsTruncated) {
+      saveCachedCellSnapshot(state.cellId, data);
+    }
     return true;
   } catch {
     return false;

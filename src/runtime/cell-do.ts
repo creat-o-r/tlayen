@@ -93,6 +93,7 @@ import {
   drainFederationOutbox,
   enqueueOutboundFederationJob,
   loadFederationOutbox,
+  mergeFederationOutboxJobs,
   parseFederationConfigFromEnv,
   saveFederationOutbox,
   type FederationConfig,
@@ -2674,7 +2675,8 @@ export class SovereignCellDO extends DurableObject<Env> {
     const fedOutbox = loadFederationOutbox(this.store);
     if (fedOutbox.some((j) => j.status === "pending")) {
       const drained = await drainFederationOutbox(fedOutbox, this.resolveFederationConfig());
-      saveFederationOutbox(this.store, drained.updatedQueue);
+      const latestOutbox = loadFederationOutbox(this.store);
+      saveFederationOutbox(this.store, mergeFederationOutboxJobs(latestOutbox, drained.updatedQueue));
       if (drained.nextDueAt) {
         this.scheduleFederationAlarm(drained.nextDueAt);
       }
@@ -3184,9 +3186,10 @@ export class SovereignCellDO extends DurableObject<Env> {
     }
     const existing = loadFederationOutbox(this.store);
     const { jobs, job } = enqueueOutboundFederationJob(existing, { targetOrigin, wire });
+    saveFederationOutbox(this.store, jobs);
     const attempted = await deliverEnvelopeCrossHost(job, this.resolveFederationConfig());
-    const nextQueue = [...jobs.filter((j) => j.id !== attempted.id), attempted];
-    saveFederationOutbox(this.store, nextQueue);
+    const latestOutbox = loadFederationOutbox(this.store);
+    saveFederationOutbox(this.store, mergeFederationOutboxJobs(latestOutbox, [attempted]));
     if (attempted.status === "pending") {
       this.scheduleFederationAlarm(attempted.nextRetryAt);
     }
@@ -3221,7 +3224,9 @@ export class SovereignCellDO extends DurableObject<Env> {
     this.resolveCellId(cellId);
     const existing = loadFederationOutbox(this.store);
     const drained = await drainFederationOutbox(existing, this.resolveFederationConfig());
-    saveFederationOutbox(this.store, drained.updatedQueue);
+    const latestOutbox = loadFederationOutbox(this.store);
+    const merged = mergeFederationOutboxJobs(latestOutbox, drained.updatedQueue);
+    saveFederationOutbox(this.store, merged);
     if (drained.nextDueAt) {
       this.scheduleFederationAlarm(drained.nextDueAt);
     }
@@ -3231,7 +3236,7 @@ export class SovereignCellDO extends DurableObject<Env> {
       retried: drained.retried,
       deadLettered: drained.deadLettered,
       nextDueAt: drained.nextDueAt,
-      jobs: drained.updatedQueue,
+      jobs: merged,
     };
   }
 

@@ -3,6 +3,8 @@
 This blueprint defines how **every website — both internal to this repository and migrated from external CMS, static, or storefront stacks — achieves 100% parity** as a first-class Layer-7 **Experience View over one or many mounted Sovereign Cells** (`/s/:cellId`, multi-Cell `MountGraph`, or mapped custom domain). See [SCOPES.md](SCOPES.md) for isolation contracts and [UX_CONGRUENCY.md](UX_CONGRUENCY.md) for UX acceptance criteria.
 
 > **Core Mental Model:** Cells hold sovereign truth (Merkle DAG Fact Logs + deterministic Registers); websites are **disposable, declarative Experience Views across *any* set of full or partially-mounted Cells**—mounting 1–20 Cells live via `MountGraph`, or scaling to 20–100k+ Cells via **Disposable Network `AppView`** firehose indexers with zero vendor lock-in.
+>
+> **Status Reconciliation (Post-M4):** Stages 1–6 are implemented across Cloudflare DO, Node 22, and Bun 1.2 (`AppPackage.surfaceAdapter`, canonical `/s/:cellId(/:slug)` & custom-domain routing, `#sc-initial-state` + JSON-LD + `sitemap.xml` + `feed.json`, `public/tour.html` deleted + `301` → `/s/tour`, remote `MountGraph` SSR origins via `fetchRemoteMountSnapshot`, and `scripts/import-site.mjs`). Still open: `site-ui.js` cross-app refs (`38` non-`site` lines), `registerSite*` adoption, `?token=` removal (deferred), and M5 Disposable Network `AppView` indexer.
 
 ---
 

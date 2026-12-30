@@ -117,6 +117,24 @@ export function saveFederationOutbox(store: MetaKeyStore, jobs: OutboundFederati
   store.setMeta(FEDERATION_OUTBOX_META_KEY, JSON.stringify(trimmed));
 }
 
+export function mergeFederationOutboxJobs(
+  current: readonly OutboundFederationJob[],
+  updates: readonly OutboundFederationJob[],
+): OutboundFederationJob[] {
+  const byId = new Map<string, OutboundFederationJob>();
+  for (const job of current) byId.set(job.id, job);
+  for (const job of updates) {
+    const prev = byId.get(job.id);
+    if (!prev || job.attempts >= prev.attempts || job.status !== "pending") {
+      byId.set(job.id, job);
+    }
+  }
+  const merged = Array.from(byId.values());
+  return merged.length > MAX_FEDERATION_OUTBOX_SIZE
+    ? merged.slice(merged.length - MAX_FEDERATION_OUTBOX_SIZE)
+    : merged;
+}
+
 function assertSameOriginEndpoint(
   baseOrigin: string,
   templateUrl: string,
