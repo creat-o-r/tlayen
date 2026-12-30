@@ -846,5 +846,27 @@ export function mountUi(scope, scopedUi) {
   scope?.trackDisposer?.(() => {
     if (_scopedUi === scopedUi) _scopedUi = null;
   });
+  scopedUi.registerSiteArticleSource?.("collab.note", (state, ref) => {
+    const notes = Object.values(state?.projection?.entities?.["collab.note"] || {}).filter(
+      (n) => n?.data?.archived !== true && n?.data?.siteVisibility !== "hidden",
+    );
+    let target = null;
+    if (ref && ref !== "auto") {
+      target =
+        notes.find((n) => n.id === ref || String(n.data?.alias || "").toLowerCase() === ref.toLowerCase()) || null;
+    }
+    if (!target) {
+      target = scopedUi.getPrimaryNote?.() || notes[0] || null;
+    }
+    if (!target) return null;
+    const working = scopedUi.getNoteWorkingCopy?.(target.id);
+    return {
+      id: target.id,
+      alias: String(working?.alias ?? target.data?.alias ?? "@note"),
+      content: String(working?.content ?? target.data?.content ?? ""),
+      badge: "Keystroke-live",
+      printable: true,
+    };
+  });
   registerCollabUI(scope);
 }

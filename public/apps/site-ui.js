@@ -625,8 +625,14 @@ function pickAutoRegisterId(state) {
   return nonEmpty || regs[0] || "site.publicationLedger";
 }
 
-function pickAutoActionIntentId(state, entityId) {
+function pickAutoActionIntentId(state, entityId, ui = null) {
   const intents = state.schema?.intents || {};
+  const defaults = ui?.listSiteActionDefaults?.() || [];
+  for (const entry of defaults) {
+    if (entry?.entityId === entityId && entry?.intentId && intents[entry.intentId]) {
+      return entry.intentId;
+    }
+  }
   if (entityId === "inventory.product" && intents["business.createOrder"]) return "business.createOrder";
   if (entityId === "trade.listing" && intents["trade.proposeExchange"]) return "trade.proposeExchange";
   if (entityId === "barter.listing" && intents["barter.proposeSwap"]) return "barter.proposeSwap";
@@ -853,6 +859,29 @@ function renderRecordCard(ui, state, entityDef, rec, actionIntentId, ctaLabel) {
     }
   }
 
+  const decorators = ui?.listSiteCardDecorators?.() || [];
+  let decoratedBadgesHtml = "";
+  let decoratedFooterHtml = "";
+  for (const decorate of decorators) {
+    try {
+      const patch = decorate?.(entityDef, rec, state);
+      if (!patch) continue;
+      if (typeof patch.badge === "string" && patch.badge.trim()) {
+        decoratedBadgesHtml += `<span class="badge">${esc(patch.badge.trim())}</span>`;
+      }
+      if (Array.isArray(patch.meta)) {
+        for (const m of patch.meta) {
+          if (m) metaBits.push(String(m));
+        }
+      }
+      if (typeof patch.footerHtml === "string" && patch.footerHtml.trim()) {
+        decoratedFooterHtml += patch.footerHtml;
+      }
+    } catch {
+      // Never let a single app decorator crash site rendering.
+    }
+  }
+
   const buttonLabel = ctaLabel || (actionIntentId?.startsWith("envelope:") ? "Request" : "Select");
   const actionBtnHtml = actionIntentId
     ? `<button type="button" class="sc-site-btn-secondary" style="padding:0.35rem 0.72rem;font-size:0.8rem" data-site-pick-record="${esc(entityDef.id)}:${esc(rec.id)}" data-site-pick-intent="${esc(actionIntentId)}" data-site-pick-label="${esc(String(titleVal))}">${esc(buttonLabel)} →</button>`
@@ -866,12 +895,14 @@ function renderRecordCard(ui, state, entityDef, rec, actionIntentId, ctaLabel) {
           <div style="display:flex;gap:0.3rem;align-items:center;flex-shrink:0">
             ${isFeatured ? `<span class="badge badge-ok">Featured</span>` : ""}
             ${statusBadge ? `<span class="badge">${esc(String(statusBadge))}</span>` : ""}
+            ${decoratedBadgesHtml}
           </div>
         </div>
         ${caption ? `<p style="margin:0;font-size:0.88rem;line-height:1.5;color:var(--site-muted)">${esc(String(caption).slice(0, 220))}</p>` : ""}
         ${meterHtml}
         ${metaBits.length > 0 ? `<div class="sc-site-meta-list">${metaBits.map((b) => `<span>${esc(b)}</span>`).join("<span>·</span>")}</div>` : ""}
       </div>
+      ${decoratedFooterHtml}
       ${
         priceVal || actionBtnHtml
           ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;padding-block-start:0.55rem;border-block-start:1px solid var(--site-border)">
@@ -924,7 +955,7 @@ function renderEntitySection(ui, state, sec) {
 
   const rawAction = String(d.actionIntentId || "auto").trim();
   const actionIntentId =
-    rawAction === "none" ? "" : rawAction === "auto" || !rawAction ? pickAutoActionIntentId(state, entityId) : rawAction;
+    rawAction === "none" ? "" : rawAction === "auto" || !rawAction ? pickAutoActionIntentId(state, entityId, ui) : rawAction;
   const layout = String(d.layoutStyle || "storefront");
 
   if (layout === "table") {
@@ -1161,6 +1192,30 @@ function renderSafeMarkdown(ui, rawText) {
 function renderNoteArticleSection(ui, state, sec) {
   const esc = ui.escapeHtml;
   const ref = String(sec.data?.sourceNoteRef || "auto").trim();
+  const sources = ui?.listSiteArticleSources?.() || [];
+  for (const getArticle of sources) {
+    try {
+      const article = getArticle?.(state, ref, sec);
+      if (article && typeof article.content === "string") {
+        const content = interpolateSpaceTokens(article.content, state);
+        const alias = String(article.alias || "@note");
+        const badge = String(article.badge || "Live");
+        return `
+          <article class="sc-site-article" data-live-note-article="${esc(String(article.id || "source"))}">
+            <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:0.5rem;margin-block-end:0.9rem">
+              <span class="mono" style="font-size:0.8rem;color:var(--site-muted)">Source note: ${esc(alias)}</span>
+              <div style="display:flex;align-items:center;gap:0.45rem">
+                <span class="badge badge-ok">${esc(badge)}</span>
+                ${article.printable !== false ? `<button type="button" class="btn btn-secondary btn-sm" data-site-print>Print / PDF</button>` : ""}
+              </div>
+            </div>
+            <div class="sc-site-article-body">${renderSafeMarkdown(ui, content)}</div>
+          </article>`;
+      }
+    } catch {
+      // Never let a single article source provider crash site rendering.
+    }
+  }
   const notes = Object.values(state.projection?.entities?.["collab.note"] || {}).filter(
     (n) => n.data?.archived !== true && n.data?.siteVisibility !== "hidden",
   );
@@ -1225,7 +1280,7 @@ function renderInlineIntentFormSection(ui, state, page, sec) {
   const esc = ui.escapeHtml;
   const rawAction = String(sec.data?.actionIntentId || "auto").trim();
   const resolvedAction =
-    rawAction === "auto" || !rawAction ? pickAutoActionIntentId(state, pickAutoEntityId(state)) : rawAction;
+    rawAction === "auto" || !rawAction ? pickAutoActionIntentId(state, pickAutoEntityId(state), ui) : rawAction;
   const forwardCell = String(page?.data?.forwardCell || "").trim().replace(/^@+/, "");
   const myHandle = String(state.alias || "@visitor");
   const hasKey = Boolean(ui.getCryptoIdentity?.()?.pubKeyToken);

@@ -527,6 +527,9 @@ const state = {
   lastCreatedTokenSecret: null,
   projection: null,
   events: [],
+  eventsTruncated: false,
+  eventsBeforeSeq: null,
+  eventsLoadingOlder: false,
   presence: [],
   chain: null,
   liveDrafts: {},
@@ -5314,6 +5317,7 @@ window.SovereignCellUI = {
   listSiteCardDecorators: () => Array.from(siteCardDecoratorRegistry.values()),
   listSiteArticleSources: () => Array.from(siteArticleSourceRegistry.values()),
   listSiteActionDefaults: () => Array.from(siteActionDefaultRegistry.values()),
+  loadOlderEvents,
   isCustomDomainMode: () => document.documentElement?.dataset?.customDomain === "1",
   parseBrowserSurfaceRoute: (pathname = location.pathname) => parseSurfacePathSync(pathname),
   formatSurfacePath: (cellId = state.cellId, slug = "") => {
@@ -7671,6 +7675,8 @@ function hydrateFromSsrInitialState() {
     state.accessMode = data.accessMode || "open";
     state.tokens = data.tokens || [];
     state.events = data.events || [];
+    state.eventsTruncated = Boolean(data.eventsTruncated);
+    state.eventsBeforeSeq = data.eventsBeforeSeq ?? (state.events[0]?.seq ?? null);
     state.presence = data.presence || [];
     state.chain = data.chain;
     state.liveDrafts = data.liveDrafts || {};
@@ -7691,6 +7697,36 @@ function hydrateFromSsrInitialState() {
     return true;
   } catch {
     return false;
+  }
+}
+
+async function loadOlderEvents(limit = 120) {
+  if (state.eventsLoadingOlder) return { ok: false, reason: "already-loading" };
+  state.eventsLoadingOlder = true;
+  try {
+    const oldestSeq = state.events.length > 0 ? state.events[0].seq : null;
+    const beforeSeq = state.eventsBeforeSeq ?? oldestSeq;
+    const qs = beforeSeq && state.events.length > 0
+      ? `beforeSeq=${encodeURIComponent(String(beforeSeq))}&limit=${encodeURIComponent(String(limit))}`
+      : `limit=${encodeURIComponent(String(limit))}`;
+    const res = await cellFetch(`/api/cells/${encodeURIComponent(state.cellId)}/events?${qs}`);
+    if (!res.ok) return { ok: false, status: res.status };
+    const data = await res.json();
+    const incoming = Array.isArray(data?.events) ? data.events : [];
+    const bySeq = new Map(state.events.map((e) => [e.seq, e]));
+    for (const ev of incoming) {
+      if (ev && typeof ev.seq === "number" && !bySeq.has(ev.seq)) {
+        bySeq.set(ev.seq, ev);
+      }
+    }
+    state.events = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+    state.eventsTruncated = Boolean(data?.hasMore);
+    state.eventsBeforeSeq = state.events[0]?.seq ?? null;
+    notifyLifecycleHooks("state");
+    renderView();
+    return { ok: true, loaded: incoming.length, hasMore: state.eventsTruncated };
+  } finally {
+    state.eventsLoadingOlder = false;
   }
 }
 
@@ -7728,6 +7764,8 @@ async function fetchInitialFallback() {
       state.accessMode = data.accessMode || "open";
       state.tokens = data.tokens || [];
       state.events = data.events || [];
+      state.eventsTruncated = Boolean(data.eventsTruncated);
+      state.eventsBeforeSeq = data.eventsBeforeSeq ?? (state.events[0]?.seq ?? null);
       state.presence = data.presence || [];
       state.chain = data.chain;
       state.liveDrafts = data.liveDrafts || {};

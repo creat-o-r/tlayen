@@ -10,6 +10,7 @@ import {
   verifyRegisterRollupProof,
   type RollupCheckpointRecord,
 } from "./rollup";
+import { reconcileBranches, type DagReconcileResult } from "./crdt";
 import {
   GENESIS_HASH,
   canonicalJson,
@@ -1462,6 +1463,42 @@ export class CellEngine {
       return { event, events: [event], projection: this.computeProjection() };
     }
 
+    if (req.intentId === "kernel.mergeBranch") {
+      const remoteHead = String(normalized.remoteHead ?? "").trim();
+      if (!remoteHead) {
+        throw new IntentValidationError("remoteHead is required for kernel.mergeBranch.", {
+          remoteHead: "Provide the remote branch head hash to merge.",
+        });
+      }
+      const rawMergedKeys = normalized.mergedKeys;
+      const mergedKeys = Array.isArray(rawMergedKeys)
+        ? rawMergedKeys.map((k) => String(k).trim()).filter(Boolean)
+        : typeof rawMergedKeys === "string"
+          ? rawMergedKeys
+              .split(",")
+              .map((k) => k.trim())
+              .filter(Boolean)
+          : [];
+      const hlc = typeof normalized.hlc === "string" && normalized.hlc.trim() ? normalized.hlc.trim() : undefined;
+      const localHead = this.store.getLastEvent()?.hash ?? GENESIS_HASH;
+      const event = await this.appendChainedEvent({
+        intentId: "kernel.mergeBranch",
+        appId: "kernel",
+        effectiveDate,
+        actor: req.actor,
+        ...(idempotencyKey ? { idempotencyKey } : {}),
+        ...(normalizedCausality ? { causality: normalizedCausality } : {}),
+        extraParents: [remoteHead],
+        payload: {
+          mergeType: "dag-crdt-merge",
+          parentHeads: Array.from(new Set([localHead, remoteHead])).sort(),
+          ...(mergedKeys.length > 0 ? { mergedKeys: Array.from(new Set(mergedKeys)).sort() } : {}),
+          ...(hlc ? { hlc } : {}),
+        },
+      });
+      return { event, events: [event], projection: this.computeProjection() };
+    }
+
     // Preserve explicit record id only when permitted (e.g. deterministic seeds/internal tests), else UUID
     const explicitEventId =
       req.allowExplicitEventId !== false &&
@@ -2496,5 +2533,49 @@ export class CellEngine {
       headHash: last ? last.hash : GENESIS_HASH,
       lastSeq: last ? last.seq : 0,
     };
+  }
+
+  /**
+   * Reconciles a remote branch against this Cell's local log using dual-track CRDT rules:
+   * - Concurrent writes on `consistency: "crdt"` entities auto-anchor via a 2-parent
+   *   `kernel.mergeBranch` Merkle-DAG frame.
+   * - Concurrent writes on `consistency: "causal"` records are quarantined as conflicts
+   *   and never silently overwritten.
+   */
+  async reconcileAndMergeBranch(input: {
+    remoteEvents: readonly StoredEvent[];
+    actor: Principal;
+    hlc?: string;
+    effectiveDate?: string;
+  }): Promise<DagReconcileResult & { merged: boolean; event?: StoredEvent }> {
+    const localEvents = this.store.getAllEvents();
+    const result = reconcileBranches(localEvents, input.remoteEvents, this.schema);
+    if (!result.needsMergeFrame || result.conflicts.length > 0) {
+      return { ...result, merged: false };
+    }
+    const mergedKeys = Array.from(
+      new Set(
+        result.crdtEvents
+          .map((ev) => {
+            const entityId = this.schema.intents[ev.intentId]?.targetEntityId;
+            const recId = ev.payload?.id ?? ev.payload?.recordId;
+            return entityId && typeof recId === "string" && recId.trim()
+              ? `${entityId}::${recId.trim()}`
+              : entityId || "";
+          })
+          .filter(Boolean),
+      ),
+    ).sort();
+    const dispatched = await this.dispatchIntent({
+      intentId: "kernel.mergeBranch",
+      effectiveDate: input.effectiveDate,
+      actor: input.actor,
+      payload: {
+        remoteHead: result.remoteHead,
+        ...(mergedKeys.length > 0 ? { mergedKeys: mergedKeys.join(",") } : {}),
+        ...(input.hlc ? { hlc: input.hlc } : {}),
+      },
+    });
+    return { ...result, merged: true, event: dispatched.event };
   }
 }

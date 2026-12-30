@@ -790,6 +790,35 @@ export const KERNEL_INTENTS: CompiledIntent[] = [
       },
     ],
   },
+  {
+    id: "kernel.mergeBranch",
+    appId: "kernel",
+    label: "Merge DAG Branch",
+    description: "Anchor a 2-parent Merkle-DAG merge frame reconciling concurrent CRDT edits without rewriting causal history.",
+    category: "kernel",
+    feedVisibility: "quiet",
+    fields: [
+      {
+        name: "remoteHead",
+        label: "Remote Head Hash",
+        type: "string",
+        required: true,
+        sourceAppId: "kernel",
+      },
+      {
+        name: "mergedKeys",
+        label: "Merged Entity/Record Keys",
+        type: "string",
+        sourceAppId: "kernel",
+      },
+      {
+        name: "hlc",
+        label: "Hybrid Logical Clock",
+        type: "string",
+        sourceAppId: "kernel",
+      },
+    ],
+  },
 ];
 
 export interface ResolvedLiveDraftEntity {
