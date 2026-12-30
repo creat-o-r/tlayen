@@ -2252,7 +2252,9 @@ function registerSiteUI() {
       return `
         <div class="sc-site-root has-bottom-nav" data-theme="${esc(theme)}" data-font="${esc(fontStyle)}" data-width="${esc(width)}" style="--site-accent:${esc(accent)}">
           ${stewardBarHtml}
-          <header class="sc-site-masthead">
+          ${
+            !isStudio && !isCuration
+              ? `<header class="sc-site-masthead">
             <div class="sc-site-masthead-inner">
               <div class="sc-site-brand">
                 <span class="sc-site-mark" aria-hidden="true">
@@ -2286,7 +2288,9 @@ function registerSiteUI() {
                 }
               </div>
             </div>
-          </header>
+          </header>`
+              : ""
+          }
 
           <div class="sc-site-canvas">
             ${mainCanvasHtml}

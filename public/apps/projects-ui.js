@@ -1411,6 +1411,7 @@ const uiState = {
   envFilter: "all",
   statusFilter: "all",
   deployQuery: "",
+  deployLimit: 15,
   phaseFilter: "all",
   areaFilter: "all",
   noteKindFilter: "all",
@@ -2651,11 +2652,24 @@ function renderProjectsCockpitHtml(ui, state, forcedTab = "") {
                 </div>
               </div>
 
-              ${
-                uiState.deployLayout === "table"
-                  ? renderDeploymentsTableHtml(ui, project, filteredDeployments, notesByDeployId, featuresByHandle)
-                  : renderDeploymentsTimelineHtml(ui, filteredDeployments, notesByDeployId, featuresByHandle)
-              }
+              ${(() => {
+                const limit = uiState.deployLimit || 15;
+                const pageDeps = filteredDeployments.slice(0, limit);
+                const remaining = filteredDeployments.length - pageDeps.length;
+                const listHtml =
+                  uiState.deployLayout === "table"
+                    ? renderDeploymentsTableHtml(ui, project, pageDeps, notesByDeployId, featuresByHandle)
+                    : renderDeploymentsTimelineHtml(ui, pageDeps, notesByDeployId, featuresByHandle);
+                const pagerHtml =
+                  remaining > 0
+                    ? `<div class="row-actions-cell" style="justify-content:center;flex-wrap:wrap;gap:0.5rem;padding-block:0.75rem">
+                         <span class="activity-meta">Showing ${pageDeps.length} of ${filteredDeployments.length} deployments</span>
+                         <button type="button" class="btn btn-secondary btn-sm" data-proj-deploy-more="25">Show ${Math.min(25, remaining)} more</button>
+                         <button type="button" class="btn btn-secondary btn-sm" data-proj-deploy-all="1">Show all</button>
+                       </div>`
+                    : "";
+                return listHtml + pagerHtml;
+              })()}
             </div>
           </div>
 
@@ -2706,6 +2720,20 @@ function wireProjectsCockpit(root, ui) {
 
   root.querySelectorAll("[data-proj-seed-sample]").forEach((btn) => {
     btn.addEventListener("click", () => seedSampleIntoCurrentSpace(ui, btn));
+  });
+
+  root.querySelectorAll("[data-proj-deploy-more]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      uiState.deployLimit = (uiState.deployLimit || 15) + (Number(btn.dataset.projDeployMore) || 25);
+      ui.renderView();
+    });
+  });
+
+  root.querySelectorAll("[data-proj-deploy-all]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      uiState.deployLimit = 10000;
+      ui.renderView();
+    });
   });
 
   root.querySelectorAll("[data-proj-toggle-sync]").forEach((btn) => {
