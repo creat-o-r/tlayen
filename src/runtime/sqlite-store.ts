@@ -669,8 +669,9 @@ export class SqliteFactLogStore implements FactLogStore, ShredKeyStore {
           .map((c) => String(c.name)),
       );
 
-    // Formal versioned migration registry (append-only; tracked via PRAGMA user_version).
-    // Every migration stays idempotent so pre-versioned DBs (user_version === 0) upgrade cleanly.
+    // Formal versioned migration registry (append-only; tracked in cell_meta["schema_version"]
+    // because Cloudflare Durable Objects SQLite rejects PRAGMA user_version writes with SQLITE_AUTH).
+    // Every migration stays idempotent so pre-versioned DBs (version === 0) upgrade cleanly.
     const migrations: Array<{ version: number; name: string; up: () => void }> = [
       {
         version: 1,
@@ -742,17 +743,19 @@ export class SqliteFactLogStore implements FactLogStore, ShredKeyStore {
     for (const migration of migrations) {
       if (migration.version > currentVersion) {
         migration.up();
+        this.setMeta("schema_version", String(migration.version));
       }
     }
     if (currentVersion < latestVersion) {
-      this.sql.exec(`PRAGMA user_version = ${latestVersion}`);
+      this.setMeta("schema_version", String(latestVersion));
     }
   }
 
   getSchemaVersion(): number {
     try {
-      const rows = this.sql.exec<Record<string, SqlParamValue>>("PRAGMA user_version").toArray();
-      return rows.length > 0 ? Number(rows[0].user_version ?? 0) : 0;
+      const raw = this.getMeta("schema_version");
+      const parsed = raw !== null ? Number.parseInt(raw, 10) : 0;
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
     } catch {
       return 0;
     }

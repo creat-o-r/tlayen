@@ -265,6 +265,20 @@ async function main() {
 
     console.log(`Running browser invariants against ${baseUrl}...`);
 
+    // 0. API health (catches DO SQLite errors like SQLITE_AUTH / SQLITE_ERROR immediately)
+    await runCheck("live /api/cells/tlayen/state returns hydrated cell", async () => {
+      const res = await fetch(`${baseUrl}/api/cells/tlayen/state`);
+      if (!res.ok) {
+        const body = await res.text().catch(() => "");
+        throw new Error(`HTTP ${res.status}: ${body.slice(0, 200)}`);
+      }
+      const data = await res.json();
+      if (!data?.cellId || !Array.isArray(data?.installedAppIds) || data.installedAppIds.length === 0) {
+        throw new Error(`Unexpected state payload: cellId=${data?.cellId} apps=${data?.installedAppIds?.length ?? 0}`);
+      }
+      return `${data.cellId} (${data.installedAppIds.length} apps, ${data.eventsTotal ?? data.events?.length ?? 0} events)`;
+    }, failures);
+
     // 1. Mobile /s/tlayen
     await navigate("/s/tlayen", 390, 844);
     await runCheck("mobile /s/tlayen no horizontal overflow", checkNoHorizontalOverflow, failures);
@@ -274,6 +288,7 @@ async function main() {
         const ys = [...new Set(pills.map((el) => Math.round(el.getBoundingClientRect().top)))];
         return { count: pills.length, rows: ys.length, maxRight: Math.max(0, ...pills.map((p) => p.getBoundingClientRect().right)), vw: window.innerWidth };
       })()`);
+      if (m.count === 0) throw new Error("Expected perspective pills on /s/tlayen, got 0 (unhydrated?)");
       if (m.count === 4 && m.rows !== 2) throw new Error(`Expected 2 rows for 4 pills, got ${m.rows}`);
       if (m.maxRight > m.vw + 2) throw new Error(`Pill clips past viewport: ${m.maxRight} > ${m.vw}`);
       return `${m.count} pills in ${m.rows} rows`;
@@ -349,6 +364,7 @@ async function main() {
         cards: document.querySelectorAll(".proj-deploy-card").length,
         hasMore: Boolean(document.querySelector("[data-proj-deploy-more]")),
       })`);
+      if (m.cards === 0) throw new Error("Expected hydrated deploy cards, got 0");
       if (m.cards > 25) throw new Error(`Expected paginated <=25 deploy cards, got ${m.cards}`);
       return `${m.cards} cards shown (hasMore=${m.hasMore})`;
     }, failures);
