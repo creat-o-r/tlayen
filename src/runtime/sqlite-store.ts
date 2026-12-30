@@ -490,12 +490,6 @@ export class SqliteFactLogStore implements FactLogStore, ShredKeyStore {
       );
       CREATE INDEX IF NOT EXISTS idx_events_effective_seq
         ON events (effective_date, seq);
-      CREATE INDEX IF NOT EXISTS idx_events_idempotency_key
-        ON events (idempotency_key)
-        WHERE idempotency_key IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS idx_events_actor_sig
-        ON events (actor_sig)
-        WHERE actor_sig IS NOT NULL;
       CREATE TABLE IF NOT EXISTS cell_meta (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
@@ -660,11 +654,78 @@ export class SqliteFactLogStore implements FactLogStore, ShredKeyStore {
         ON cell_app_blob_chunks (app_id, blob_key, seq ASC);
     `);
 
-    // Safe additive column migration for pre-existing cell_tokens tables
-    const tokenCols = this.sql.exec<PragmaColRow>("PRAGMA table_info(cell_tokens)").toArray();
-    if (tokenCols.length > 0 && !tokenCols.some((c) => String(c.name) === "expires_at")) {
-      this.sql.exec("ALTER TABLE cell_tokens ADD COLUMN expires_at TEXT");
+    const ensureColumn = (table: string, cols: Set<string>, name: string, ddl: string): boolean => {
+      if (cols.size === 0 || cols.has(name)) return false;
+      this.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
+      cols.add(name);
+      return true;
+    };
+
+    // Safe additive column migrations for pre-existing events tables
+    const eventCols = new Set(
+      this.sql
+        .exec<PragmaColRow>("PRAGMA table_info(events)")
+        .toArray()
+        .map((c) => String(c.name)),
+    );
+    if (eventCols.has("actor_name") && !eventCols.has("actor_alias")) {
+      this.sql.exec("ALTER TABLE events RENAME COLUMN actor_name TO actor_alias");
+      eventCols.delete("actor_name");
+      eventCols.add("actor_alias");
     }
+    ensureColumn("events", eventCols, "schema_version", "schema_version INTEGER NOT NULL DEFAULT 1");
+    ensureColumn("events", eventCols, "actor_pub_key", "actor_pub_key TEXT");
+    ensureColumn("events", eventCols, "actor_sig", "actor_sig TEXT");
+    ensureColumn("events", eventCols, "signed_payload_json", "signed_payload_json TEXT");
+    ensureColumn("events", eventCols, "idempotency_key", "idempotency_key TEXT");
+    ensureColumn("events", eventCols, "causality_json", "causality_json TEXT");
+    ensureColumn("events", eventCols, "encryption_json", "encryption_json TEXT");
+    ensureColumn("events", eventCols, "payload_digest", "payload_digest TEXT NOT NULL DEFAULT ''");
+    ensureColumn("events", eventCols, "payload_detached", "payload_detached INTEGER NOT NULL DEFAULT 0");
+    if (ensureColumn("events", eventCols, "parents_json", "parents_json TEXT NOT NULL DEFAULT '[]'")) {
+      this.sql.exec(
+        "UPDATE events SET parents_json = json_array(prev_hash) WHERE parents_json = '' OR parents_json = '[]'",
+      );
+    }
+    this.sql.exec(`
+      CREATE INDEX IF NOT EXISTS idx_events_idempotency_key
+        ON events (idempotency_key)
+        WHERE idempotency_key IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_events_actor_sig
+        ON events (actor_sig)
+        WHERE actor_sig IS NOT NULL;
+    `);
+
+    // Safe additive column migrations for pre-existing cell_tokens tables
+    const tokenCols = new Set(
+      this.sql
+        .exec<PragmaColRow>("PRAGMA table_info(cell_tokens)")
+        .toArray()
+        .map((c) => String(c.name)),
+    );
+    ensureColumn("cell_tokens", tokenCols, "expires_at", "expires_at TEXT");
+    ensureColumn("cell_tokens", tokenCols, "policy_json", "policy_json TEXT");
+    ensureColumn("cell_tokens", tokenCols, "use_count", "use_count INTEGER NOT NULL DEFAULT 0");
+    ensureColumn("cell_tokens", tokenCols, "bound_device_did", "bound_device_did TEXT");
+    ensureColumn("cell_tokens", tokenCols, "seen_devices_json", "seen_devices_json TEXT");
+    ensureColumn("cell_tokens", tokenCols, "approved_devices_json", "approved_devices_json TEXT");
+    ensureColumn("cell_tokens", tokenCols, "pending_devices_json", "pending_devices_json TEXT");
+    ensureColumn("cell_tokens", tokenCols, "last_used_at", "last_used_at TEXT");
+    ensureColumn("cell_tokens", tokenCols, "last_colo", "last_colo TEXT");
+
+    // Safe additive column migrations for pre-existing live_drafts tables
+    const draftCols = new Set(
+      this.sql
+        .exec<PragmaColRow>("PRAGMA table_info(live_drafts)")
+        .toArray()
+        .map((c) => String(c.name)),
+    );
+    if (draftCols.has("title") && !draftCols.has("alias")) {
+      this.sql.exec("ALTER TABLE live_drafts RENAME COLUMN title TO alias");
+      draftCols.delete("title");
+      draftCols.add("alias");
+    }
+    ensureColumn("live_drafts", draftCols, "recent_ops_json", "recent_ops_json TEXT");
   }
 
   ensureKey(subjectRef: string, keyId?: string): ShredKeyRecord {

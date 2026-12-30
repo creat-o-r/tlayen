@@ -151,4 +151,102 @@ describe("Milestone 1 Slice 1A: Merkle DAG Fact Log, Crypto-Shredding & Sealed S
     expect(seg2.manifest.prevManifestCid).toBe(seg1.manifest.cid);
     expect((await verifySealedSegment(seg2.ndjson, seg2.manifest)).valid).toBe(true);
   });
+
+  it("migrates legacy pre-v2 SQLite schemas (events, cell_tokens, live_drafts) idempotently before appending intents", async () => {
+    const fsMod = "node:fs";
+    const osMod = "node:os";
+    const pathMod = "node:path";
+    const sqliteMod = "node:sqlite";
+    const storeMod = "../scripts/node-sqlite-store.mjs";
+    const [fs, os, path, nodeSqlite, storeExports] = await Promise.all([
+      import(/* @vite-ignore */ fsMod),
+      import(/* @vite-ignore */ osMod),
+      import(/* @vite-ignore */ pathMod),
+      import(/* @vite-ignore */ sqliteMod),
+      import(/* @vite-ignore */ storeMod),
+    ]);
+    const fsApi = fs.default ?? fs;
+    const osApi = os.default ?? os;
+    const pathApi = path.default ?? path;
+    const tmpDir = fsApi.mkdtempSync(pathApi.join(osApi.tmpdir(), "tlayen-legacy-migrate-"));
+    const dbPath = pathApi.join(tmpDir, "legacy.sqlite");
+
+    try {
+      // Seed a legacy pre-v2 database missing schema_version, parents_json, payload_digest,
+      // encryption_json, idempotency_key, actor_sig, recent_ops_json, and cell_tokens policy columns.
+      const legacyDb = new nodeSqlite.DatabaseSync(dbPath);
+      legacyDb.exec(`
+        CREATE TABLE events (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          id TEXT NOT NULL UNIQUE,
+          cell_id TEXT NOT NULL,
+          intent_id TEXT NOT NULL,
+          app_id TEXT NOT NULL,
+          effective_date TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          actor_id TEXT NOT NULL,
+          actor_name TEXT NOT NULL,
+          payload_json TEXT NOT NULL,
+          prev_hash TEXT NOT NULL,
+          hash TEXT NOT NULL
+        );
+        INSERT INTO events (
+          id, cell_id, intent_id, app_id, effective_date, created_at,
+          actor_id, actor_name, payload_json, prev_hash, hash
+        ) VALUES (
+          'evt-legacy-1', 'legacy-cell', 'kernel.installApp', 'kernel', '2026-01-01', '2026-01-01T00:00:00.000Z',
+          'peer:steward', '@steward', '{"appId":"core"}', '${GENESIS_HASH}', 'legacyhash0001'
+        );
+        CREATE TABLE cell_tokens (
+          id TEXT PRIMARY KEY,
+          label TEXT NOT NULL,
+          token_hash TEXT NOT NULL UNIQUE,
+          scopes_json TEXT NOT NULL,
+          allowed_intents_json TEXT,
+          created_at TEXT NOT NULL,
+          created_by TEXT NOT NULL,
+          revoked_at TEXT
+        );
+        CREATE TABLE live_drafts (
+          note_id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          content TEXT NOT NULL,
+          rev INTEGER NOT NULL,
+          updated_by TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+      `);
+      legacyDb.close();
+
+      // Opening via NodeSqliteFactLogStore runs initSchema() and must upgrade all columns cleanly
+      const store = new storeExports.NodeSqliteFactLogStore(dbPath);
+      try {
+        // Second initSchema() call must remain completely idempotent
+        store.initSchema();
+
+        const migrated = store.getAllEvents();
+        expect(migrated).toHaveLength(1);
+        expect(migrated[0].actorAlias).toBe("@steward");
+        expect(migrated[0].schemaVersion).toBe(1);
+        expect(migrated[0].parents).toEqual([GENESIS_HASH]);
+
+        // Append a new family.createHousehold event on the migrated database (previously threw SQLITE_ERROR)
+        const engine = createCellEngine("legacy-cell", store);
+        await installApps(engine, ["core", "family"], ACTOR);
+        const created = await engine.dispatchIntent({
+          intentId: "family.createHousehold",
+          payload: { alias: "test11", circle: "inner-family", stewardAlias: "@sine" },
+          actor: ACTOR,
+        });
+        expect(created.event.schemaVersion).toBe(1);
+        expect(created.event.payloadDigest).toMatch(/^[a-f0-9]{64}$/);
+        expect(created.event.parents[0]).toBe(created.event.prevHash);
+        expect(store.getAllEvents().some((e: { id: string }) => e.id === created.event.id)).toBe(true);
+      } finally {
+        store.close();
+      }
+    } finally {
+      fsApi.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
