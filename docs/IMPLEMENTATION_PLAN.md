@@ -448,11 +448,11 @@ Reconciled against **all 19 historical sessions in [CHATS_CONTEXT.md](../CHATS_C
 - **Local-first replica & offline queue (`src/kernel/replica.ts` + `public/core/replica-worker.js`):**
   - **Done (`v0.3.22`):** `payloadDigest` + Merkle-DAG hash + parent-linkage verification before append inside `replica-worker.js`.
   - **Done (`v0.3.22`):** Paginated `replica:sync` across `hasMore` / `nextAfterSeq` (100-page safety cap).
-  - **Open:** Wire `replica-worker.js` into `public/app.js` UI for optimistic offline queuing (chat messages, activity toggles — requested in Session 10).
-  - Optional: plug `@sqlite.org/sqlite-wasm` into `registerSqliteWasmAdapter()` in a bundled build (binary not shipped in zero-dep `public/`).
+  - **Done (`v0.3.23`):** Lazy `replica-worker.js` client RPC helpers (`syncLocalReplica`, `enqueueOfflineIntent`, `getLocalReplicaStatus`) exposed on `SovereignCellUI` in `public/app.js`.
+  - **Open:** Bind automatic optimistic offline UI triggers (chat messages, activity toggles — Session 10) and optional `@sqlite.org/sqlite-wasm` adapter binary.
 
 ### C. Remaining Runtime & Frontend De-Monolithing (Measured at `a571488`)
-- **Continue `CellCoordinator` extraction:** `cell-coordinator.ts` is now `280` LOC, while `cell-do.ts` (`3,735` LOC) and `standalone-host.ts` (`2,643` LOC) still share auth/token/state/archive orchestration; `engine.ts` is `2,500+` LOC (target `~700` LOC).
+- **Continue `CellCoordinator` extraction:** `cell-coordinator.ts` now includes `formatCdcStreamResponse()`, while `cell-do.ts` (`3,735` LOC) and `standalone-host.ts` (`2,660+` LOC) still share auth/token/state/archive orchestration; `engine.ts` is `2,500+` LOC (target `~700` LOC).
 - **Continue `public/app.js` modularization & coupling drain:** `15,333+` LOC (`~647 KB` raw unminified), `277` cross-app references, `ENTITY_PRIMARY_SHELL_MAP`, `deriveContextTopic`. *(Done `v0.3.22`: `eventsTruncated`/`eventsBeforeSeq` tracking + `loadOlderEvents()` exposed on `SovereignCellUI`.)*
 - **Decouple `public/apps/site-ui.js` (`2,384+` LOC):** Clear remaining non-`site` lines. *(Done `v0.3.22`: `site-ui.js` now invokes `listSiteCardDecorators()`, `listSiteArticleSources()`, and `listSiteActionDefaults()`; `collab-ui.js` registers its article source via `registerSiteArticleSource`.)*
 - **Trim host CSS (`public/styles.css`, `7,860` LOC):** Move remaining `67` unique app-specific selectors into `public/apps/<id>-ui.js` via `injectStyle(...)`.
@@ -474,10 +474,12 @@ Reconciled against **all 19 historical sessions in [CHATS_CONTEXT.md](../CHATS_C
   - *Logging reads/connects inside the immutable Fact Log* (*Session 12*): Rejected to protect replay speed and backups; keep inside capped `cell_access_log`.
 
 ### E. Packaging, Verification & Milestone 5 Remaining
-- **Shrink Docker image (`1.62 GB`)**: Move `ws` to runtime deps and pre-bundle `standalone-host.ts` / `sqlite-store.ts` in a multi-stage `Dockerfile` build (dropping `wrangler`/`vitest`/`typescript` from the final image).
+- **Docker image (`~320 MiB` — Done `v0.3.23`):** Multi-stage pre-bundled `Dockerfile` (`standalone-host.mjs` + `sqlite-store.mjs` + `ws`, zero devDeps); live-verified `/api/health`, `/.well-known/sovereign-cell.json`, and clean `SIGTERM` stop (**down ~80% from `1.62 GB`**).
 - **Verify `scripts/dev-deno.ts` live**: Requires a CI/host environment with Deno 2 installed (absent in current VM).
-- **CI/CD & Browser E2E:** Add `.github/workflows/deploy.yml` (running `npm run check`, `npm run test:conformance`, `npm run test:distributions`, `npm run test:ui`) and expand CDP/Playwright coverage across SSR hydration, offline queue, real WebAuthn/OTP UI, custom-domain routing, and all `17` app UIs.
+- **CI/CD & Browser E2E:** *CI shipped (`v0.3.23`).* `.github/workflows/ci.yml` runs `npm run check`, `npm run test:conformance`, and `npm run test:distributions` on every push/PR to `main`. Expand CDP/Playwright coverage (`test:ui`) across SSR hydration, offline queue, real WebAuthn/OTP UI, custom-domain routing, and all `17` app UIs.
 - **Standalone conformance runner:** *Baseline shipped (`v0.3.22`).* `npm run test:conformance` (`scripts/conformance.mjs`) verifies 6 protocol invariants + optional `--url <origin>` live probe; expand with fuzz/property tests as M5 lands.
-- **Milestone 5 (Not Started):** Disposable `ProjectionIndexer` (`cell_idx_entities`, `cell_idx_fts`), typed Parquet/Arrow/NDJSON exporters, downloadable read-only SQLite snapshots, Disposable Network `AppView` firehose aggregator, cursor-resumable signed CDC stream (`GET /api/cells/:id/events/stream?afterSeq=...`), JSON-LD `@context` exports, Stigmergic AI reactor subscriptions (`maxAgentHops`), dynamic WASM app runtime, and Go/Rust standalone verifier CLI.
+- **Milestone 5 Foundation (*Started `v0.3.23`*):**
+  - **Done (`v0.3.23`):** Pure `ProjectionIndexer` port + `extractIndexDocuments` + `buildJsonLdExport` (`src/kernel/indexer.ts`), disposable `SqliteProjectionIndexer` (`cell_idx_entities`, `cell_idx_fts` FTS5 w/ LIKE fallback in `src/runtime/sqlite-indexer.ts`), and cursor-resumable SSE/NDJSON CDC stream (`GET /api/cells/:id/events/stream?afterSeq=...` across CF Workers & StandaloneHost via `formatCdcStreamResponse`).
+  - **Open:** Parquet/Arrow/NDJSON exporters, downloadable read-only SQLite snapshots, Disposable Network `AppView` firehose aggregator, HTTP `?format=jsonld` content negotiation route, Stigmergic AI reactor subscriptions (`maxAgentHops`), dynamic WASM app runtime, and Go/Rust standalone verifier CLI.
 
 

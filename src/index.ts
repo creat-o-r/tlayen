@@ -19,6 +19,7 @@ import { parseFederationConfigFromEnv } from "./runtime/federation";
 import { handleSurfaceRequest } from "./runtime/surface-router";
 import { hasDataRestrictionOnLens } from "./kernel/lens";
 import type { CellProjection, CompiledCellSchema } from "./kernel/ir";
+import { formatCdcStreamResponse } from "./runtime/cell-coordinator";
 import { APP_STORAGE_LIMITS, parseHttpByteRange } from "./runtime/app-storage";
 
 export { SovereignCellDO, normalizeCellId };
@@ -696,7 +697,7 @@ async function handleWorkerFetch(request: Request, env: Env): Promise<Response> 
       }
 
       // Cell REST endpoints: /api/cells/:cellId/:action
-      const cellMatch = /^\/api\/cells\/([^/]+)\/(state|intents|dry-run|mcp|seed|demo-suite|family-suite|replay|events|export|import|archive|auth|tokens|access|access-log|invites\/redeem|envelopes|grants|sessions)$/.exec(pathname);
+      const cellMatch = /^\/api\/cells\/([^/]+)\/(state|intents|dry-run|mcp|seed|demo-suite|family-suite|replay|events\/stream|events|export|import|archive|auth|tokens|access|access-log|invites\/redeem|envelopes|grants|sessions)$/.exec(pathname);
       if (cellMatch) {
         const cellId = normalizeCellId(decodeURIComponent(cellMatch[1]));
         if (!cellId) {
@@ -1104,6 +1105,34 @@ async function handleWorkerFetch(request: Request, env: Env): Promise<Response> 
             auth.lens ? JSON.stringify(auth.lens) : undefined,
           );
           return rawJsonResponse(eventsJson);
+        }
+
+        if (action === "events/stream" && request.method === "GET") {
+          const auth = await stub.authorize(cellId, "read", rawToken);
+          if (!auth.ok) {
+            return jsonResponse(
+              { ok: false, error: auth.error, ...(auth.pendingApproval ? { pendingApproval: true } : {}) },
+              auth.status ?? 401,
+            );
+          }
+          const afterSeqRaw = url.searchParams.get("afterSeq") ?? request.headers.get("Last-Event-ID");
+          const limitRaw = url.searchParams.get("limit");
+          const format =
+            url.searchParams.get("format") === "ndjson" ||
+            (request.headers.get("Accept") || "").includes("application/x-ndjson")
+              ? "ndjson"
+              : "sse";
+          const opts = {
+            ...(afterSeqRaw !== null && afterSeqRaw !== "" ? { afterSeq: Number(afterSeqRaw) } : {}),
+            ...(limitRaw !== null && limitRaw !== "" ? { limit: Number(limitRaw) } : {}),
+          };
+          const eventsJson = await stub.getEvents(
+            cellId,
+            JSON.stringify(opts),
+            auth.lens ? JSON.stringify(auth.lens) : undefined,
+          );
+          const page = JSON.parse(eventsJson) as Parameters<typeof formatCdcStreamResponse>[0];
+          return formatCdcStreamResponse(page, { format });
         }
 
         if (action === "export" && request.method === "GET") {

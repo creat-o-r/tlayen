@@ -14,6 +14,7 @@
 
 import {
   buildCellEventsPage,
+  formatCdcStreamResponse,
   buildCellStateSnapshot,
   resolveTrustedIssuerPubKeys,
 } from "./cell-coordinator";
@@ -1699,7 +1700,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
 
     // Cell REST API: /api/cells/:cellId/:action
     const cellMatch =
-      /^\/api\/cells\/([^/]+)\/(state|intents|dry-run|events|export|import|archive|auth|tokens|access|access-log|sessions|grants|envelopes|mcp|replay|seed|demo-suite|family-suite|pack)$/.exec(
+      /^\/api\/cells\/([^/]+)\/(state|intents|dry-run|events\/stream|events|export|import|archive|auth|tokens|access|access-log|sessions|grants|envelopes|mcp|replay|seed|demo-suite|family-suite|pack)$/.exec(
         pathname,
       );
     if (cellMatch) {
@@ -2024,6 +2025,29 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
               : null,
           }),
         );
+      }
+
+      if (action === "events/stream" && request.method === "GET") {
+        const auth = await authorizeCell(cell, "read", request.headers, url);
+        if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+        const afterSeqRaw = url.searchParams.get("afterSeq") ?? request.headers.get("Last-Event-ID");
+        const afterSeq = afterSeqRaw !== null && afterSeqRaw !== "" ? Number(afterSeqRaw) : undefined;
+        const limit = url.searchParams.has("limit") ? Number(url.searchParams.get("limit")) : 100;
+        const format =
+          url.searchParams.get("format") === "ndjson" ||
+          (request.headers.get("Accept") || "").includes("application/x-ndjson")
+            ? "ndjson"
+            : "sse";
+        const page = buildCellEventsPage({
+          cellId: cell.id,
+          engine,
+          store: cell.store,
+          opts: { afterSeq, limit },
+          lensAuth: auth.lens
+            ? { lens: auth.lens, scopes: auth.scopes, allowedIntents: auth.allowedIntents }
+            : null,
+        });
+        return formatCdcStreamResponse(page, { format });
       }
 
       if (action === "export" && request.method === "GET") {

@@ -11,7 +11,6 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { build } from "esbuild";
 import { WebSocketServer } from "ws";
 import { NodeSqliteFactLogStore, deleteSqliteDatabaseFiles } from "./node-sqlite-store.mjs";
 
@@ -38,6 +37,11 @@ let cachedHostBundlePromise = null;
 function loadSharedHostBundle() {
   if (!cachedHostBundlePromise) {
     cachedHostBundlePromise = (async () => {
+      const prebuiltPath = path.join(ROOT, "dist", "standalone-host.mjs");
+      if (fs.existsSync(prebuiltPath)) {
+        return import(prebuiltPath);
+      }
+      const { build } = await import("esbuild");
       const entrySource = `
         export { createStandaloneHost } from "./src/runtime/standalone-host.ts";
         export { normalizeCellId } from "./src/runtime/routing.ts";

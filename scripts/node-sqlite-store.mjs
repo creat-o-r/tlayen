@@ -11,7 +11,6 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
-import { build } from "esbuild";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -59,6 +58,12 @@ export function deleteSqliteDatabaseFiles(dbPath) {
 }
 
 async function loadCanonicalSqliteStoreClass() {
+  const prebuiltPath = path.join(ROOT, "dist", "sqlite-store.mjs");
+  if (fs.existsSync(prebuiltPath)) {
+    const mod = await import(prebuiltPath);
+    return mod.SqliteFactLogStore;
+  }
+  const { build } = await import("esbuild");
   const res = await build({
     entryPoints: [path.join(ROOT, "src", "runtime", "sqlite-store.ts")],
     bundle: true,

@@ -1,17 +1,35 @@
-FROM node:22-slim
+# ---- Stage 1: Bundle standalone Node 22 host (drops wrangler/vitest/typescript/esbuild from final image) ----
+FROM node:22-slim AS builder
+WORKDIR /build
 
-WORKDIR /app
-
-# Install locked dependencies (esbuild + ws are currently transitive deps used by dev-local.mjs at startup)
 COPY package.json package-lock.json ./
-RUN npm ci && npm cache clean --force
+RUN npm ci
 
-# Copy only runtime source, static assets, and standalone Node host scripts
 COPY src ./src
-COPY public ./public
 COPY scripts/dev-local.mjs scripts/node-sqlite-store.mjs ./scripts/
 
-# Persistent SQLite volume owned by non-root `node` user
+RUN node -e "import('esbuild').then(async ({ build }) => { \
+  await build({ \
+    stdin: { contents: 'export { createStandaloneHost } from \"./src/runtime/standalone-host.ts\"; export { normalizeCellId } from \"./src/runtime/routing.ts\";', resolveDir: '/build', loader: 'ts' }, \
+    bundle: true, format: 'esm', platform: 'node', target: 'node22', outfile: '/build/dist/standalone-host.mjs' \
+  }); \
+  await build({ \
+    entryPoints: ['/build/src/runtime/sqlite-store.ts'], \
+    bundle: true, format: 'esm', platform: 'node', target: 'node22', outfile: '/build/dist/sqlite-store.mjs' \
+  }); \
+})"
+
+# ---- Stage 2: Minimal runtime image with full HTTP + WebSocket parity ----
+FROM node:22-slim
+WORKDIR /app
+
+COPY --from=builder /build/dist/standalone-host.mjs ./dist/standalone-host.mjs
+COPY --from=builder /build/dist/sqlite-store.mjs ./dist/sqlite-store.mjs
+COPY --from=builder /build/node_modules/ws ./node_modules/ws
+COPY public ./public
+COPY scripts/dev-local.mjs scripts/node-sqlite-store.mjs ./scripts/
+COPY package.json ./package.json
+
 RUN mkdir -p /data && chown -R node:node /data /app
 VOLUME ["/data"]
 

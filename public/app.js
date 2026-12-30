@@ -5318,6 +5318,9 @@ window.SovereignCellUI = {
   listSiteArticleSources: () => Array.from(siteArticleSourceRegistry.values()),
   listSiteActionDefaults: () => Array.from(siteActionDefaultRegistry.values()),
   loadOlderEvents,
+  syncLocalReplica,
+  enqueueOfflineIntent,
+  getLocalReplicaStatus,
   isCustomDomainMode: () => document.documentElement?.dataset?.customDomain === "1",
   parseBrowserSurfaceRoute: (pathname = location.pathname) => parseSurfacePathSync(pathname),
   formatSurfacePath: (cellId = state.cellId, slug = "") => {
@@ -7728,6 +7731,60 @@ async function loadOlderEvents(limit = 120) {
   } finally {
     state.eventsLoadingOlder = false;
   }
+}
+
+let _replicaWorker = null;
+let _replicaReqSeq = 0;
+const _replicaPending = new Map();
+
+function ensureReplicaWorker() {
+  if (_replicaWorker) return _replicaWorker;
+  if (typeof Worker !== "function") return null;
+  try {
+    const worker = new Worker("/core/replica-worker.js", { type: "module" });
+    worker.onmessage = (event) => {
+      const msg = event.data || {};
+      const entry = _replicaPending.get(msg.reqId);
+      if (!entry) return;
+      _replicaPending.delete(msg.reqId);
+      entry.resolve(msg);
+    };
+    worker.onerror = (err) => {
+      for (const entry of _replicaPending.values()) {
+        entry.resolve({ ok: false, error: err?.message || "Replica worker error." });
+      }
+      _replicaPending.clear();
+    };
+    _replicaWorker = worker;
+    return worker;
+  } catch {
+    return null;
+  }
+}
+
+function sendReplicaCommand(type, extra = {}) {
+  const worker = ensureReplicaWorker();
+  if (!worker) return Promise.resolve({ ok: false, error: "Web Workers unavailable." });
+  const reqId = ++_replicaReqSeq;
+  return new Promise((resolve) => {
+    _replicaPending.set(reqId, { resolve });
+    worker.postMessage({ reqId, type, cellId: state.cellId, ...extra });
+  });
+}
+
+async function syncLocalReplica(origin = location.origin) {
+  return sendReplicaCommand("replica:sync", {
+    origin,
+    ...(state.token ? { token: state.token } : {}),
+  });
+}
+
+async function enqueueOfflineIntent(item) {
+  return sendReplicaCommand("replica:enqueue-offline", { item });
+}
+
+async function getLocalReplicaStatus() {
+  return sendReplicaCommand("replica:status");
 }
 
 async function fetchInitialFallback() {

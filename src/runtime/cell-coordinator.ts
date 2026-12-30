@@ -278,3 +278,65 @@ export function filterCellEnvelopesByLens(input: {
   });
 }
 
+/**
+ * Formats a ScopeLens-redacted `buildCellEventsPage()` result as either
+ * Server-Sent Events (`text/event-stream`) or NDJSON (`application/x-ndjson`)
+ * for cursor-resumable CDC consumers and disposable `AppView` indexers.
+ */
+export function formatCdcStreamResponse(
+  page: ReturnType<typeof buildCellEventsPage>,
+  opts: { format?: string; corsHeaders?: Record<string, string> } = {},
+): Response {
+  const format = opts.format === "ndjson" ? "ndjson" : "sse";
+  const lastEvent = page.events.length > 0 ? page.events[page.events.length - 1] : null;
+  const cursorHeaders: Record<string, string> = {
+    "Cache-Control": "no-store",
+    "X-SC-Cell-Id": page.cellId,
+    "X-SC-Has-More": page.hasMore ? "1" : "0",
+    "X-SC-Next-After-Seq": page.nextAfterSeq !== null ? String(page.nextAfterSeq) : "",
+    "X-SC-Head-Hash": lastEvent?.hash ?? "",
+    ...(opts.corsHeaders ?? {}),
+  };
+
+  if (format === "ndjson") {
+    const lines = page.events.map((ev) => JSON.stringify(ev));
+    lines.push(
+      JSON.stringify({
+        type: "cursor",
+        cellId: page.cellId,
+        hasMore: page.hasMore,
+        nextAfterSeq: page.nextAfterSeq,
+        totalCount: page.totalCount,
+        headHash: lastEvent?.hash ?? null,
+      }),
+    );
+    return new Response(`${lines.join("\n")}\n`, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/x-ndjson; charset=utf-8",
+        ...cursorHeaders,
+      },
+    });
+  }
+
+  const frames = page.events.map(
+    (ev) => `id: ${ev.seq}\nevent: cell.event\ndata: ${JSON.stringify(ev)}\n\n`,
+  );
+  frames.push(
+    `event: cell.cursor\ndata: ${JSON.stringify({
+      cellId: page.cellId,
+      hasMore: page.hasMore,
+      nextAfterSeq: page.nextAfterSeq,
+      totalCount: page.totalCount,
+      headHash: lastEvent?.hash ?? null,
+    })}\n\n`,
+  );
+  return new Response(frames.join(""), {
+    status: 200,
+    headers: {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      ...cursorHeaders,
+    },
+  });
+}
+
