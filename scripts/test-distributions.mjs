@@ -137,8 +137,49 @@ function startWranglerHost(port, persistDir) {
   };
 }
 
-async function runHostDistributionSuite({ label, baseUrl, isCloudflare, kernel }) {
-  const prefix = isCloudflare ? "cf" : "nd";
+function startBunHost(port, dataDir) {
+  const logs = [];
+  const child = spawn("bun", ["run", path.join(ROOT, "scripts", "dev-bun.ts")], {
+    cwd: ROOT,
+    detached: true,
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, PORT: String(port), TLAYEN_DATA_DIR: dataDir },
+  });
+  child.stdout.on("data", (d) => logs.push(String(d)));
+  child.stderr.on("data", (d) => logs.push(String(d)));
+  const killGroup = (sig) => {
+    try {
+      if (child.pid) process.kill(-child.pid, sig);
+    } catch {
+      try {
+        child.kill(sig);
+      } catch {
+        // ignore
+      }
+    }
+  };
+  return {
+    child,
+    logs,
+    async stop() {
+      if (child.exitCode === null) {
+        killGroup("SIGTERM");
+        await new Promise((resolve) => {
+          const timer = setTimeout(() => {
+            killGroup("SIGKILL");
+            resolve();
+          }, 2500);
+          child.once("exit", () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
+    },
+  };
+}
+
+async function runHostDistributionSuite({ label, prefix, baseUrl, supportsFullSsr, kernel }) {
   const passed = [];
   const step = async (name, fn) => {
     const t0 = Date.now();
@@ -288,11 +329,11 @@ async function runHostDistributionSuite({ label, baseUrl, isCloudflare, kernel }
     assert.equal(htmlRes.status, 200, `GET /s/${cellId} returned ${htmlRes.status}`);
     const html = await htmlRes.text();
     assert.ok(html.includes("<html") || html.includes("<!doctype html"), "Expected HTML document from /s/:cellId");
-    if (isCloudflare) {
-      // Cloudflare Worker SSR injects semantic title + prehydrated state + sitemap & feed
+    if (supportsFullSsr) {
+      // Full SSR injects semantic title + prehydrated state + sitemap & feed
       assert.ok(
         html.includes("Sovereign Distribution Portal") || html.includes("sc-initial-state"),
-        "Cloudflare SSR /s/:cellId should embed page title or prehydrated state",
+        `${label} SSR /s/:cellId should embed page title or prehydrated state`,
       );
       const sitemapRes = await fetch(`${baseUrl}/s/${cellId}/sitemap.xml`);
       assert.equal(sitemapRes.status, 200, `sitemap.xml failed: ${sitemapRes.status}`);
@@ -691,35 +732,69 @@ async function runHostDistributionSuite({ label, baseUrl, isCloudflare, kernel }
 }
 
 async function main() {
-  console.log("🚀 Starting Dual-Host Live Distribution Matrix E2E Suite...\n");
+  console.log("🚀 Starting 3-Host Live Distribution Matrix E2E Suite (Cloudflare DO + Node 22 + Bun 1.2)...\n");
   const kernel = await loadKernelHelpers();
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "tlayen-dist-e2e-"));
   const cfPersistDir = path.join(tmpRoot, "wrangler-state");
   const nodeDataDir = path.join(tmpRoot, "node-sqlite-data");
+  const bunDataDir = path.join(tmpRoot, "bun-sqlite-data");
 
   const CF_PORT = await getFreePort();
   const NODE_PORT = await getFreePort();
+  const BUN_PORT = await getFreePort();
   const cfUrl = `http://127.0.0.1:${CF_PORT}`;
   const nodeUrl = `http://127.0.0.1:${NODE_PORT}`;
+  const bunUrl = `http://127.0.0.1:${BUN_PORT}`;
 
   const wranglerProc = startWranglerHost(CF_PORT, cfPersistDir);
+  let bunProc = startBunHost(BUN_PORT, bunDataDir);
   let nodeServer = null;
 
   try {
-    console.log(`⏳ Booting Cloudflare Workers + SQLite Durable Objects (${cfUrl}) and Node 22 + node:sqlite (${nodeUrl})...`);
+    console.log(
+      `⏳ Booting 3 sovereign hosts:\n` +
+        `   • Host A (Cloudflare workerd / V8 + DO SQLite): ${cfUrl}\n` +
+        `   • Host B (Node 22 / V8 + node:sqlite):          ${nodeUrl}\n` +
+        `   • Host C (Bun 1.2 / JSC + bun:sqlite):          ${bunUrl}`,
+    );
     nodeServer = await createLocalDevServer({ port: NODE_PORT, host: "127.0.0.1", dataDir: nodeDataDir });
-    await Promise.all([waitForServer(cfUrl, 25000), waitForServer(nodeUrl, 10000)]);
-    console.log("✅ Both sovereign hosts are live!\n");
+    await Promise.all([
+      waitForServer(cfUrl, 25000),
+      waitForServer(nodeUrl, 10000),
+      waitForServer(bunUrl, 15000),
+    ]);
+    console.log("✅ All 3 sovereign hosts are live!\n");
 
-    console.log("━━━ Host A: Cloudflare Workers + SQLite Durable Objects (workerd) ━━━");
-    await runHostDistributionSuite({ label: "Cloudflare DO", baseUrl: cfUrl, isCloudflare: true, kernel });
+    console.log("━━━ Host A: Cloudflare Workers + SQLite Durable Objects (workerd / V8) ━━━");
+    await runHostDistributionSuite({
+      label: "Cloudflare DO",
+      prefix: "cf",
+      baseUrl: cfUrl,
+      supportsFullSsr: true,
+      kernel,
+    });
 
-    console.log("\n━━━ Host B: Standalone Node 22 + Persistent node:sqlite ━━━");
-    await runHostDistributionSuite({ label: "Node SQLite", baseUrl: nodeUrl, isCloudflare: false, kernel });
+    console.log("\n━━━ Host B: Standalone Node 22 + Persistent node:sqlite (V8) ━━━");
+    await runHostDistributionSuite({
+      label: "Node SQLite",
+      prefix: "nd",
+      baseUrl: nodeUrl,
+      supportsFullSsr: false,
+      kernel,
+    });
 
-    console.log("\n━━━ Cross-Host Sovereign Portability (Cloudflare DO ↔ Node SQLite) ━━━");
+    console.log("\n━━━ Host C: Standalone Bun 1.2 + Persistent bun:sqlite (JavaScriptCore) ━━━");
+    await runHostDistributionSuite({
+      label: "Bun SQLite",
+      prefix: "bn",
+      baseUrl: bunUrl,
+      supportsFullSsr: true,
+      kernel,
+    });
+
+    console.log("\n━━━ 3-Way Sovereign Portability Ring (Cloudflare DO → Node SQLite → Bun SQLite → Cloudflare DO) ━━━");
     const migCell = "sovereign-portable";
-    // Create state on Cloudflare DO
+    // 1. Born on Cloudflare DO
     await apiJson(cfUrl, `/api/cells/${migCell}/intents`, {
       method: "POST",
       body: {
@@ -739,32 +814,28 @@ async function main() {
     });
     assert.equal(cfNote.status, 201);
 
-    // Export from Cloudflare DO
     const cfExport = await apiJson(cfUrl, `/api/cells/${migCell}/export`);
     assert.equal(cfExport.status, 200);
     assert.equal(cfExport.json.chainValid, true);
     const cfBundle = cfExport.json;
 
-    // Tampered copy MUST be rejected by Node host
+    // 2. Tampered bundle MUST be rejected by both Node and Bun hosts
     const tampered = structuredClone(cfBundle);
     tampered.events[tampered.events.length - 1].payload.content = "EVIL TAMPER";
-    const badImport = await apiJson(nodeUrl, `/api/cells/${migCell}/import`, {
-      method: "POST",
-      body: tampered,
-    });
-    assert.equal(badImport.status, 400, `Tampered import must fail with 400, got ${badImport.status}`);
+    const [badNode, badBun] = await Promise.all([
+      apiJson(nodeUrl, `/api/cells/${migCell}/import`, { method: "POST", body: tampered }),
+      apiJson(bunUrl, `/api/cells/${migCell}/import`, { method: "POST", body: tampered }),
+    ]);
+    assert.equal(badNode.status, 400, `Node must reject tampered import, got ${badNode.status}`);
+    assert.equal(badBun.status, 400, `Bun must reject tampered import, got ${badBun.status}`);
 
-    // Valid bundle imports cleanly from Cloudflare DO -> Node SQLite
-    const cfToNode = await apiJson(nodeUrl, `/api/cells/${migCell}/import`, {
-      method: "POST",
-      body: cfBundle,
-    });
+    // 3. Cloudflare DO → Node SQLite verified import + append event
+    const cfToNode = await apiJson(nodeUrl, `/api/cells/${migCell}/import`, { method: "POST", body: cfBundle });
     assert.equal(cfToNode.status, 200, `Cloudflare -> Node import failed: ${cfToNode.text}`);
     assert.equal(cfToNode.json.importedCount, cfBundle.eventCount);
     assert.equal(cfToNode.json.headHash, cfBundle.headHash);
     console.log(`  ✓ Cloudflare DO → Node SQLite verified import (${cfBundle.eventCount} events, headHash parity)`);
 
-    // Write a new event on Node SQLite, export, and fast-forward back into Cloudflare DO!
     const ndNote = await apiJson(nodeUrl, `/api/cells/${migCell}/intents`, {
       method: "POST",
       body: {
@@ -776,41 +847,80 @@ async function main() {
     });
     assert.equal(ndNote.status, 201);
 
+    // 4. Node SQLite → Bun SQLite (JavaScriptCore!) verified import + append event
     const nodeExport = await apiJson(nodeUrl, `/api/cells/${migCell}/export`);
     assert.equal(nodeExport.status, 200);
-    const nodeToCf = await apiJson(cfUrl, `/api/cells/${migCell}/import`, {
+    const nodeToBun = await apiJson(bunUrl, `/api/cells/${migCell}/import`, {
       method: "POST",
       body: nodeExport.json,
     });
-    assert.equal(nodeToCf.status, 200, `Node -> Cloudflare fast-forward import failed: ${nodeToCf.text}`);
-    assert.equal(nodeToCf.json.importedCount, 1);
-    assert.equal(nodeToCf.json.skippedCount, cfBundle.eventCount);
-    assert.equal(nodeToCf.json.headHash, nodeExport.json.headHash);
-    console.log(`  ✓ Node SQLite → Cloudflare DO fast-forward import (+1 event, skipped ${cfBundle.eventCount}, identical headHash)`);
+    assert.equal(nodeToBun.status, 200, `Node -> Bun import failed: ${nodeToBun.text}`);
+    assert.equal(nodeToBun.json.importedCount, nodeExport.json.eventCount);
+    assert.equal(nodeToBun.json.headHash, nodeExport.json.headHash);
+    console.log(`  ✓ Node SQLite → Bun SQLite (JSC) verified import (${nodeExport.json.eventCount} events, headHash parity)`);
 
-    // Verify Node SQLite disk persistence across full server restart
+    const bunNote = await apiJson(bunUrl, `/api/cells/${migCell}/intents`, {
+      method: "POST",
+      body: {
+        intentId: "collab.createNote",
+        effectiveDate: "2026-08-03",
+        payload: { alias: "#grown-on-bun", tag: "guide", content: "Appended on standalone Bun 1.2 bun:sqlite" },
+        actor: { id: "u-1", alias: "@steward", role: "owner" },
+      },
+    });
+    assert.equal(bunNote.status, 201);
+
+    // 5. Bun SQLite → Cloudflare DO fast-forward import (+2 events across JSC -> V8!)
+    const bunExport = await apiJson(bunUrl, `/api/cells/${migCell}/export`);
+    assert.equal(bunExport.status, 200);
+    const bunToCf = await apiJson(cfUrl, `/api/cells/${migCell}/import`, {
+      method: "POST",
+      body: bunExport.json,
+    });
+    assert.equal(bunToCf.status, 200, `Bun -> Cloudflare fast-forward import failed: ${bunToCf.text}`);
+    assert.equal(bunToCf.json.importedCount, 2);
+    assert.equal(bunToCf.json.skippedCount, cfBundle.eventCount);
+    assert.equal(bunToCf.json.headHash, bunExport.json.headHash);
+    console.log(
+      `  ✓ Bun SQLite → Cloudflare DO fast-forward import (+2 events, skipped ${cfBundle.eventCount}, identical headHash across V8 & JSC)`,
+    );
+
+    // 6. Verify disk persistence across full restarts on BOTH Node SQLite and Bun SQLite
     await nodeServer.close();
     nodeServer = await createLocalDevServer({ port: NODE_PORT, host: "127.0.0.1", dataDir: nodeDataDir });
     await waitForServer(nodeUrl, 10000);
-    const afterRestart = await apiJson(nodeUrl, `/api/cells/${migCell}/state`);
-    assert.equal(afterRestart.status, 200);
-    assert.equal(afterRestart.json.chain.valid, true);
-    assert.equal(afterRestart.json.chain.headHash, nodeExport.json.headHash);
-    assert.equal(Object.keys(afterRestart.json.projection.entities["collab.note"] ?? {}).length, 2);
+    const nodeAfterRestart = await apiJson(nodeUrl, `/api/cells/${migCell}/state`);
+    assert.equal(nodeAfterRestart.status, 200);
+    assert.equal(nodeAfterRestart.json.chain.valid, true);
+    assert.equal(nodeAfterRestart.json.chain.headHash, nodeExport.json.headHash);
+    assert.equal(Object.keys(nodeAfterRestart.json.projection.entities["collab.note"] ?? {}).length, 2);
     console.log("  ✓ Node SQLite restart durability verified (identical headHash & 2 notes persisted on disk)");
 
-    console.log("\n🎉 ALL DUAL-HOST DISTRIBUTION MATRIX TESTS PASSED (Cloudflare DO + Node SQLite)!");
+    await bunProc.stop();
+    bunProc = startBunHost(BUN_PORT, bunDataDir);
+    await waitForServer(bunUrl, 15000);
+    const bunAfterRestart = await apiJson(bunUrl, `/api/cells/${migCell}/state`);
+    assert.equal(bunAfterRestart.status, 200);
+    assert.equal(bunAfterRestart.json.chain.valid, true);
+    assert.equal(bunAfterRestart.json.chain.headHash, bunExport.json.headHash);
+    assert.equal(Object.keys(bunAfterRestart.json.projection.entities["collab.note"] ?? {}).length, 3);
+    console.log("  ✓ Bun SQLite restart durability verified (identical headHash & 3 notes persisted on disk)");
+
+    console.log("\n🎉 ALL 3-HOST DISTRIBUTION MATRIX TESTS PASSED (Cloudflare DO + Node 22 + Bun 1.2)!");
   } catch (err) {
     console.error("\n❌ Distribution Matrix E2E failed:", err);
     if (wranglerProc.logs.length > 0) {
-      console.error("\n--- Wrangler stderr/stdout tail ---\n" + wranglerProc.logs.join("").slice(-2000));
+      console.error("\n--- Wrangler stderr/stdout tail ---\n" + wranglerProc.logs.join("").slice(-1500));
+    }
+    if (bunProc.logs.length > 0) {
+      console.error("\n--- Bun stderr/stdout tail ---\n" + bunProc.logs.join("").slice(-1500));
     }
     process.exitCode = 1;
   } finally {
     if (nodeServer) {
       await nodeServer.close();
     }
-    await wranglerProc.stop();
+    await Promise.all([wranglerProc.stop(), bunProc.stop()]);
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 }

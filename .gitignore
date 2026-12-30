@@ -11,3 +11,4 @@ coverage/
 Thumbs.db
 *.bundle
 .tlayen-data/
+.tlayen-data-bun/
