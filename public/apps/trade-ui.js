@@ -1,8 +1,10 @@
 // Trade & Mutual Credit — All-At-Once Polymorphic Orderbook & Bilateral Clearing Desk
 // Zero hidden tabs: 1-click exchange acceptance & settlement, Ask ⇄ Bid orderbook, and live clearing meters.
 
+/** @type {any} */
+let _scopedUi = null;
 function getUI() {
-  return window.SovereignCellUI;
+  return _scopedUi;
 }
 
 const TRADE_CSS = `
@@ -888,7 +890,11 @@ export function registerTradeUI() {
   });
 }
 
-export function mountUi(scope) {
-  if (scope?.signal?.aborted) return;
+export function mountUi(scope, scopedUi) {
+  if (scope?.signal?.aborted || !scopedUi) return;
+  _scopedUi = scopedUi;
+  scope?.trackDisposer?.(() => {
+    if (_scopedUi === scopedUi) _scopedUi = null;
+  });
   registerTradeUI(scope);
 }

@@ -1,8 +1,10 @@
 // Friends & Acquaintances — Projects Page, Live Chats & DMs Space, 1-Click Invites, Crew Circles, Gear & Tabs
 // Zero-modal 1-click project launch, 1-click friend/acquaintance DM, and 1-click invite link generation.
 
+/** @type {any} */
+let _scopedUi = null;
 function getUI() {
-  return window.SovereignCellUI;
+  return _scopedUi;
 }
 
 const FRIENDS_CSS = `
@@ -1488,7 +1490,11 @@ export function registerFriendsUI() {
   });
 }
 
-export function mountUi(scope) {
-  if (scope?.signal?.aborted) return;
+export function mountUi(scope, scopedUi) {
+  if (scope?.signal?.aborted || !scopedUi) return;
+  _scopedUi = scopedUi;
+  scope?.trackDisposer?.(() => {
+    if (_scopedUi === scopedUi) _scopedUi = null;
+  });
   registerFriendsUI(scope);
 }

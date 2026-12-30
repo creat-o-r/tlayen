@@ -557,8 +557,10 @@ sc-activity-strip[mode="strip"] {
 }
 `;
 
+/** @type {any} */
+let _scopedUi = null;
 function getUI() {
-  return window.SovereignCellUI;
+  return _scopedUi;
 }
 
 function getAllActivities(state) {
@@ -2925,7 +2927,11 @@ export function registerActivityUI() {
   });
 }
 
-export function mountUi(scope) {
-  if (scope?.signal?.aborted) return;
+export function mountUi(scope, scopedUi) {
+  if (scope?.signal?.aborted || !scopedUi) return;
+  _scopedUi = scopedUi;
+  scope?.trackDisposer?.(() => {
+    if (_scopedUi === scopedUi) _scopedUi = null;
+  });
   registerActivityUI(scope);
 }

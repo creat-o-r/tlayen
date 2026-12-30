@@ -2,8 +2,10 @@
 // Projects existing Space entities, keystroke-live notes, deterministic registers, real Intents,
 // scoped `scgrant_` visitor links, Cross-Space Envelopes, registered `app-slot` views, and `<sc-sandbox-frame>` surfaces.
 
+/** @type {any} */
+let _scopedUi = null;
 function getUI() {
-  return window.SovereignCellUI;
+  return _scopedUi;
 }
 
 const SITE_CSS = `
@@ -2350,7 +2352,11 @@ function registerSiteUI() {
   });
 }
 
-export function mountUi(scope) {
-  if (scope?.signal?.aborted) return;
+export function mountUi(scope, scopedUi) {
+  if (scope?.signal?.aborted || !scopedUi) return;
+  _scopedUi = scopedUi;
+  scope?.trackDisposer?.(() => {
+    if (_scopedUi === scopedUi) _scopedUi = null;
+  });
   registerSiteUI(scope);
 }

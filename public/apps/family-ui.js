@@ -1,8 +1,10 @@
 // Family Circles — Concentric Kinship Orbit Map & Shared Care Hearth
 // Spatial circle rings, SVG trust arcs, 1-click peer vouching, and 1-click care contribution pills.
 
+/** @type {any} */
+let _scopedUi = null;
 function getUI() {
-  return window.SovereignCellUI;
+  return _scopedUi;
 }
 
 const FAMILY_CSS = `
@@ -1066,7 +1068,11 @@ export function registerFamilyUI() {
   });
 }
 
-export function mountUi(scope) {
-  if (scope?.signal?.aborted) return;
+export function mountUi(scope, scopedUi) {
+  if (scope?.signal?.aborted || !scopedUi) return;
+  _scopedUi = scopedUi;
+  scope?.trackDisposer?.(() => {
+    if (_scopedUi === scopedUi) _scopedUi = null;
+  });
   registerFamilyUI(scope);
 }

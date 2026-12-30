@@ -2,8 +2,10 @@
 // Left-rail shell matching Social, human-readable listing cards, context-aware actions,
 // and bespoke 2-step Post/Edit and Trade native <dialog> sheets immune to live WS re-renders.
 
+/** @type {any} */
+let _scopedUi = null;
 function getUI() {
-  return window.SovereignCellUI;
+  return _scopedUi;
 }
 
 const CATEGORIES = {
@@ -2641,7 +2643,11 @@ export function registerBarterUI() {
   });
 }
 
-export function mountUi(scope) {
-  if (scope?.signal?.aborted) return;
+export function mountUi(scope, scopedUi) {
+  if (scope?.signal?.aborted || !scopedUi) return;
+  _scopedUi = scopedUi;
+  scope?.trackDisposer?.(() => {
+    if (_scopedUi === scopedUi) _scopedUi = null;
+  });
   registerBarterUI(scope);
 }

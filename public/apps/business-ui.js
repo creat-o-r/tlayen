@@ -1,8 +1,10 @@
 // Business Apps (inventory + invoicing + business) — Tactile Ops Workbench, Split Cashflow Desk & Conveyor
 // Direct 1-click stock steppers, 1-click AR collection, inline billing, and 1-click order stage progression.
 
+/** @type {any} */
+let _scopedUi = null;
 function getUI() {
-  return window.SovereignCellUI;
+  return _scopedUi;
 }
 
 const BUSINESS_CSS = `
@@ -1750,7 +1752,11 @@ export function registerBusinessUI() {
   });
 }
 
-export function mountUi(scope) {
-  if (scope?.signal?.aborted) return;
+export function mountUi(scope, scopedUi) {
+  if (scope?.signal?.aborted || !scopedUi) return;
+  _scopedUi = scopedUi;
+  scope?.trackDisposer?.(() => {
+    if (_scopedUi === scopedUi) _scopedUi = null;
+  });
   registerBusinessUI(scope);
 }

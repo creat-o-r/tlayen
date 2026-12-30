@@ -2,8 +2,10 @@
 // Transforms the entire workspace into a social network: left rail + mobile tab bar, circle story rings,
 // inline post composer, inline comment replies, household profile timelines, gatherings, market & messages.
 
+/** @type {any} */
+let _scopedUi = null;
 function getUI() {
-  return window.SovereignCellUI;
+  return _scopedUi;
 }
 
 const SOCIAL_CSS = `
@@ -2023,7 +2025,11 @@ export function registerSocialUI() {
   });
 }
 
-export function mountUi(scope) {
-  if (scope?.signal?.aborted) return;
+export function mountUi(scope, scopedUi) {
+  if (scope?.signal?.aborted || !scopedUi) return;
+  _scopedUi = scopedUi;
+  scope?.trackDisposer?.(() => {
+    if (_scopedUi === scopedUi) _scopedUi = null;
+  });
   registerSocialUI(scope);
 }

@@ -2,8 +2,10 @@
 // multi-device @handle keys, 4-tier live sessions, and privacy-safe access activity log.
 // Manifest-driven Layer 7 ES module loaded dynamically from the installed app schema.
 
+/** @type {any} */
+let _scopedUi = null;
 function getUI() {
-  return window.SovereignCellUI;
+  return _scopedUi;
 }
 
 const DEVICES_CSS = `
@@ -1043,7 +1045,11 @@ function registerDevicesUI() {
   });
 }
 
-export function mountUi(scope) {
-  if (scope?.signal?.aborted) return;
+export function mountUi(scope, scopedUi) {
+  if (scope?.signal?.aborted || !scopedUi) return;
+  _scopedUi = scopedUi;
+  scope?.trackDisposer?.(() => {
+    if (_scopedUi === scopedUi) _scopedUi = null;
+  });
   registerDevicesUI(scope);
 }

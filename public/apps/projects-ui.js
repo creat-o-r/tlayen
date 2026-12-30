@@ -1,8 +1,10 @@
 // Projects & Deployments App — Release Cockpit, Responsive Deployment Log, Feature Matrix & Linked Release Notes
 // Manifest-driven ES module loaded dynamically from the installed app schema.
 
+/** @type {any} */
+let _scopedUi = null;
 function getUI() {
-  return window.SovereignCellUI;
+  return _scopedUi;
 }
 
 const PROJECTS_CSS = `
@@ -1563,7 +1565,7 @@ async function signRemoteIntentIfPossible(ui, destSlug, actorAlias, intentId, pa
 }
 
 async function dispatchRemoteSpaceIntent(destSlug, actorAlias, intentId, payload, effectiveDate) {
-  const ui = window.SovereignCellUI;
+  const ui = getUI();
   const alias = ui?.normalizeAlias ? ui.normalizeAlias(actorAlias || "@steward") : actorAlias || "@steward";
   const signed = ui ? await signRemoteIntentIfPossible(ui, destSlug, alias, intentId, payload, effectiveDate) : null;
   const eff = signed?.effectiveDate || effectiveDate;
@@ -5401,7 +5403,11 @@ function registerProjectsUI() {
   });
 }
 
-export function mountUi(scope) {
-  if (scope?.signal?.aborted) return;
+export function mountUi(scope, scopedUi) {
+  if (scope?.signal?.aborted || !scopedUi) return;
+  _scopedUi = scopedUi;
+  scope?.trackDisposer?.(() => {
+    if (_scopedUi === scopedUi) _scopedUi = null;
+  });
   registerProjectsUI(scope);
 }

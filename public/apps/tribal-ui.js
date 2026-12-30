@@ -1,8 +1,10 @@
 // Tribal Commons & Governance — Polycentric Council Floor & Visual Stewardship Vessels
 // 1-click Approve / Abstain / Block ballots, 1-click Quorum Ratify, and 1-click Commons Reservoir flows.
 
+/** @type {any} */
+let _scopedUi = null;
 function getUI() {
-  return window.SovereignCellUI;
+  return _scopedUi;
 }
 
 const TRIBAL_CSS = `
@@ -853,7 +855,11 @@ export function registerTribalUI() {
   });
 }
 
-export function mountUi(scope) {
-  if (scope?.signal?.aborted) return;
+export function mountUi(scope, scopedUi) {
+  if (scope?.signal?.aborted || !scopedUi) return;
+  _scopedUi = scopedUi;
+  scope?.trackDisposer?.(() => {
+    if (_scopedUi === scopedUi) _scopedUi = null;
+  });
   registerTribalUI(scope);
 }

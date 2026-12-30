@@ -2,8 +2,10 @@
 // Exact-copy UI of The Great Kiwi Permaculture Tour 2027 integrated seamlessly into #spatial-topbar
 // + embeddable `site` app-slots (`tour.website`, `tour.map`, `tour.rollout`).
 
+/** @type {any} */
+let _scopedUi = null;
 function getTourUI() {
-  return window.SovereignCellUI;
+  return _scopedUi;
 }
 
 const TOUR_FEATURES = [
@@ -3109,7 +3111,11 @@ function registerTourUI() {
   });
 }
 
-export function mountUi(scope) {
-  if (scope?.signal?.aborted) return;
+export function mountUi(scope, scopedUi) {
+  if (scope?.signal?.aborted || !scopedUi) return;
+  _scopedUi = scopedUi;
+  scope?.trackDisposer?.(() => {
+    if (_scopedUi === scopedUi) _scopedUi = null;
+  });
   registerTourUI(scope);
 }

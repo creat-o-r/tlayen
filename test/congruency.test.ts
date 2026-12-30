@@ -1020,11 +1020,15 @@ describe("Cross-Layer Congruency Guard", () => {
     const missingProviders = expectedProviders.filter((file) => !uiByApp.get(file)?.includes("registerInboxProvider"));
     expect(missingProviders).toEqual([]);
 
-    // 5. Mandatory scoped mountUi(scope) across ALL public/apps/*.js modules (zero unguarded top-level boot)
+    // 5. Mandatory scoped mountUi(scope, scopedUi) across ALL public/apps/*.js modules (zero global SovereignCellUI reads)
     const missingMountUi = appUiFiles
-      .filter((f) => !/\bexport\s+(?:async\s+)?function\s+mountUi\s*\(\s*scope\b/.test(f.code))
+      .filter((f) => !/\bexport\s+(?:async\s+)?function\s+mountUi\s*\(\s*scope\s*,\s*scopedUi\b/.test(f.code))
       .map((f) => f.name);
     expect(missingMountUi).toEqual([]);
+    const globalHostReaders = appUiFiles
+      .filter((f) => /\b(?:window|globalThis)\.SovereignCellUI\b/.test(f.code))
+      .map((f) => f.name);
+    expect(globalHostReaders).toEqual([]);
 
     // 6. Zero app-specific mail composer/timeline hardcoding in generic Layer-7 host or CSS
     expect(appJs).not.toContain("mail.dispatch");

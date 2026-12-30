@@ -3588,9 +3588,9 @@ export function mountStandaloneInsights(opts) {
   return { recorder, uxFeedback };
 }
 
-export function mountUi(scope) {
+export function mountUi(scope, scopedUi) {
   if (scope?.signal?.aborted) return;
-  if (typeof window !== "undefined" && window.SovereignCellUI) {
-    initHostInsights(window.SovereignCellUI, scope);
+  if (scopedUi) {
+    initHostInsights(scopedUi, scope);
   }
 }

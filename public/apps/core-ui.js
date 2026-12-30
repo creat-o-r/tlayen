@@ -1,8 +1,10 @@
 // Core Directory — Living Relationship Constellation & Cross-App Handle Graph
 // Composes every installed app's context onto @alias handles (Hearth, Crew, Clan, Open AR, Gear Out, Clearing, Tasks).
 
+/** @type {any} */
+let _scopedUi = null;
 function getUI() {
-  return window.SovereignCellUI;
+  return _scopedUi;
 }
 
 const CORE_PALETTE = ["#0284c7", "#0d9488", "#7c3aed", "#d97706", "#059669", "#e11d48", "#4f46e5"];
@@ -1617,7 +1619,11 @@ export function registerCoreDirectoryUI() {
   });
 }
 
-export function mountUi(scope) {
-  if (scope?.signal?.aborted) return;
+export function mountUi(scope, scopedUi) {
+  if (scope?.signal?.aborted || !scopedUi) return;
+  _scopedUi = scopedUi;
+  scope?.trackDisposer?.(() => {
+    if (_scopedUi === scopedUi) _scopedUi = null;
+  });
   registerCoreDirectoryUI(scope);
 }

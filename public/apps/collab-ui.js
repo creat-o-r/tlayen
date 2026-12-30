@@ -1,8 +1,10 @@
 // Shared Notes — Borderless Spatial Paper Studio & Live Canvas Scratchpad
 // Zero-modal instant document creation, real-time peer carets, and inline live record embeds.
 
+/** @type {any} */
+let _scopedUi = null;
 function getUI() {
-  return window.SovereignCellUI;
+  return _scopedUi;
 }
 
 const COLLAB_CSS = `
@@ -838,7 +840,11 @@ export function registerCollabUI() {
   });
 }
 
-export function mountUi(scope) {
-  if (scope?.signal?.aborted) return;
+export function mountUi(scope, scopedUi) {
+  if (scope?.signal?.aborted || !scopedUi) return;
+  _scopedUi = scopedUi;
+  scope?.trackDisposer?.(() => {
+    if (_scopedUi === scopedUi) _scopedUi = null;
+  });
   registerCollabUI(scope);
 }

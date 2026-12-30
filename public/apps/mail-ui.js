@@ -2,8 +2,9 @@
 // Registers item-anchored email discussion items, email composer channel, inbox provider,
 // and transport/template/route edit specs with zero mail-specific hardcoding in the host shell.
 
-export function mountUi(scope) {
-  const ui = window.SovereignCellUI;
+export function mountUi(scope, scopedUi) {
+  if (scope?.signal?.aborted) return;
+  const ui = scopedUi;
   if (!ui) return;
 
   const signal = scope?.signal;
