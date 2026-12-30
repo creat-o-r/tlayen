@@ -12,7 +12,11 @@
  * hooks, and strict security defaults (fail-closed `trustProxy` & `allowSandboxOtp`).
  */
 
-import { buildCellStateSnapshot, resolveTrustedIssuerPubKeys } from "./cell-coordinator";
+import {
+  buildCellEventsPage,
+  buildCellStateSnapshot,
+  resolveTrustedIssuerPubKeys,
+} from "./cell-coordinator";
 import {
   APP_PACKS,
   APP_REGISTRY,
@@ -1994,41 +1998,17 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
         const afterSeq = url.searchParams.has("afterSeq") ? Number(url.searchParams.get("afterSeq")) : undefined;
         const beforeSeq = url.searchParams.has("beforeSeq") ? Number(url.searchParams.get("beforeSeq")) : undefined;
         const limit = url.searchParams.has("limit") ? Number(url.searchParams.get("limit")) : 100;
-        const page = cell.store.getEventsPaginated
-          ? cell.store.getEventsPaginated({ afterSeq, beforeSeq, limit })
-          : (() => {
-              const all = cell.store.getAllEvents();
-              const filtered = all.filter(
-                (e) =>
-                  (afterSeq === undefined || e.seq > afterSeq) &&
-                  (beforeSeq === undefined || e.seq < beforeSeq),
-              );
-              const slice = filtered.slice(0, Math.max(1, Math.min(500, limit)));
-              return {
-                events: slice,
-                hasMore: filtered.length > slice.length,
-                nextAfterSeq: slice.length > 0 ? slice[slice.length - 1].seq : null,
-                totalCount: all.length,
-              };
-            })();
-        let events = page.events;
-        if (auth.lens && hasDataRestrictionOnLens(auth.lens)) {
-          const fullSchema = engine.schema;
-          const projected = projectCellThroughLens({
-            schema: fullSchema,
-            projection: engine.computeProjection(),
-            lens: auth.lens,
-            scopes: auth.scopes,
-            allowedIntents: auth.allowedIntents,
-          });
-          events = filterEventsThroughLens(page.events, {
-            fullSchema,
-            lensedSchema: projected.schema,
-            lensedProjection: projected.projection,
-            lens: auth.lens,
-          });
-        }
-        return jsonResponse({ ok: true, cellId: cell.id, ...page, events });
+        return jsonResponse(
+          buildCellEventsPage({
+            cellId: cell.id,
+            engine,
+            store: cell.store,
+            opts: { afterSeq, beforeSeq, limit },
+            lensAuth: auth.lens
+              ? { lens: auth.lens, scopes: auth.scopes, allowedIntents: auth.allowedIntents }
+              : null,
+          }),
+        );
       }
 
       if (action === "export" && request.method === "GET") {

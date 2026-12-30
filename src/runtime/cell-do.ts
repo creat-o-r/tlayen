@@ -4,7 +4,12 @@
  */
 
 import { DurableObject } from "cloudflare:workers";
-import { buildCellStateSnapshot, resolveTrustedIssuerPubKeys } from "./cell-coordinator";
+import {
+  buildCellEventsPage,
+  buildCellStateSnapshot,
+  filterCellEnvelopesByLens,
+  resolveTrustedIssuerPubKeys,
+} from "./cell-coordinator";
 import {
   APP_PACKS,
   APP_REGISTRY,
@@ -2549,33 +2554,15 @@ export class SovereignCellDO extends DurableObject<Env> {
       }
     }
 
-    const page = this.store.getEventsPaginated(opts);
-    if (!lens || !hasDataRestrictionOnLens(lens)) {
-      return JSON.stringify({
-        ok: true,
+    return JSON.stringify(
+      buildCellEventsPage({
         cellId: id,
-        ...page,
-      });
-    }
-
-    const engine = createCellEngine(id, this.store);
-    const fullSchema = engine.schema;
-    const fullProj = engine.computeProjection();
-    const lensed = projectCellThroughLens({ schema: fullSchema, projection: fullProj, lens });
-    const filteredEvents = filterEventsThroughLens(page.events, {
-      fullSchema,
-      lensedSchema: lensed.schema,
-      lensedProjection: lensed.projection,
-      lens,
-    });
-    return JSON.stringify({
-      ok: true,
-      cellId: id,
-      events: filteredEvents,
-      hasMore: page.hasMore,
-      nextAfterSeq: page.nextAfterSeq,
-      totalCount: page.totalCount,
-    });
+        engine: createCellEngine(id, this.store),
+        store: this.store,
+        opts,
+        lensAuth: lens ? { lens } : null,
+      }),
+    );
   }
 
   async importBundle(
@@ -2951,19 +2938,15 @@ export class SovereignCellDO extends DurableObject<Env> {
           allowedIntents?: string[];
         };
         if (parsed.lens) {
-          const engine = createCellEngine(id, this.store);
-          const lensed = projectCellThroughLens({
-            schema: engine.schema,
-            projection: engine.computeProjection(),
-            lens: parsed.lens,
-            scopes: parsed.scopes,
-            allowedIntents: parsed.allowedIntents,
-          });
-          envelopes = filterEnvelopesThroughLens(envelopes, {
+          envelopes = filterCellEnvelopesByLens({
             cellId: id,
-            lensedSchema: lensed.schema,
-            lensedProjection: lensed.projection,
-            lens: parsed.lens,
+            engine: createCellEngine(id, this.store),
+            envelopes,
+            lensAuth: {
+              lens: parsed.lens,
+              scopes: parsed.scopes,
+              allowedIntents: parsed.allowedIntents,
+            },
           });
         }
       } catch {

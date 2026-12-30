@@ -170,3 +170,111 @@ export async function buildCellStateSnapshot<TToken = unknown, TAlert = unknown>
     ...(input.includeActiveLensField && activeLens ? { activeLens } : {}),
   };
 }
+
+export interface CellEventsPageOptions {
+  afterSeq?: number;
+  beforeSeq?: number;
+  limit?: number;
+}
+
+export interface BuildCellEventsPageInput {
+  cellId: string;
+  engine: CellEngine;
+  store: Pick<FactLogStore, "getAllEvents"> & {
+    getEventsPaginated?: (opts?: CellEventsPageOptions) => {
+      events: StoredEvent[];
+      hasMore: boolean;
+      nextAfterSeq: number | null;
+      totalCount: number;
+    };
+  };
+  opts?: CellEventsPageOptions;
+  lensAuth?: CellLensAuthInput | null;
+}
+
+/**
+ * Shared paginated, ScopeLens-redacted event query used by both DO and standalone hosts.
+ */
+export function buildCellEventsPage(input: BuildCellEventsPageInput) {
+  const { cellId, engine, store, opts = {}, lensAuth } = input;
+  const afterSeq = opts.afterSeq;
+  const beforeSeq = opts.beforeSeq;
+  const limit = opts.limit ?? 100;
+
+  const page = store.getEventsPaginated
+    ? store.getEventsPaginated({ afterSeq, beforeSeq, limit })
+    : (() => {
+        const all = store.getAllEvents();
+        const filtered = all.filter(
+          (e) =>
+            (afterSeq === undefined || e.seq > afterSeq) &&
+            (beforeSeq === undefined || e.seq < beforeSeq),
+        );
+        const slice = filtered.slice(0, Math.max(1, Math.min(500, limit)));
+        return {
+          events: slice,
+          hasMore: filtered.length > slice.length,
+          nextAfterSeq: slice.length > 0 ? slice[slice.length - 1].seq : null,
+          totalCount: all.length,
+        };
+      })();
+
+  const lens = lensAuth?.lens;
+  if (!lens || !hasDataRestrictionOnLens(lens)) {
+    return {
+      ok: true as const,
+      cellId,
+      ...page,
+    };
+  }
+
+  const fullSchema = engine.schema;
+  const projected = projectCellThroughLens({
+    schema: fullSchema,
+    projection: engine.computeProjection(),
+    lens,
+    scopes: lensAuth?.scopes,
+    allowedIntents: lensAuth?.allowedIntents,
+  });
+  const events = filterEventsThroughLens(page.events, {
+    fullSchema,
+    lensedSchema: projected.schema,
+    lensedProjection: projected.projection,
+    lens,
+  });
+  return {
+    ok: true as const,
+    cellId,
+    events,
+    hasMore: page.hasMore,
+    nextAfterSeq: page.nextAfterSeq,
+    totalCount: page.totalCount,
+  };
+}
+
+/**
+ * Shared ScopeLens-aware cross-space envelope filter.
+ */
+export function filterCellEnvelopesByLens(input: {
+  cellId: string;
+  engine: CellEngine;
+  envelopes: StoredEnvelope[];
+  lensAuth?: CellLensAuthInput | null;
+}): StoredEnvelope[] {
+  const { cellId, engine, envelopes, lensAuth } = input;
+  if (!lensAuth?.lens) return envelopes;
+  const lensed = projectCellThroughLens({
+    schema: engine.schema,
+    projection: engine.computeProjection(),
+    lens: lensAuth.lens,
+    scopes: lensAuth.scopes,
+    allowedIntents: lensAuth.allowedIntents,
+  });
+  return filterEnvelopesThroughLens(envelopes, {
+    cellId,
+    lensedSchema: lensed.schema,
+    lensedProjection: lensed.projection,
+    lens: lensAuth.lens,
+  });
+}
+

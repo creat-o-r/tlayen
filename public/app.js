@@ -4030,65 +4030,34 @@ function clearOfflineConflicts(cellId = state.cellId) {
   saveOfflineConflicts([], cellId);
 }
 
-function openSnapshotCacheDb() {
-  return new Promise((resolve, reject) => {
-    if (typeof indexedDB === "undefined") {
-      reject(new Error("IndexedDB unavailable"));
-      return;
-    }
-    const req = indexedDB.open("sc_cell_snapshot_cache_v1", 1);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains("snapshots")) {
-        db.createObjectStore("snapshots", { keyPath: "cellId" });
-      }
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error("Snapshot cache DB open failed"));
-  });
+let offlineCacheModPromise = null;
+
+function loadOfflineCacheClient() {
+  if (!offlineCacheModPromise) {
+    offlineCacheModPromise = import("/core/offline-cache.js");
+  }
+  return offlineCacheModPromise;
 }
 
 async function saveCachedCellSnapshot(cellId, payload) {
   if (!cellId || !payload?.schema || !payload?.projection) return;
   try {
-    const db = await openSnapshotCacheDb();
-    // Privacy minimization: never persist access tokens or live peer presence in offline snapshot cache
-    const record = {
-      cellId,
-      cachedAt: new Date().toISOString(),
-      catalog: payload.catalog || state.catalog || [],
-      packs: payload.packs || state.packs || [],
-      installedAppIds: payload.installedAppIds || state.installedAppIds || [],
-      installedApps: payload.installedApps || state.installedApps || [],
-      accessMode: payload.accessMode || state.accessMode || "open",
-      schema: payload.schema,
-      projection: payload.projection,
-      events: Array.isArray(payload.events) ? payload.events.slice(-200) : [],
-      chain: payload.chain || null,
-      envelopes: Array.isArray(payload.envelopes) ? payload.envelopes.slice(0, 100) : [],
-    };
-    await new Promise((resolve, reject) => {
-      const tx = db.transaction("snapshots", "readwrite");
-      tx.objectStore("snapshots").put(record);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
+    const mod = await loadOfflineCacheClient();
+    await mod.saveCachedCellSnapshot(cellId, payload, {
+      catalog: state.catalog,
+      packs: state.packs,
+      installedAppIds: state.installedAppIds,
+      installedApps: state.installedApps,
+      accessMode: state.accessMode,
     });
-    db.close();
   } catch { /* non-fatal in private browsing */ }
 }
 
 async function loadCachedCellSnapshot(cellId) {
   if (!cellId) return null;
   try {
-    const db = await openSnapshotCacheDb();
-    const record = await new Promise((resolve, reject) => {
-      const tx = db.transaction("snapshots", "readonly");
-      const req = tx.objectStore("snapshots").get(cellId);
-      req.onsuccess = () => resolve(req.result || null);
-      req.onerror = () => reject(req.error);
-    });
-    db.close();
-    return record;
+    const mod = await loadOfflineCacheClient();
+    return await mod.loadCachedCellSnapshot(cellId);
   } catch {
     return null;
   }
@@ -4116,56 +4085,28 @@ async function flushOfflineQueue() {
   const queue = loadOfflineQueue();
   if (queue.length === 0) return;
   flushingQueue = true;
-  let synced = 0;
-  const remaining = [];
-  const conflicts = loadOfflineConflicts();
-  let newConflicts = 0;
-  for (let i = 0; i < queue.length; i += 1) {
-    const entry = queue[i];
-    try {
-      const headers = { "Content-Type": "application/json" };
-      if (entry.idempotencyKey) headers["Idempotency-Key"] = entry.idempotencyKey;
-      if (typeof entry.baseSeq === "number") headers["X-Expected-Seq"] = String(entry.baseSeq);
-      const res = await cellFetch(`/api/cells/${encodeURIComponent(state.cellId)}/intents`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(entry),
-      });
-      if (!res.ok && res.status >= 500) {
-        remaining.push(...queue.slice(i));
-        break;
-      }
-      if (!res.ok) {
-        const errBody = await res.json().catch(() => ({}));
-        conflicts.push({
-          ...entry,
-          rejectedAt: new Date().toISOString(),
-          status: res.status,
-          conflict: res.status === 409 || errBody.conflict === true,
-          currentSeq: errBody.currentSeq,
-          missedCount: Array.isArray(errBody.missedEvents) ? errBody.missedEvents.length : 0,
-          error: errBody.error || `Rejected (${res.status})`,
-        });
-        newConflicts += 1;
-        continue;
-      }
-      synced += 1;
-    } catch {
-      remaining.push(...queue.slice(i));
-      break;
-    }
+  let result;
+  try {
+    const mod = await loadOfflineCacheClient();
+    result = await mod.replayOfflineQueueEntries({
+      cellId: state.cellId,
+      queue,
+      conflicts: loadOfflineConflicts(),
+      fetchFn: cellFetch,
+    });
+  } finally {
+    flushingQueue = false;
   }
-  saveOfflineConflicts(conflicts);
-  saveOfflineQueue(remaining);
-  flushingQueue = false;
-  if (synced > 0) {
-    toast(`Synced ${synced} offline change${synced === 1 ? "" : "s"}.`, "success");
+  saveOfflineConflicts(result.conflicts);
+  saveOfflineQueue(result.remaining);
+  if (result.synced > 0) {
+    toast(`Synced ${result.synced} offline change${result.synced === 1 ? "" : "s"}.`, "success");
     fetchInitialFallback();
   }
-  if (newConflicts > 0) {
-    const latest = conflicts[conflicts.length - 1];
+  if (result.newConflicts > 0) {
+    const latest = result.conflicts[result.conflicts.length - 1];
     toast(
-      `${newConflicts} offline change${newConflicts === 1 ? "" : "s"} conflicted (${latest?.error || "validation error"}) — click badge to review.`,
+      `${result.newConflicts} offline change${result.newConflicts === 1 ? "" : "s"} conflicted (${latest?.error || "validation error"}) — click badge to review.`,
       "error",
     );
   }
@@ -4580,69 +4521,28 @@ function setWorkspaceMode(mode) {
 }
 
 // ---------- Accessible Clipboard, 1-Click Invite, 1-Click DM & Pack Space Helpers ----------
-const copyFeedbackTimers = new WeakMap();
-let lastAnnouncedCopyMsg = "";
+let clipboardModPromise = null;
 
-function legacyClipboardCopy(text) {
-  const previousFocus = document.activeElement;
-  const field = Object.assign(document.createElement("textarea"), { value: text });
-  field.setAttribute("readonly", "");
-  field.style.cssText = "position:fixed;inset-block-start:0;opacity:0";
-  document.body.append(field);
-  field.select();
-  try {
-    return document.execCommand("copy");
-  } finally {
-    field.remove();
-    previousFocus?.focus?.({ preventScroll: true });
+function loadClipboardClient() {
+  if (!clipboardModPromise) {
+    clipboardModPromise = import("/core/clipboard.js");
   }
-}
-
-async function writeClipboardRaw(text) {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    return Boolean(legacyClipboardCopy(text));
-  }
+  return clipboardModPromise;
 }
 
 function reportCopyStatus(button, ok, successLabel = "Copied") {
-  if (!button) return;
-  const tip =
-    button.nextElementSibling && button.nextElementSibling.classList?.contains("sc-copy-tip")
-      ? button.nextElementSibling
-      : null;
-  clearTimeout(copyFeedbackTimers.get(button));
-  button.removeAttribute("data-copied");
-  button.removeAttribute("data-failed");
-  let message = ok ? successLabel : "Copy failed";
-  if (message === lastAnnouncedCopyMsg) message += "\u00A0";
-  lastAnnouncedCopyMsg = message;
-  if (tip) tip.textContent = "";
-  void button.offsetWidth;
-  button.setAttribute(ok ? "data-copied" : "data-failed", "");
-  if (tip) {
-    requestAnimationFrame(() => {
-      tip.textContent = message;
-    });
-  }
-  copyFeedbackTimers.set(
-    button,
-    setTimeout(() => {
-      button.removeAttribute("data-copied");
-      button.removeAttribute("data-failed");
-      if (tip) tip.textContent = "";
-    }, 2200),
-  );
+  loadClipboardClient()
+    .then((mod) => mod.reportCopyStatus(button, ok, successLabel))
+    .catch(() => {});
 }
 
 async function copyTextWithFeedback(text, button = null, successLabel = "Copied") {
-  const clean = String(text || "").trim();
-  if (!clean) return false;
-  const ok = await writeClipboardRaw(clean);
-  reportCopyStatus(button, ok, successLabel);
-  return ok;
+  try {
+    const mod = await loadClipboardClient();
+    return await mod.copyTextWithFeedback(text, button, successLabel);
+  } catch {
+    return false;
+  }
 }
 
 async function handleInvokerCopy(button, target) {
