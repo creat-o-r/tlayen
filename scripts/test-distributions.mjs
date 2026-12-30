@@ -21,7 +21,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import WebSocket from "ws";
+import { archiveBundleToDir } from "./archive-shards.mjs";
 import { createLocalDevServer } from "./dev-local.mjs";
+import { recoverBundleFromArchiveDir } from "./recover-cell.mjs";
+import { scrubArchiveDirs } from "./scrub-archives.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -906,7 +909,62 @@ async function main() {
     assert.equal(Object.keys(bunAfterRestart.json.projection.entities["collab.note"] ?? {}).length, 3);
     console.log("  ✓ Bun SQLite restart durability verified (identical headHash & 3 notes persisted on disk)");
 
-    console.log("\n🎉 ALL 3-HOST DISTRIBUTION MATRIX TESTS PASSED (Cloudflare DO + Node 22 + Bun 1.2)!");
+    // 7. Milestone 2 Live Chaos Gate: Cloudflare DO /archive status + 4-of-6 Reed-Solomon Chaos Recovery into Bun SQLite
+    console.log("\n[Milestone 2 Chaos Gate] Cloudflare DO → 4-of-6 Reed-Solomon Archive → Bit-Rot/Loss → Bun SQLite Recovery");
+    const cfArchiveStatus = await apiJson(cfUrl, `/api/cells/${migCell}/archive`);
+    assert.equal(cfArchiveStatus.status, 200, `Cloudflare DO /archive failed: ${cfArchiveStatus.text}`);
+    assert.equal(cfArchiveStatus.json.cellId, migCell);
+    console.log(`  ✓ Cloudflare DO GET /archive verified (configuredSinks: ${cfArchiveStatus.json.configuredSinks?.length ?? 0})`);
+
+    const cfLatestExport = await apiJson(cfUrl, `/api/cells/${migCell}/export`);
+    assert.equal(cfLatestExport.status, 200);
+    const chaosArchiveDir = path.join(tmpRoot, "m2-chaos-archive");
+    const packed = await archiveBundleToDir({
+      bundle: cfLatestExport.json,
+      outDir: chaosArchiveDir,
+      k: 4,
+      n: 6,
+      segmentSize: 2,
+    });
+    assert.ok(packed.newlySealedSegments.length >= 2, "Expected >= 2 sealed segments for chaos test");
+
+    // Destroy full segment #0, delete shard #0, and corrupt shard #1 (leaving exactly 4 of 6 shards intact)
+    const seg0Cid = packed.newlySealedSegments[0].cid;
+    const cellArchiveRoot = path.join(chaosArchiveDir, migCell);
+    const seg0Ndjson = path.join(cellArchiveRoot, "segments", `${seg0Cid}.ndjson`);
+    const shard0Path = path.join(cellArchiveRoot, "shards", seg0Cid, "0.shard.json");
+    const shard1Path = path.join(cellArchiveRoot, "shards", seg0Cid, "1.shard.json");
+    fs.unlinkSync(seg0Ndjson);
+    fs.unlinkSync(shard0Path);
+    fs.writeFileSync(shard1Path, '{"corrupted":true,"bitRot":1}', "utf8");
+
+    const recoveredCellId = `chaos-recovered-${Date.now()}`;
+    const recovered = await recoverBundleFromArchiveDir({
+      archiveDir: chaosArchiveDir,
+      cellId: migCell,
+      importUrl: `${bunUrl}/api/cells/${recoveredCellId}/import`,
+    });
+    assert.equal(recovered.reconstructedViaErasure, 1, "Expected segment #0 to be reconstructed via Reed-Solomon parity");
+    assert.equal(recovered.chainValid, true);
+    assert.equal(recovered.headHash, cfLatestExport.json.headHash);
+
+    const bunRecoveredState = await apiJson(bunUrl, `/api/cells/${recoveredCellId}/state`);
+    assert.equal(bunRecoveredState.status, 200);
+    assert.equal(bunRecoveredState.json.chain.valid, true);
+    assert.equal(bunRecoveredState.json.chain.headHash, cfLatestExport.json.headHash);
+    assert.equal(Object.keys(bunRecoveredState.json.projection.entities["collab.note"] ?? {}).length, 3);
+    console.log(
+      `  ✓ Zero-cloud 4-of-6 Reed-Solomon recovery → Bun SQLite live import passed (identical headHash ${recovered.headHash.slice(0, 12)}…)`,
+    );
+
+    const scrubReport = await scrubArchiveDirs({ dirs: [chaosArchiveDir], cellId: migCell });
+    assert.equal(scrubReport.healthy, true);
+    assert.equal(scrubReport.corruptedDetected, 3);
+    assert.equal(scrubReport.healedCount, 3);
+    assert.equal(scrubReport.unrecoverableCount, 0);
+    console.log("  ✓ Autonomous cold-archive bit-rot scrubber auto-healed all 3 injected disk faults");
+
+    console.log("\n🎉 ALL 3-HOST DISTRIBUTION MATRIX + MILESTONE 2 CHAOS RECOVERY TESTS PASSED (Cloudflare DO + Node 22 + Bun 1.2)!");
   } catch (err) {
     console.error("\n❌ Distribution Matrix E2E failed:", err);
     if (wranglerProc.logs.length > 0) {

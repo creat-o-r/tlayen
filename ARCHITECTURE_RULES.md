@@ -18,7 +18,7 @@ The runtime host (`src/runtime/*`, `src/index.ts`) and Layer-7 shell host (`publ
 
 - **`public/` root allowlist**: Only `app.js`, `index.html`, `styles.css`, and `tour.html` may live directly in `public/`. All app modules live in `public/apps/`.
 - **`STATIC_VIEWS` allowlist**: Frozen to `["apps", "cross-space", "events", "schema"]`. Every other workspace view is a declarative `ShellDef`, entity view, or `registerStageSlot` owned by an installed app.
-- **SQLite table allowlist**: `src/runtime/sqlite-store.ts` may only define generic Cell protocol tables (`events`, `cell_meta`, `cell_shred_keys`, `live_drafts`, `cell_tokens`, `cell_envelopes`, `cell_checkpoints`, `cell_revoked_grants`, `cell_access_log`) and generic app-scoped storage primitives (`cell_app_streams`, `cell_app_stream_items`, `cell_app_blobs`, `cell_app_blob_chunks`).
+- **SQLite table allowlist**: `src/runtime/sqlite-store.ts` may only define generic Cell protocol tables (`events`, `cell_meta`, `cell_shred_keys`, `cell_archive_state`, `live_drafts`, `cell_tokens`, `cell_envelopes`, `cell_checkpoints`, `cell_revoked_grants`, `cell_access_log`) and generic app-scoped storage primitives (`cell_app_streams`, `cell_app_stream_items`, `cell_app_blobs`, `cell_app_blob_chunks`).
 
 ---
 

@@ -944,6 +944,7 @@ describe("Cross-Layer Congruency Guard", () => {
       "cell_app_blobs",
       "cell_app_stream_items",
       "cell_app_streams",
+      "cell_archive_state",
       "cell_checkpoints",
       "cell_envelopes",
       "cell_meta",

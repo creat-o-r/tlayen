@@ -15,6 +15,9 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:distributions": "node scripts/test-distributions.mjs",
+    "archive:shards": "node scripts/archive-shards.mjs",
+    "archive:recover": "node scripts/recover-cell.mjs",
+    "archive:scrub": "node scripts/scrub-archives.mjs",
     "check": "tsc --noEmit && vitest run",
     "check:all": "wrangler types --include-runtime=false && tsc --noEmit && vitest run"
   },

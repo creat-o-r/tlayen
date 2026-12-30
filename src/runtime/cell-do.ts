@@ -72,8 +72,15 @@ import {
   handleCellMcpJsonRpc,
   type McpJsonRpcRequest,
 } from "../kernel/mcp";
+import {
+  scrubAndHealArchive,
+  sealAndReplicateSegments,
+  type ArchiveSink,
+} from "../kernel/archive";
 import type { AppCatalogEntry } from "../kernel/registry";
 import type { EventCausality, StoredEvent } from "../kernel/storage";
+import { R2ArchiveSink } from "./archive-sinks/r2-sink";
+import { S3ArchiveSink, type S3ArchiveSinkConfig } from "./archive-sinks/s3-sink";
 import { SqliteFactLogStore } from "./sqlite-store";
 import {
   classifyAccessTier,
@@ -1999,6 +2006,7 @@ export class SovereignCellDO extends DurableObject<Env> {
           schemaChanged:
             event.intentId === "kernel.installApp" || event.intentId === "kernel.uninstallApp",
         });
+        this.scheduleArchiveAlarmIfConfigured();
       }
 
       return {
@@ -2632,6 +2640,152 @@ export class SovereignCellDO extends DurableObject<Env> {
     });
   }
 
+  private resolveArchiveSinks(): ArchiveSink[] {
+    const sinks: ArchiveSink[] = [];
+    const envAny = this.env as unknown as {
+      ARCHIVE_BUCKET?: R2Bucket;
+      ARCHIVE_S3_CONFIG_JSON?: string;
+    };
+    if (envAny.ARCHIVE_BUCKET) {
+      sinks.push(new R2ArchiveSink(envAny.ARCHIVE_BUCKET, { id: "r2-primary" }));
+    }
+    if (envAny.ARCHIVE_S3_CONFIG_JSON) {
+      try {
+        const parsed = JSON.parse(envAny.ARCHIVE_S3_CONFIG_JSON) as
+          | S3ArchiveSinkConfig
+          | S3ArchiveSinkConfig[];
+        const configs = Array.isArray(parsed) ? parsed : [parsed];
+        for (const cfg of configs) {
+          if (cfg && cfg.endpoint && cfg.bucket && cfg.region && cfg.accessKeyId && cfg.secretAccessKey) {
+            sinks.push(new S3ArchiveSink(cfg));
+          }
+        }
+      } catch {
+        // Ignore malformed optional S3 JSON config
+      }
+    }
+    return sinks;
+  }
+
+  private scheduleArchiveAlarmIfConfigured(): void {
+    if (this.resolveArchiveSinks().length === 0) return;
+    // Debounce async segment replication by 15s so hot writes incur zero storage-fabric latency
+    void this.ctx.storage.setAlarm(Date.now() + 15_000).catch(() => {});
+  }
+
+  async alarm(): Promise<void> {
+    const id = this.resolveCellId();
+    const sinks = this.resolveArchiveSinks();
+    if (sinks.length === 0) return;
+
+    const events = this.store.getAllEvents();
+    const prevState = this.store.getArchiveState(id);
+    if (events.length > 0) {
+      const sealRes = await sealAndReplicateSegments({
+        cellId: id,
+        events,
+        sinks,
+      });
+      const lastSeg = sealRes.index?.segments[sealRes.index.segments.length - 1];
+      const scrubRes = await scrubAndHealArchive({
+        cellId: id,
+        sinks,
+        referenceIndex: sealRes.index,
+      });
+      this.store.saveArchiveState({
+        cellId: id,
+        lastSealedSeq: sealRes.lastSealedSeq,
+        lastManifestCid: lastSeg?.cid ?? prevState?.lastManifestCid ?? null,
+        lastSealedAt: sealRes.newlySealedSegments.length > 0 ? new Date().toISOString() : prevState?.lastSealedAt ?? null,
+        lastScrubAt: scrubRes.scrubbedAt,
+        lastScrubHealthy: scrubRes.healthy,
+        quarantinedAt: prevState?.quarantinedAt ?? null,
+        quarantinedReason: prevState?.quarantinedReason ?? null,
+        sinkWatermarks: Object.fromEntries(
+          sealRes.sinkStatuses.map((s) => [s.sinkId, { ok: s.ok, kind: s.kind, error: s.error ?? null }]),
+        ),
+      });
+    }
+  }
+
+  async getArchiveStatus(cellId: string): Promise<string> {
+    const id = this.resolveCellId(cellId);
+    const sinks = this.resolveArchiveSinks();
+    const state = this.store.getArchiveState(id);
+    const totalEvents = this.store.getEventCount();
+    return JSON.stringify({
+      ok: true,
+      cellId: id,
+      configuredSinks: sinks.map((s) => ({ id: s.id, kind: s.kind })),
+      totalEvents,
+      archiveState: state ?? {
+        cellId: id,
+        lastSealedSeq: 0,
+        lastManifestCid: null,
+        lastSealedAt: null,
+        lastScrubAt: null,
+        lastScrubHealthy: true,
+        quarantinedAt: null,
+        quarantinedReason: null,
+        sinkWatermarks: {},
+      },
+    });
+  }
+
+  async runArchiveAction(
+    cellId: string,
+    op: "seal" | "scrub",
+  ): Promise<{ ok: boolean; status: number; body: string }> {
+    const id = this.resolveCellId(cellId);
+    const sinks = this.resolveArchiveSinks();
+    if (sinks.length === 0) {
+      return {
+        ok: false,
+        status: 400,
+        body: JSON.stringify({
+          ok: false,
+          error: "No remote archive sinks configured (bind ARCHIVE_BUCKET or ARCHIVE_S3_CONFIG_JSON).",
+        }),
+      };
+    }
+    const prevState = this.store.getArchiveState(id);
+    if (op === "seal") {
+      const sealRes = await sealAndReplicateSegments({
+        cellId: id,
+        events: this.store.getAllEvents(),
+        sinks,
+      });
+      const lastSeg = sealRes.index?.segments[sealRes.index.segments.length - 1];
+      this.store.saveArchiveState({
+        cellId: id,
+        lastSealedSeq: sealRes.lastSealedSeq,
+        lastManifestCid: lastSeg?.cid ?? prevState?.lastManifestCid ?? null,
+        lastSealedAt: new Date().toISOString(),
+        lastScrubAt: prevState?.lastScrubAt ?? null,
+        lastScrubHealthy: prevState?.lastScrubHealthy ?? true,
+        quarantinedAt: prevState?.quarantinedAt ?? null,
+        quarantinedReason: prevState?.quarantinedReason ?? null,
+        sinkWatermarks: Object.fromEntries(
+          sealRes.sinkStatuses.map((s) => [s.sinkId, { ok: s.ok, kind: s.kind, error: s.error ?? null }]),
+        ),
+      });
+      return { ok: true, status: 200, body: JSON.stringify({ ok: true, op: "seal", ...sealRes }) };
+    }
+    const scrubRes = await scrubAndHealArchive({ cellId: id, sinks });
+    this.store.saveArchiveState({
+      cellId: id,
+      lastSealedSeq: prevState?.lastSealedSeq ?? 0,
+      lastManifestCid: prevState?.lastManifestCid ?? null,
+      lastSealedAt: prevState?.lastSealedAt ?? null,
+      lastScrubAt: scrubRes.scrubbedAt,
+      lastScrubHealthy: scrubRes.healthy,
+      quarantinedAt: prevState?.quarantinedAt ?? null,
+      quarantinedReason: prevState?.quarantinedReason ?? null,
+      sinkWatermarks: prevState?.sinkWatermarks ?? {},
+    });
+    return { ok: true, status: 200, body: JSON.stringify({ ok: true, op: "scrub", ...scrubRes }) };
+  }
+
   async deleteCell(cellId: string): Promise<{ ok: boolean; status: number; body: string }> {
     const id = this.resolveCellId(cellId);
     const rootCell = (this.env as unknown as { ROOT_CELL_ID?: string }).ROOT_CELL_ID;
@@ -2644,6 +2798,21 @@ export class SovereignCellDO extends DurableObject<Env> {
           ok: false,
           error: "The configured root Space is protected from deletion.",
         }),
+      };
+    }
+    // Safe-Delete: force a final immutable archive seal across configured sinks before wiping live DO SQLite
+    const sinks = this.resolveArchiveSinks();
+    let finalArchiveReceipt: { lastSealedSeq: number; manifestCid: string | null } | null = null;
+    if (sinks.length > 0 && this.store.getEventCount() > 0) {
+      const sealed = await sealAndReplicateSegments({
+        cellId: id,
+        events: this.store.getAllEvents(),
+        sinks,
+      });
+      const lastSeg = sealed.index?.segments[sealed.index.segments.length - 1];
+      finalArchiveReceipt = {
+        lastSealedSeq: sealed.lastSealedSeq,
+        manifestCid: lastSeg?.cid ?? null,
       };
     }
     this.broadcast({ type: "cell:deleted", cellId: id });
@@ -2661,12 +2830,18 @@ export class SovereignCellDO extends DurableObject<Env> {
       JSON.stringify({
         event: "cell_deleted",
         cellId: id,
+        ...(finalArchiveReceipt ? { finalArchiveReceipt } : {}),
       }),
     );
     return {
       ok: true,
       status: 200,
-      body: JSON.stringify({ ok: true, cellId: id, deleted: true }),
+      body: JSON.stringify({
+        ok: true,
+        cellId: id,
+        deleted: true,
+        ...(finalArchiveReceipt ? { finalArchiveReceipt } : {}),
+      }),
     };
   }
 

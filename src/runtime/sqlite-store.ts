@@ -486,6 +486,17 @@ export class SqliteFactLogStore implements FactLogStore, ShredKeyStore {
         destroyed_at TEXT,
         destroyed_by TEXT
       );
+      CREATE TABLE IF NOT EXISTS cell_archive_state (
+        cell_id TEXT PRIMARY KEY,
+        last_sealed_seq INTEGER NOT NULL DEFAULT 0,
+        last_manifest_cid TEXT,
+        last_sealed_at TEXT,
+        last_scrub_at TEXT,
+        last_scrub_healthy INTEGER NOT NULL DEFAULT 1,
+        quarantined_at TEXT,
+        quarantined_reason TEXT,
+        sink_watermarks_json TEXT
+      );
       CREATE TABLE IF NOT EXISTS live_drafts (
         note_id TEXT PRIMARY KEY,
         alias TEXT NOT NULL,
@@ -701,6 +712,83 @@ export class SqliteFactLogStore implements FactLogStore, ShredKeyStore {
       destroyedAt: row.destroyed_at ? String(row.destroyed_at) : null,
       destroyedBy: row.destroyed_by ? String(row.destroyed_by) : null,
     }));
+  }
+
+  getArchiveState(cellId: string): {
+    cellId: string;
+    lastSealedSeq: number;
+    lastManifestCid: string | null;
+    lastSealedAt: string | null;
+    lastScrubAt: string | null;
+    lastScrubHealthy: boolean;
+    quarantinedAt: string | null;
+    quarantinedReason: string | null;
+    sinkWatermarks: Record<string, unknown>;
+  } | null {
+    const rows = this.sql
+      .exec<Record<string, SqlStorageValue>>(
+        "SELECT * FROM cell_archive_state WHERE cell_id = ? LIMIT 1",
+        cellId.trim().toLowerCase(),
+      )
+      .toArray();
+    if (rows.length === 0) return null;
+    const r = rows[0];
+    let sinkWatermarks: Record<string, unknown> = {};
+    if (r.sink_watermarks_json) {
+      try {
+        sinkWatermarks = JSON.parse(String(r.sink_watermarks_json)) as Record<string, unknown>;
+      } catch {
+        sinkWatermarks = {};
+      }
+    }
+    return {
+      cellId: String(r.cell_id),
+      lastSealedSeq: Number(r.last_sealed_seq ?? 0),
+      lastManifestCid: r.last_manifest_cid ? String(r.last_manifest_cid) : null,
+      lastSealedAt: r.last_sealed_at ? String(r.last_sealed_at) : null,
+      lastScrubAt: r.last_scrub_at ? String(r.last_scrub_at) : null,
+      lastScrubHealthy: Number(r.last_scrub_healthy ?? 1) === 1,
+      quarantinedAt: r.quarantined_at ? String(r.quarantined_at) : null,
+      quarantinedReason: r.quarantined_reason ? String(r.quarantined_reason) : null,
+      sinkWatermarks,
+    };
+  }
+
+  saveArchiveState(state: {
+    cellId: string;
+    lastSealedSeq: number;
+    lastManifestCid: string | null;
+    lastSealedAt: string | null;
+    lastScrubAt: string | null;
+    lastScrubHealthy: boolean;
+    quarantinedAt: string | null;
+    quarantinedReason: string | null;
+    sinkWatermarks: Record<string, unknown>;
+  }): void {
+    this.sql.exec(
+      `INSERT INTO cell_archive_state (
+         cell_id, last_sealed_seq, last_manifest_cid, last_sealed_at,
+         last_scrub_at, last_scrub_healthy, quarantined_at, quarantined_reason, sink_watermarks_json
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(cell_id) DO UPDATE SET
+         last_sealed_seq = excluded.last_sealed_seq,
+         last_manifest_cid = excluded.last_manifest_cid,
+         last_sealed_at = excluded.last_sealed_at,
+         last_scrub_at = excluded.last_scrub_at,
+         last_scrub_healthy = excluded.last_scrub_healthy,
+         quarantined_at = excluded.quarantined_at,
+         quarantined_reason = excluded.quarantined_reason,
+         sink_watermarks_json = excluded.sink_watermarks_json`,
+      state.cellId.trim().toLowerCase(),
+      state.lastSealedSeq,
+      state.lastManifestCid,
+      state.lastSealedAt,
+      state.lastScrubAt,
+      state.lastScrubHealthy ? 1 : 0,
+      state.quarantinedAt,
+      state.quarantinedReason,
+      JSON.stringify(state.sinkWatermarks ?? {}),
+    );
   }
 
   resetForDemoReseed(): void {

@@ -601,7 +601,7 @@ export default {
       }
 
       // Cell REST endpoints: /api/cells/:cellId/:action
-      const cellMatch = /^\/api\/cells\/([^/]+)\/(state|intents|dry-run|mcp|seed|demo-suite|family-suite|replay|events|export|import|tokens|access|access-log|invites\/redeem|envelopes|grants|sessions)$/.exec(pathname);
+      const cellMatch = /^\/api\/cells\/([^/]+)\/(state|intents|dry-run|mcp|seed|demo-suite|family-suite|replay|events|export|import|archive|tokens|access|access-log|invites\/redeem|envelopes|grants|sessions)$/.exec(pathname);
       if (cellMatch) {
         const cellId = normalizeCellId(decodeURIComponent(cellMatch[1]));
         if (!cellId) {
@@ -1038,6 +1038,31 @@ export default {
           }
           const rawBody = await request.text();
           const result = await stub.importBundle(cellId, rawBody);
+          return rawJsonResponse(result.body, result.status);
+        }
+
+        if (action === "archive" && request.method === "GET") {
+          const auth = await stub.authorize(cellId, "read", rawToken);
+          if (!auth.ok) {
+            return jsonResponse(
+              { ok: false, error: auth.error, ...(auth.pendingApproval ? { pendingApproval: true } : {}) },
+              auth.status ?? 401,
+            );
+          }
+          return rawJsonResponse(await stub.getArchiveStatus(cellId));
+        }
+
+        if (action === "archive" && request.method === "POST") {
+          const auth = await stub.authorize(cellId, "admin", rawToken);
+          if (!auth.ok) {
+            return jsonResponse(
+              { ok: false, error: auth.error, ...(auth.pendingApproval ? { pendingApproval: true } : {}) },
+              auth.status ?? 401,
+            );
+          }
+          const body = await readJsonBody(request);
+          const op = body.op === "scrub" ? "scrub" : "seal";
+          const result = await stub.runArchiveAction(cellId, op);
           return rawJsonResponse(result.body, result.status);
         }
 
