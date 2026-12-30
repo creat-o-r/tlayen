@@ -1535,5 +1535,101 @@ export const TOUR_SEED_INTENTS: SeedIntentSpec[] = [
 export const tourPackage = defineAppPackage({
   def: tourApp,
   handler: tourHandler,
+  envelope: {
+    safeIntents: ["tour.createBooking", "tour.createStop", "tour.createHostInvite"],
+    translators: [
+      (input) => {
+        if (input.kind === "receipt") return null;
+        if (input.kind !== "booking" && input.sourceEntityId !== "tour.booking") return null;
+        const senderHandle = normalizeHandle(input.fromAlias) || `@${input.fromCell}`;
+        const d = input.recordData ?? {};
+        const passRef = String(d.alias ?? `PASS-${Date.now().toString(36).slice(-4).toUpperCase()}`);
+        const partySize = Math.max(1, Math.round(Number(d.partySize ?? 1)));
+        const totalNzdDue = Math.max(0, Number(d.totalNzdDue ?? 0));
+        const sumText =
+          input.message ||
+          `Booking ${passRef} from ${senderHandle} (@${input.fromCell}) · party ${partySize}${totalNzdDue > 0 ? ` · ${totalNzdDue} NZD` : ""}`;
+        return {
+          kind: "booking",
+          summary: sumText,
+          suggestedIntentId: "tour.createBooking",
+          suggestedPayload: {
+            alias: passRef,
+            ...(d.stopRef ? { stopRef: String(d.stopRef) } : {}),
+            guestAlias: String(d.guestAlias ?? senderHandle),
+            guestCell: `@${input.fromCell}`,
+            ...(d.guestEmail ? { guestEmail: String(d.guestEmail) } : {}),
+            ...(d.guestPhone ? { guestPhone: String(d.guestPhone) } : {}),
+            partySize,
+            ...(d.podPayMode ? { podPayMode: String(d.podPayMode) } : {}),
+            ...(d.sessionRefsCsv ? { sessionRefsCsv: String(d.sessionRefsCsv) } : {}),
+            ...(d.stayRef ? { stayRef: String(d.stayRef) } : {}),
+            ...(d.stayNights !== undefined ? { stayNights: Math.max(0, Number(d.stayNights)) } : {}),
+            ...(d.dietaryNotes ? { dietaryNotes: String(d.dietaryNotes) } : {}),
+            ...(d.swapOfferings ? { swapOfferings: String(d.swapOfferings) } : {}),
+            ...(d.paymentMethod ? { paymentMethod: String(d.paymentMethod) } : {}),
+            totalNzdDue,
+            ...(d.requestedDate ? { requestedDate: String(d.requestedDate) } : {}),
+            ...(d.requestedTime ? { requestedTime: String(d.requestedTime) } : {}),
+            ...(d.timeRequestNote ? { timeRequestNote: String(d.timeRequestNote) } : {}),
+          },
+        };
+      },
+      (input) => {
+        if (input.kind !== "listing" && input.sourceEntityId !== "tour.stop") return null;
+        const senderHandle = normalizeHandle(input.fromAlias) || `@${input.fromCell}`;
+        const today = new Date().toISOString().slice(0, 10);
+        const d = input.recordData ?? {};
+        const title = String(d.title ?? input.message ?? `Stop listing from @${input.fromCell}`).trim();
+        const slug = String(d.alias ?? `#stop-${input.fromCell}`).trim();
+        // Privacy invariant: NEVER forward private settlement or arrival fields from a Host Cell.
+        return {
+          kind: "listing",
+          summary: `Stop listing "${title}" from ${senderHandle} (@${input.fromCell})`,
+          suggestedIntentId: "tour.createStop",
+          suggestedPayload: {
+            alias: slug.startsWith("#") ? slug : `#${slug}`,
+            title,
+            ...(d.legRef ? { legRef: String(d.legRef) } : {}),
+            region: String(d.region ?? ""),
+            town: String(d.town ?? ""),
+            datesText: String(d.datesText ?? d.startDate ?? today),
+            startDate: String(d.startDate ?? today),
+            endDate: String(d.endDate ?? d.startDate ?? today),
+            ...(d.landScale ? { landScale: String(d.landScale) } : {}),
+            ...(d.publicArea ? { publicArea: String(d.publicArea) } : {}),
+            ...(d.landVision ? { landVision: String(d.landVision) } : {}),
+            ...(d.siteHistory ? { siteHistory: String(d.siteHistory) } : {}),
+            ...(d.featuresCsv ? { featuresCsv: String(d.featuresCsv) } : {}),
+            ...(d.heroImage ? { heroImage: String(d.heroImage) } : {}),
+            stewardAlias: String(d.stewardAlias ?? senderHandle),
+            ...(d.hostBio ? { hostBio: String(d.hostBio) } : {}),
+            ...(d.hostAvatar ? { hostAvatar: String(d.hostAvatar) } : {}),
+            hostCell: `@${input.fromCell}`,
+          },
+        };
+      },
+      (input) => {
+        if (input.kind !== "invite" && input.sourceEntityId !== "tour.hostInvite") return null;
+        const senderHandle = normalizeHandle(input.fromAlias) || `@${input.fromCell}`;
+        const d = input.recordData ?? {};
+        const recipient = normalizeHandle(d.recipientAlias ?? "@grower", "@") || "@grower";
+        const note = String(d.inviteNote ?? input.message ?? `You're invited to host from @${input.fromCell}`).trim();
+        return {
+          kind: "invite",
+          summary: `Host invite from ${senderHandle} (@${input.fromCell}) for ${recipient}`,
+          suggestedIntentId: "tour.createHostInvite",
+          suggestedPayload: {
+            ...(d.alias ? { alias: String(d.alias) } : {}),
+            inviterAlias: senderHandle,
+            recipientAlias: recipient,
+            ...(d.suggestedRegion ? { suggestedRegion: String(d.suggestedRegion) } : {}),
+            targetCell: `@${input.fromCell}`,
+            inviteNote: note,
+          },
+        };
+      },
+    ],
+  },
   seedIntents: TOUR_SEED_INTENTS,
 });

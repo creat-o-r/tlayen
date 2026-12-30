@@ -572,6 +572,7 @@ export async function handleCellMcpJsonRpc(
       lens: caller.lens,
       maxAgentHops: caller.lens?.maxHops,
       lockedWorkspaceNonAdmin: caller.lockedWorkspaceNonAdmin,
+      allowExplicitEventId: false,
     };
 
     if (_dryRun === true) {

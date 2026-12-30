@@ -783,12 +783,10 @@ describe("Cross-Layer Congruency Guard", () => {
     const allTraitIds = new Set(packages.flatMap((p) => (p.def.traits ?? []).map((t) => t.id)));
     const issues: string[] = [];
 
-    // Circle 0 purity: kernel must not reference catalog app domain IDs
-    // (envelope.ts owns the documented Layer-6 cross-Space payload translator until moved to apps)
+    // Circle 0 purity: kernel must not reference any catalog app domain IDs (zero exemptions)
     const appPrefixes = [...appIds];
     const kernelDir = path.join("src", "kernel");
     for (const fileName of fs.readdirSync(kernelDir).filter((f) => f.endsWith(".ts")).sort()) {
-      if (fileName === "envelope.ts") continue;
       const code = fs.readFileSync(path.join(kernelDir, fileName), "utf8");
       for (const id of appPrefixes) {
         if (id === "core") continue;

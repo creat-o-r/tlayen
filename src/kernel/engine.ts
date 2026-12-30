@@ -245,6 +245,8 @@ export interface DispatchIntentRequest {
   encryption?: EventEncryptionMeta;
   maxAgentHops?: number;
   lens?: ScopeLensSpec;
+  /** When false (external HTTP/MCP transports), client-supplied payload.__eventId is ignored. */
+  allowExplicitEventId?: boolean;
 }
 
 export interface DryRunEntityDiff {
@@ -356,9 +358,56 @@ function createSandboxedContext(
     }
   }
 
+  const wrapReadOnly = <T extends object>(target: T, path: string): T =>
+    new Proxy(target, {
+      get(t, prop, receiver) {
+        const val = Reflect.get(t, prop, t);
+        if (typeof val === "function") {
+          return val.bind(receiver);
+        }
+        if (val !== null && typeof val === "object") {
+          return wrapReadOnly(val as object, `${path}.${String(prop)}`);
+        }
+        return val;
+      },
+      set(_t, prop) {
+        violations.push({
+          seq: event.seq,
+          eventId: event.id,
+          appId: appDef.id,
+          action: "mutateEntities",
+          target: `${path}.${String(prop)}`,
+          reason: `App "${appDef.id}" attempted direct mutation of read-only ctx.entities at "${path}.${String(prop)}".`,
+        });
+        return true;
+      },
+      deleteProperty(_t, prop) {
+        violations.push({
+          seq: event.seq,
+          eventId: event.id,
+          appId: appDef.id,
+          action: "mutateEntities",
+          target: `${path}.${String(prop)}`,
+          reason: `App "${appDef.id}" attempted direct deletion on read-only ctx.entities at "${path}.${String(prop)}".`,
+        });
+        return true;
+      },
+      defineProperty(_t, prop) {
+        violations.push({
+          seq: event.seq,
+          eventId: event.id,
+          appId: appDef.id,
+          action: "mutateEntities",
+          target: `${path}.${String(prop)}`,
+          reason: `App "${appDef.id}" attempted direct defineProperty on read-only ctx.entities at "${path}.${String(prop)}".`,
+        });
+        return true;
+      },
+    });
+
   return {
     schema: baseCtx.schema,
-    entities: baseCtx.entities,
+    entities: wrapReadOnly(baseCtx.entities, "entities"),
     upsertEntity(entityId, id, data, ev) {
       if (ownedEntities.has(entityId) || extraWriteEntities.has(entityId)) {
         return baseCtx.upsertEntity(entityId, id, data, ev);
@@ -571,6 +620,56 @@ function coerceAndValidateField(
         return { value: num, error: `${field.label} must be at most ${field.max}.` };
       }
       return { value: num };
+    }
+    case "handle": {
+      const prefix: "@" | "#" = field.handlePrefix ?? "@";
+      if (field.multiple) {
+        const list = parseHandleSet(rawValue, prefix);
+        if (field.required && list.length === 0) {
+          return { value: list, error: `${field.label} requires at least one valid ${prefix}handle.` };
+        }
+        return { value: list.join(", ") };
+      }
+      const canon = normalizeHandle(rawValue, prefix);
+      if (!canon) {
+        return { value: String(rawValue), error: `${field.label} must be a valid ${prefix}handle.` };
+      }
+      return { value: canon };
+    }
+    case "blobRef": {
+      const str = String(rawValue).trim();
+      if (!str) {
+        return { value: str, error: `${field.label} must be a non-empty blob reference.` };
+      }
+      return { value: str };
+    }
+    case "list": {
+      let arr: unknown = rawValue;
+      if (typeof rawValue === "string") {
+        try {
+          arr = JSON.parse(rawValue);
+        } catch {
+          return { value: rawValue, error: `${field.label} must be a JSON array.` };
+        }
+      }
+      if (!Array.isArray(arr)) {
+        return { value: rawValue, error: `${field.label} must be a list.` };
+      }
+      return { value: arr };
+    }
+    case "struct": {
+      let obj: unknown = rawValue;
+      if (typeof rawValue === "string") {
+        try {
+          obj = JSON.parse(rawValue);
+        } catch {
+          return { value: rawValue, error: `${field.label} must be a JSON object.` };
+        }
+      }
+      if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+        return { value: rawValue, error: `${field.label} must be an object.` };
+      }
+      return { value: obj };
     }
   }
 }
@@ -1292,11 +1391,16 @@ export class CellEngine {
       return { event, events: [event], projection: this.computeProjection() };
     }
 
-    // Preserve explicit record id if passed (e.g. updates or deterministic seeds), else UUID
+    // Preserve explicit record id only when permitted (e.g. deterministic seeds/internal tests), else UUID
     const explicitEventId =
-      typeof req.payload?.__eventId === "string" && req.payload.__eventId
+      req.allowExplicitEventId !== false &&
+      typeof req.payload?.__eventId === "string" &&
+      req.payload.__eventId
         ? req.payload.__eventId
         : undefined;
+    if (req.allowExplicitEventId === false && "__eventId" in normalized) {
+      delete normalized.__eventId;
+    }
 
     // Canonical handle uniqueness & normalization for core.contact
     if (req.intentId === "core.createContact" || req.intentId === "core.updateContact") {
@@ -1445,11 +1549,14 @@ export class CellEngine {
       Boolean(actorPubKey && actorSig) &&
       canonicalJson(verifiedSignedPayload) !== canonicalJson(normalized);
 
+    const intentSchemaVersion =
+      req.schemaVersion ?? this.registry.get(intent.appId)?.intentVersions?.[intent.id] ?? 1;
+
     const event = await this.appendChainedEvent({
       eventId: explicitEventId,
       intentId: intent.id,
       appId: intent.appId,
-      schemaVersion: req.schemaVersion,
+      schemaVersion: intentSchemaVersion,
       effectiveDate,
       actor: req.actor,
       actorPubKey,
@@ -1581,13 +1688,11 @@ export class CellEngine {
       },
     };
 
-    const handlerByApp = new Map<string, AppRuntimeHandler>();
-    const defByApp = new Map<string, AppDef>();
+    const pkgByApp = new Map<string, AppPackage>();
     for (const appId of installedIds) {
       const pkg = this.registry.get(appId);
       if (pkg) {
-        handlerByApp.set(appId, pkg.handler);
-        defByApp.set(appId, pkg.def);
+        pkgByApp.set(appId, pkg);
       }
     }
 
@@ -1680,11 +1785,17 @@ export class CellEngine {
       if (event.payloadDetached) {
         continue;
       }
-      const handler = handlerByApp.get(event.appId);
-      const appDef = defByApp.get(event.appId);
-      if (handler && appDef) {
-        const sandboxedCtx = createSandboxedContext(appDef, schema, ctx, event, sandboxViolations);
-        handler.applyEvent(event, sandboxedCtx);
+      const pkg = pkgByApp.get(event.appId);
+      if (pkg) {
+        const effectiveEvent = pkg.upcastEvent ? pkg.upcastEvent(event) : event;
+        const sandboxedCtx = createSandboxedContext(
+          pkg.def,
+          schema,
+          ctx,
+          effectiveEvent,
+          sandboxViolations,
+        );
+        pkg.handler.applyEvent(effectiveEvent, sandboxedCtx);
       }
     }
 
@@ -1745,7 +1856,7 @@ export class CellEngine {
         return a.seq - b.seq;
       });
       registerHistory[regId] = sorted;
-      const handler = handlerByApp.get(regDef.appId);
+      const handler = pkgByApp.get(regDef.appId)?.handler;
       if (handler?.reduceRegister) {
         registers[regId] = handler.reduceRegister(regId, sorted, entities);
       } else {

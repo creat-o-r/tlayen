@@ -13,7 +13,13 @@ export type FieldType =
   | "email"
   | "currency"
   | "enum"
-  | "ref";
+  | "ref"
+  | "handle"
+  | "list"
+  | "struct"
+  | "blobRef";
+
+export type ConsistencyMode = "causal" | "crdt";
 
 export interface FieldDef {
   name: string;
@@ -27,6 +33,10 @@ export interface FieldDef {
   max?: number;
   step?: number;
   options?: readonly string[];
+  /** Default prefix when type === "handle" */
+  handlePrefix?: "@" | "#";
+  /** Allow comma-separated or array values when type === "handle" or "list" */
+  multiple?: boolean;
   /** Target entity ID for type === "ref" */
   refEntity?: string;
   /** Target trait ID for polymorphic type === "ref" across any entity carrying this trait */
@@ -41,6 +51,7 @@ export interface TraitDef {
   appId?: string;
   label: string;
   description: string;
+  consistency?: ConsistencyMode;
   fields: readonly FieldDef[];
   listColumns?: readonly EntityViewColumn[];
 }
@@ -301,7 +312,7 @@ export interface SandboxViolation {
   seq: number;
   eventId: string;
   appId: string;
-  action: "upsertEntity" | "addComment" | "emitRegisterEntry";
+  action: "upsertEntity" | "addComment" | "emitRegisterEntry" | "mutateEntities";
   target: string;
   reason: string;
 }
@@ -312,6 +323,8 @@ export interface EntityDef {
   label: string;
   pluralLabel: string;
   description: string;
+  /** Consistency track: "causal" (default for ledgers/invariants) or "crdt" (opt-in multi-writer merge) */
+  consistency?: ConsistencyMode;
   /** Record field used as readable title in tables and refs */
   titleField: string;
   traits: readonly string[];
@@ -495,11 +508,15 @@ export type InferFieldValue<F extends FieldDef> = F["type"] extends "number" | "
   ? number
   : F["type"] extends "boolean"
     ? boolean
-    : F["type"] extends "enum"
-      ? F["options"] extends readonly (infer O)[]
-        ? O
-        : string
-      : string;
+    : F["type"] extends "list"
+      ? unknown[]
+      : F["type"] extends "struct"
+        ? Record<string, unknown>
+        : F["type"] extends "enum"
+          ? F["options"] extends readonly (infer O)[]
+            ? O
+            : string
+          : string;
 
 export type InferFieldsPayload<TFields extends readonly FieldDef[]> = {
   [F in TFields[number] as F extends { required: true } ? F["name"] : never]: InferFieldValue<F>;

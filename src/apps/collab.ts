@@ -4,6 +4,7 @@
  */
 
 import { defineAppHandler } from "../kernel/engine";
+import { normalizeHandle } from "../kernel/identity";
 import { defineApp, defineEntity, defineIntent } from "../kernel/ir";
 import { defineAppPackage } from "../kernel/registry";
 
@@ -118,6 +119,39 @@ export const collabHandler = defineAppHandler(collabApp, {
 export const collabPackage = defineAppPackage({
   def: collabApp,
   handler: collabHandler,
+  envelope: {
+    safeIntents: ["collab.createNote"],
+    translators: [
+      (input) => {
+        if (input.kind !== "receipt") return null;
+        const senderHandle = normalizeHandle(input.fromAlias) || `@${input.fromCell}`;
+        const d = input.recordData ?? {};
+        const passRef = String(d.alias ?? `RCP-${Date.now().toString(36).slice(-4).toUpperCase()}`);
+        const slug = passRef.toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 24) || "pass";
+        const summaryText = String(
+          input.message ?? `Receipt ${passRef} from ${senderHandle} (@${input.fromCell})`,
+        ).trim();
+        const lines = [
+          `# ${summaryText}`,
+          ``,
+          `From: ${senderHandle} (@${input.fromCell})`,
+          ...(d.arrivalSecrets ? [`Arrival: ${String(d.arrivalSecrets)}`] : []),
+          ...(input.sourceEntityId && input.sourceRecordId
+            ? [`[[embed:@${input.fromCell}/${input.sourceEntityId}:${input.sourceRecordId}]]`]
+            : []),
+        ];
+        return {
+          kind: "receipt",
+          summary: summaryText,
+          suggestedIntentId: "collab.createNote",
+          suggestedPayload: {
+            alias: `#receipt-${slug}`,
+            content: lines.join("\n"),
+          },
+        };
+      },
+    ],
+  },
   seedIntents: [
     {
       intentId: "collab.createNote",

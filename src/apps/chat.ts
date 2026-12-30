@@ -5,6 +5,7 @@
  */
 
 import { defineAppHandler } from "../kernel/engine";
+import { normalizeHandle } from "../kernel/identity";
 import {
   defineApp,
   defineEntity,
@@ -604,6 +605,27 @@ export const chatHandler = defineAppHandler(chatApp, {
 export const chatPackage = defineAppPackage({
   def: chatApp,
   handler: chatHandler,
+  envelope: {
+    safeIntents: ["chat.sendMessage"],
+    fallbackTranslators: [
+      (input) => {
+        const senderHandle = normalizeHandle(input.fromAlias) || `@${input.fromCell}`;
+        const msgText = String(input.message ?? "Hello from our linked Space!").trim();
+        return {
+          kind: "message",
+          summary: msgText,
+          suggestedIntentId: "chat.sendMessage",
+          suggestedPayload: {
+            roomKey: "#general",
+            roomLabel: "#general",
+            scopeKind: "workspace",
+            kind: "message",
+            body: `[Envelope from ${senderHandle} · @${input.fromCell}] ${msgText}`,
+          },
+        };
+      },
+    ],
+  },
   seedIntents: [
     {
       intentId: "chat.createChannel",

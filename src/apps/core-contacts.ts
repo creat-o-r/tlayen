@@ -378,6 +378,29 @@ export const coreContactsHandler = defineAppHandler(coreContactsApp, {
 export const coreContactsPackage = defineAppPackage({
   def: coreContactsApp,
   handler: coreContactsHandler,
+  envelope: {
+    safeIntents: ["core.createContact", "core.addComment"],
+    translators: [
+      (input) => {
+        if (input.kind !== "contact-card") return null;
+        const senderHandle = normalizeHandle(input.fromAlias) || `@${input.fromCell}`;
+        return {
+          kind: "contact-card",
+          summary: `Handle & key card from ${senderHandle} (Space @${input.fromCell})${input.message ? ` — ${input.message}` : ""}`,
+          suggestedIntentId: "core.createContact",
+          suggestedPayload: {
+            alias: senderHandle,
+            type: "partner",
+            remoteCell: `@${input.fromCell}`,
+            ...(input.senderPubKey ? { signingPubKey: input.senderPubKey } : {}),
+            notes: input.message
+              ? `${input.message} (Linked Space @${input.fromCell})`
+              : `Federated handle linked to Space @${input.fromCell}.`,
+          },
+        };
+      },
+    ],
+  },
   seedIntents: [
     {
       intentId: "core.createContact",

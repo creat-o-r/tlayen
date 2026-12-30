@@ -951,6 +951,7 @@ export async function createLocalDevServer({ port = Number(process.env.PORT || 8
               causality: input.causality,
               lens: auth.lens,
               maxAgentHops: auth.lens?.maxHops,
+              allowExplicitEventId: false,
             });
             const st = await buildState(cell, auth);
             if (!resEv.deduplicated) {

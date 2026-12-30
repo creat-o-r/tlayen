@@ -29,10 +29,18 @@ function fieldToJsonSchema(field: FieldDef): Record<string, unknown> {
     case "email":
     case "date":
     case "ref":
+    case "handle":
+    case "blobRef":
       prop.type = "string";
       if (field.refTrait && !String(prop.description).includes(field.refTrait)) {
         prop.description = `${String(prop.description)} (Ref with trait ${field.refTrait})`;
       }
+      break;
+    case "list":
+      prop.type = "array";
+      break;
+    case "struct":
+      prop.type = "object";
       break;
     case "number":
     case "currency":

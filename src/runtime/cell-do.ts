@@ -245,19 +245,6 @@ const MAX_ALIAS_CHARS = 80;
 const MAX_CONTENT_CHARS = 65536;
 const MAX_PENDING_UNSIGNED_INBOUND_ENVELOPES = 100;
 
-const SAFE_ENVELOPE_INTENTS = new Set([
-  "core.createContact",
-  "core.addComment",
-  "collab.createNote",
-  "business.createOrder",
-  "business.recordExpense",
-  "trade.createListing",
-  "chat.sendMessage",
-  "tour.createBooking",
-  "tour.createStop",
-  "tour.createHostInvite",
-]);
-
 export class SovereignCellDO extends DurableObject<Env> {
   private readonly store: SqliteFactLogStore;
   private readonly mcpSseControllers = new Set<ReadableStreamDefaultController<Uint8Array>>();
@@ -1938,6 +1925,7 @@ export class SovereignCellDO extends DurableObject<Env> {
         causality: input.causality,
         lens: input.lens,
         maxAgentHops: input.lens?.maxHops,
+        allowExplicitEventId: false,
       });
       if (!deduplicated && input.intentId === "collab.updateNote") {
         const noteId = String(input.payload?.id ?? "").trim();
@@ -2685,16 +2673,19 @@ export class SovereignCellDO extends DurableObject<Env> {
       }
       const recData = srcEntity && srcRecord ? proj.entities[srcEntity]?.[srcRecord]?.data : undefined;
       const fromAlias = sanitizeAlias(parsed.fromAlias ?? `@${id}`);
-      const spec = buildCrossSpacePayloadSpec({
-        fromCell: id,
-        fromAlias,
-        senderPubKey: parsed.senderPubKey,
-        kind: parsed.kind ?? "message",
-        message: parsed.message,
-        sourceEntityId: srcEntity || undefined,
-        sourceRecordId: srcRecord || undefined,
-        recordData: recData,
-      });
+      const spec = buildCrossSpacePayloadSpec(
+        {
+          fromCell: id,
+          fromAlias,
+          senderPubKey: parsed.senderPubKey,
+          kind: parsed.kind ?? "message",
+          message: parsed.message,
+          sourceEntityId: srcEntity || undefined,
+          sourceRecordId: srcRecord || undefined,
+          recordData: recData,
+        },
+        APP_REGISTRY.getEnvelopeTranslators(),
+      );
       wire = await createSignedEnvelope({
         fromCell: id,
         toCell,
@@ -3016,7 +3007,8 @@ export class SovereignCellDO extends DurableObject<Env> {
 
       if (env.kind !== "contact-card") {
         const targetIntent = env.suggestedIntentId || "";
-        if (targetIntent && !SAFE_ENVELOPE_INTENTS.has(targetIntent)) {
+        const safeEnvelopeIntents = APP_REGISTRY.getSafeEnvelopeIntents();
+        if (targetIntent && !safeEnvelopeIntents.has(targetIntent)) {
           return {
             ok: false,
             status: 403,

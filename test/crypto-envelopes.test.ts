@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createCellEngine, installApps } from "../src/apps";
+import { APP_REGISTRY, createCellEngine, installApps } from "../src/apps";
 import {
   evaluateAccess,
   extractCapabilityGrantJti,
@@ -184,21 +184,24 @@ describe("Stage 1 & 2: Cryptographic @handles (ECDSA P-256) & Cross-Space Envelo
     const senderKeys = await generateHandleSigningKeyPair();
     const attackerKeys = await generateHandleSigningKeyPair();
 
-    const spec = buildCrossSpacePayloadSpec({
-      fromCell: "roastery",
-      fromAlias: "@alice",
-      senderPubKey: senderKeys.pubKeyToken,
-      kind: "order",
-      sourceEntityId: "business.order",
-      sourceRecordId: "ord-701",
-      recordData: {
-        orderCode: "PO-701",
-        direction: "purchase",
-        summary: "Green coffee beans",
-        totalAmount: 1800,
-        dueDate: "2026-03-17",
+    const spec = buildCrossSpacePayloadSpec(
+      {
+        fromCell: "roastery",
+        fromAlias: "@alice",
+        senderPubKey: senderKeys.pubKeyToken,
+        kind: "order",
+        sourceEntityId: "business.order",
+        sourceRecordId: "ord-701",
+        recordData: {
+          orderCode: "PO-701",
+          direction: "purchase",
+          summary: "Green coffee beans",
+          totalAmount: 1800,
+          dueDate: "2026-03-17",
+        },
       },
-    });
+      APP_REGISTRY.getEnvelopeTranslators(),
+    );
 
     // Purchase Order from @roastery automatically flips to draft Sales Order for @pacific-supply
     expect(spec.suggestedIntentId).toBe("business.createOrder");
@@ -856,29 +859,33 @@ describe("Stage 1 & 2: Cryptographic @handles (ECDSA P-256) & Cross-Space Envelo
 
   it("translates booking, receipt, listing, and invite cross-cell envelopes while stripping private host fields from listings", async () => {
     const hostKeys = await generateHandleSigningKeyPair();
+    const translators = APP_REGISTRY.getEnvelopeTranslators();
 
-    const listingSpec = buildCrossSpacePayloadSpec({
-      fromCell: "orchard-home",
-      fromAlias: "@orchard",
-      kind: "listing",
-      sourceEntityId: "tour.stop",
-      sourceRecordId: "stop-1",
-      recordData: {
-        alias: "#orchard-stop",
-        title: "Orchard Walk",
-        region: "Northland",
-        town: "Kerikeri",
-        datesText: "Feb 1–2, 2027",
-        startDate: "2027-02-01",
-        endDate: "2027-02-02",
-        stewardAlias: "@orchard",
-        bankAccountNumber: "02-0123-0456789-00",
-        bankTitle: "Secret Bank",
-        arrivalSecrets: "Gate code 9999",
-        hostEmail: "private@example.com",
-        hostPhone: "021000999",
+    const listingSpec = buildCrossSpacePayloadSpec(
+      {
+        fromCell: "orchard-home",
+        fromAlias: "@orchard",
+        kind: "listing",
+        sourceEntityId: "tour.stop",
+        sourceRecordId: "stop-1",
+        recordData: {
+          alias: "#orchard-stop",
+          title: "Orchard Walk",
+          region: "Northland",
+          town: "Kerikeri",
+          datesText: "Feb 1–2, 2027",
+          startDate: "2027-02-01",
+          endDate: "2027-02-02",
+          stewardAlias: "@orchard",
+          bankAccountNumber: "02-0123-0456789-00",
+          bankTitle: "Secret Bank",
+          arrivalSecrets: "Gate code 9999",
+          hostEmail: "private@example.com",
+          hostPhone: "021000999",
+        },
       },
-    });
+      translators,
+    );
     expect(listingSpec.kind).toBe("listing");
     expect(listingSpec.suggestedIntentId).toBe("tour.createStop");
     expect(listingSpec.suggestedPayload.hostCell).toBe("@orchard-home");
@@ -888,33 +895,42 @@ describe("Stage 1 & 2: Cryptographic @handles (ECDSA P-256) & Cross-Space Envelo
     expect(listingSpec.suggestedPayload.hostEmail).toBeUndefined();
     expect(listingSpec.suggestedPayload.hostPhone).toBeUndefined();
 
-    const bookingSpec = buildCrossSpacePayloadSpec({
-      fromCell: "van-life",
-      fromAlias: "@maya",
-      kind: "booking",
-      recordData: { alias: "PASS-42", stopRef: "stop-1", partySize: 2, totalNzdDue: 60 },
-    });
+    const bookingSpec = buildCrossSpacePayloadSpec(
+      {
+        fromCell: "van-life",
+        fromAlias: "@maya",
+        kind: "booking",
+        recordData: { alias: "PASS-42", stopRef: "stop-1", partySize: 2, totalNzdDue: 60 },
+      },
+      translators,
+    );
     expect(bookingSpec.suggestedIntentId).toBe("tour.createBooking");
     expect(bookingSpec.suggestedPayload.guestCell).toBe("@van-life");
 
-    const receiptSpec = buildCrossSpacePayloadSpec({
-      fromCell: "orchard-home",
-      fromAlias: "@orchard",
-      kind: "receipt",
-      sourceEntityId: "tour.booking",
-      sourceRecordId: "b-1",
-      message: "Confirmed PASS-42",
-      recordData: { alias: "PASS-42", arrivalSecrets: "Gate code 9999" },
-    });
+    const receiptSpec = buildCrossSpacePayloadSpec(
+      {
+        fromCell: "orchard-home",
+        fromAlias: "@orchard",
+        kind: "receipt",
+        sourceEntityId: "tour.booking",
+        sourceRecordId: "b-1",
+        message: "Confirmed PASS-42",
+        recordData: { alias: "PASS-42", arrivalSecrets: "Gate code 9999" },
+      },
+      translators,
+    );
     expect(receiptSpec.suggestedIntentId).toBe("collab.createNote");
     expect(String(receiptSpec.suggestedPayload.content)).toContain("Gate code 9999");
 
-    const inviteSpec = buildCrossSpacePayloadSpec({
-      fromCell: "tour-hub",
-      fromAlias: "@steward",
-      kind: "invite",
-      recordData: { recipientAlias: "@orchard", suggestedRegion: "Northland" },
-    });
+    const inviteSpec = buildCrossSpacePayloadSpec(
+      {
+        fromCell: "tour-hub",
+        fromAlias: "@steward",
+        kind: "invite",
+        recordData: { recipientAlias: "@orchard", suggestedRegion: "Northland" },
+      },
+      translators,
+    );
     expect(inviteSpec.suggestedIntentId).toBe("tour.createHostInvite");
     expect(inviteSpec.suggestedPayload.targetCell).toBe("@tour-hub");
 

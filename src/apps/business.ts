@@ -7,6 +7,7 @@
  */
 
 import { defineAppHandler } from "../kernel/engine";
+import { normalizeHandle } from "../kernel/identity";
 import {
   defineApp,
   defineEntity,
@@ -717,6 +718,65 @@ export const businessHandler = defineAppHandler(businessApp, {
 export const businessPackage = defineAppPackage({
   def: businessApp,
   handler: businessHandler,
+  envelope: {
+    safeIntents: ["business.createOrder", "business.recordExpense"],
+    translators: [
+      (input) => {
+        if (input.kind !== "order" && input.sourceEntityId !== "business.order") return null;
+        const senderHandle = normalizeHandle(input.fromAlias) || `@${input.fromCell}`;
+        const today = new Date().toISOString().slice(0, 10);
+        const d = input.recordData ?? {};
+        const srcDir = String(d.direction ?? "purchase");
+        const flippedDir = srcDir === "purchase" ? "sale" : "purchase";
+        const orderCode = String(d.orderCode ?? `ORD-${Date.now().toString(36).slice(-4).toUpperCase()}`);
+        const totalAmount = Math.max(0, Number(d.totalAmount ?? 0));
+        const dueDate =
+          typeof d.dueDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d.dueDate) ? d.dueDate : today;
+        const summaryText = String(
+          d.summary ?? input.message ?? `Cross-space ${flippedDir} order ${orderCode}`,
+        );
+        return {
+          kind: "order",
+          summary: `${srcDir === "purchase" ? "Purchase Order" : "Sales Order"} ${orderCode}: ${summaryText} (${totalAmount})`,
+          suggestedIntentId: "business.createOrder",
+          suggestedPayload: {
+            orderCode,
+            direction: flippedDir,
+            counterpartyRef: senderHandle,
+            summary: `${summaryText} (from @${input.fromCell})`,
+            totalAmount,
+            effectiveDate: today,
+            dueDate,
+            status: "draft",
+          },
+        };
+      },
+      (input) => {
+        if (input.kind !== "invoice" && input.sourceEntityId !== "invoicing.invoice") return null;
+        const senderHandle = normalizeHandle(input.fromAlias) || `@${input.fromCell}`;
+        const today = new Date().toISOString().slice(0, 10);
+        const d = input.recordData ?? {};
+        const invNo = String(d.invoiceNumber ?? `INV-${Date.now().toString(36).slice(-4).toUpperCase()}`);
+        const totalAmount = Math.max(0.01, Number(d.totalAmount ?? 1));
+        const dueDate =
+          typeof d.dueDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d.dueDate) ? d.dueDate : today;
+        return {
+          kind: "invoice",
+          summary: `Invoice ${invNo} from ${senderHandle} (@${input.fromCell}) for ${totalAmount}`,
+          suggestedIntentId: "business.recordExpense",
+          suggestedPayload: {
+            expenseCode: `BILL-${invNo}`,
+            vendorRef: senderHandle,
+            costCategory: "materials",
+            amount: totalAmount,
+            effectiveDate: today,
+            dueDate,
+            note: `Inbound invoice ${invNo} from ${senderHandle} (@${input.fromCell})`,
+          },
+        };
+      },
+    ],
+  },
   seedIntents: [
     {
       intentId: "business.createUnit",

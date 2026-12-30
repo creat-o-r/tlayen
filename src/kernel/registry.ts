@@ -4,6 +4,7 @@
  */
 
 import type { AppRuntimeHandler, TypedAppRuntimeHandler } from "./engine";
+import type { EnvelopeTranslator } from "./envelope";
 import type {
   AppDef,
   CellProjection,
@@ -11,12 +12,20 @@ import type {
   NormalizedAppCapabilities,
   NormalizedAppScopeManifest,
 } from "./ir";
+import type { StoredEvent } from "./storage";
+
+export interface AppEnvelopeConfig {
+  safeIntents?: readonly string[];
+  translators?: readonly EnvelopeTranslator[];
+  fallbackTranslators?: readonly EnvelopeTranslator[];
+}
 
 export interface SurfacePageMeta {
   title?: string;
   description?: string;
   canonicalPath?: string;
   visitorMode?: boolean;
+  jsonLd?: Record<string, unknown> | Record<string, unknown>[];
 }
 
 export interface SurfaceRouteEntry {
@@ -76,6 +85,11 @@ export interface AppPackage {
   handler: AppRuntimeHandler;
   seedIntents?: SeedIntentSpec[];
   surfaceAdapter?: AppSurfaceAdapter;
+  envelope?: AppEnvelopeConfig;
+  /** Optional intent schema versions stamped onto committed events */
+  intentVersions?: Readonly<Record<string, number>>;
+  /** Pure lossless event upcaster executed during replay before handler.applyEvent */
+  upcastEvent?: (event: StoredEvent) => StoredEvent;
 }
 
 export function defineAppPackage<const TDef extends AppDef>(pkg: {
@@ -83,6 +97,9 @@ export function defineAppPackage<const TDef extends AppDef>(pkg: {
   handler: TypedAppRuntimeHandler<TDef> | AppRuntimeHandler;
   seedIntents?: SeedIntentSpec[];
   surfaceAdapter?: AppSurfaceAdapter;
+  envelope?: AppEnvelopeConfig;
+  intentVersions?: Readonly<Record<string, number>>;
+  upcastEvent?: (event: StoredEvent) => StoredEvent;
 }): AppPackage & { readonly def: TDef } {
   return pkg as AppPackage & { readonly def: TDef };
 }
@@ -126,6 +143,30 @@ export class AppRegistry {
 
   listPackages(): AppPackage[] {
     return Array.from(this.packages.values());
+  }
+
+  getSafeEnvelopeIntents(): Set<string> {
+    const safe = new Set<string>();
+    for (const pkg of this.packages.values()) {
+      for (const intentId of pkg.envelope?.safeIntents ?? []) {
+        safe.add(intentId);
+      }
+    }
+    return safe;
+  }
+
+  getEnvelopeTranslators(): EnvelopeTranslator[] {
+    const primary: EnvelopeTranslator[] = [];
+    const fallback: EnvelopeTranslator[] = [];
+    for (const pkg of this.packages.values()) {
+      if (pkg.envelope?.translators?.length) {
+        primary.push(...pkg.envelope.translators);
+      }
+      if (pkg.envelope?.fallbackTranslators?.length) {
+        fallback.push(...pkg.envelope.fallbackTranslators);
+      }
+    }
+    return [...primary, ...fallback];
   }
 
   listCatalog(): AppCatalogEntry[] {

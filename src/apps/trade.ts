@@ -7,6 +7,7 @@
  */
 
 import { defineAppHandler, type AppRuntimeHandler } from "../kernel/engine";
+import { normalizeHandle } from "../kernel/identity";
 import {
   defineApp,
   defineEntity,
@@ -869,6 +870,34 @@ export const tradeHandler = defineAppHandler(tradeApp, {
 export const tradePackage = defineAppPackage({
   def: tradeApp,
   handler: tradeHandler,
+  envelope: {
+    safeIntents: ["trade.createListing"],
+    translators: [
+      (input) => {
+        if (input.kind !== "trade-offer" && input.sourceEntityId !== "trade.listing") return null;
+        const senderHandle = normalizeHandle(input.fromAlias) || `@${input.fromCell}`;
+        const d = input.recordData ?? {};
+        const tag = normalizeHandle(d.alias ?? "#cross-offer", "#") || "#cross-offer";
+        const creditValue = Math.max(0, Number(d.creditValue ?? 10));
+        return {
+          kind: "trade-offer",
+          summary: `Trade offer ${tag} from ${senderHandle} (@${input.fromCell}) · ${creditValue} ${String(d.creditUnit ?? "credits")}`,
+          suggestedIntentId: "trade.createListing",
+          suggestedPayload: {
+            alias: tag,
+            participantRef: senderHandle,
+            listingType: String(d.listingType ?? "offer") === "need" ? "need" : "offer",
+            category: String(d.category ?? "goods"),
+            quantity: Math.max(1, Number(d.quantity ?? 1)),
+            unit: String(d.unit ?? "unit"),
+            creditValue,
+            creditUnit: String(d.creditUnit ?? "credits"),
+            details: String(d.details ?? input.message ?? `Cross-space offer from @${input.fromCell}`),
+          },
+        };
+      },
+    ],
+  },
   seedIntents: [
     {
       intentId: "core.createContact",

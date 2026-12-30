@@ -222,11 +222,7 @@ export async function verifyEnvelopeIntegrity(
   return { valid: true, verifiedSignature: false };
 }
 
-/**
- * Translates a local record (Purchase/Sales Order, Invoice, Trade Listing) or direct message
- * into a cross-Space schema-typed Envelope draft ready for signing & delivery.
- */
-export function buildCrossSpacePayloadSpec(input: {
+export interface EnvelopeTranslateInput {
   fromCell: string;
   fromAlias: string;
   senderPubKey?: string;
@@ -235,214 +231,35 @@ export function buildCrossSpacePayloadSpec(input: {
   sourceEntityId?: string;
   sourceRecordId?: string;
   recordData?: Record<string, unknown>;
-}): {
+}
+
+export interface EnvelopePayloadSpec {
   kind: EnvelopeKind;
   summary: string;
   suggestedIntentId: string;
   suggestedPayload: Record<string, unknown>;
-} {
+}
+
+export type EnvelopeTranslator = (input: EnvelopeTranslateInput) => EnvelopePayloadSpec | null;
+
+/**
+ * Pure Circle-0 Envelope translator dispatcher: delegates domain-specific translation
+ * to app-registered `AppPackage.envelope.translators` with zero domain coupling in Kernel.
+ */
+export function buildCrossSpacePayloadSpec(
+  input: EnvelopeTranslateInput,
+  translators: readonly EnvelopeTranslator[] = [],
+): EnvelopePayloadSpec {
+  for (const translate of translators) {
+    const matched = translate(input);
+    if (matched) return matched;
+  }
   const senderHandle = normalizeHandle(input.fromAlias) || `@${input.fromCell}`;
-  const today = new Date().toISOString().slice(0, 10);
-  const d = input.recordData ?? {};
-
-  if (input.kind === "order" || input.sourceEntityId === "business.order") {
-    const srcDir = String(d.direction ?? "purchase");
-    const flippedDir = srcDir === "purchase" ? "sale" : "purchase";
-    const orderCode = String(d.orderCode ?? `ORD-${Date.now().toString(36).slice(-4).toUpperCase()}`);
-    const totalAmount = Math.max(0, Number(d.totalAmount ?? 0));
-    const dueDate = typeof d.dueDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d.dueDate) ? d.dueDate : today;
-    const summaryText = String(d.summary ?? input.message ?? `Cross-space ${flippedDir} order ${orderCode}`);
-    return {
-      kind: "order",
-      summary: `${srcDir === "purchase" ? "Purchase Order" : "Sales Order"} ${orderCode}: ${summaryText} (${totalAmount})`,
-      suggestedIntentId: "business.createOrder",
-      suggestedPayload: {
-        orderCode,
-        direction: flippedDir,
-        counterpartyRef: senderHandle,
-        summary: `${summaryText} (from @${input.fromCell})`,
-        totalAmount,
-        effectiveDate: today,
-        dueDate,
-        status: "draft",
-      },
-    };
-  }
-
-  if (input.kind === "invoice" || input.sourceEntityId === "invoicing.invoice") {
-    const invNo = String(d.invoiceNumber ?? `INV-${Date.now().toString(36).slice(-4).toUpperCase()}`);
-    const totalAmount = Math.max(0.01, Number(d.totalAmount ?? 1));
-    const dueDate = typeof d.dueDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d.dueDate) ? d.dueDate : today;
-    return {
-      kind: "invoice",
-      summary: `Invoice ${invNo} from ${senderHandle} (@${input.fromCell}) for ${totalAmount}`,
-      suggestedIntentId: "business.recordExpense",
-      suggestedPayload: {
-        expenseCode: `BILL-${invNo}`,
-        vendorRef: senderHandle,
-        costCategory: "materials",
-        amount: totalAmount,
-        effectiveDate: today,
-        dueDate,
-        note: `Inbound invoice ${invNo} from ${senderHandle} (@${input.fromCell})`,
-      },
-    };
-  }
-
-  if (input.kind === "trade-offer" || input.sourceEntityId === "trade.listing") {
-    const tag = normalizeHandle(d.alias ?? "#cross-offer", "#") || "#cross-offer";
-    const creditValue = Math.max(0, Number(d.creditValue ?? 10));
-    return {
-      kind: "trade-offer",
-      summary: `Trade offer ${tag} from ${senderHandle} (@${input.fromCell}) · ${creditValue} ${String(d.creditUnit ?? "credits")}`,
-      suggestedIntentId: "trade.createListing",
-      suggestedPayload: {
-        alias: tag,
-        participantRef: senderHandle,
-        listingType: String(d.listingType ?? "offer") === "need" ? "need" : "offer",
-        category: String(d.category ?? "goods"),
-        quantity: Math.max(1, Number(d.quantity ?? 1)),
-        unit: String(d.unit ?? "unit"),
-        creditValue,
-        creditUnit: String(d.creditUnit ?? "credits"),
-        details: String(d.details ?? input.message ?? `Cross-space offer from @${input.fromCell}`),
-      },
-    };
-  }
-
-  if (input.kind === "receipt") {
-    const passRef = String(d.alias ?? `RCP-${Date.now().toString(36).slice(-4).toUpperCase()}`);
-    const slug = passRef.toLowerCase().replace(/[^a-z0-9_-]/g, "").slice(0, 24) || "pass";
-    const summaryText = String(input.message ?? `Receipt ${passRef} from ${senderHandle} (@${input.fromCell})`).trim();
-    const lines = [
-      `# ${summaryText}`,
-      ``,
-      `From: ${senderHandle} (@${input.fromCell})`,
-      ...(d.arrivalSecrets ? [`Arrival: ${String(d.arrivalSecrets)}`] : []),
-      ...(input.sourceEntityId && input.sourceRecordId
-        ? [`[[embed:@${input.fromCell}/${input.sourceEntityId}:${input.sourceRecordId}]]`]
-        : []),
-    ];
-    return {
-      kind: "receipt",
-      summary: summaryText,
-      suggestedIntentId: "collab.createNote",
-      suggestedPayload: {
-        alias: `#receipt-${slug}`,
-        content: lines.join("\n"),
-      },
-    };
-  }
-
-  if (input.kind === "booking" || input.sourceEntityId === "tour.booking") {
-    const passRef = String(d.alias ?? `PASS-${Date.now().toString(36).slice(-4).toUpperCase()}`);
-    const partySize = Math.max(1, Math.round(Number(d.partySize ?? 1)));
-    const totalNzdDue = Math.max(0, Number(d.totalNzdDue ?? 0));
-    const sumText = input.message || `Booking ${passRef} from ${senderHandle} (@${input.fromCell}) · party ${partySize}${totalNzdDue > 0 ? ` · ${totalNzdDue} NZD` : ""}`;
-    return {
-      kind: "booking",
-      summary: sumText,
-      suggestedIntentId: "tour.createBooking",
-      suggestedPayload: {
-        alias: passRef,
-        ...(d.stopRef ? { stopRef: String(d.stopRef) } : {}),
-        guestAlias: String(d.guestAlias ?? senderHandle),
-        guestCell: `@${input.fromCell}`,
-        ...(d.guestEmail ? { guestEmail: String(d.guestEmail) } : {}),
-        ...(d.guestPhone ? { guestPhone: String(d.guestPhone) } : {}),
-        partySize,
-        ...(d.podPayMode ? { podPayMode: String(d.podPayMode) } : {}),
-        ...(d.sessionRefsCsv ? { sessionRefsCsv: String(d.sessionRefsCsv) } : {}),
-        ...(d.stayRef ? { stayRef: String(d.stayRef) } : {}),
-        ...(d.stayNights !== undefined ? { stayNights: Math.max(0, Number(d.stayNights)) } : {}),
-        ...(d.dietaryNotes ? { dietaryNotes: String(d.dietaryNotes) } : {}),
-        ...(d.swapOfferings ? { swapOfferings: String(d.swapOfferings) } : {}),
-        ...(d.paymentMethod ? { paymentMethod: String(d.paymentMethod) } : {}),
-        totalNzdDue,
-        ...(d.requestedDate ? { requestedDate: String(d.requestedDate) } : {}),
-        ...(d.requestedTime ? { requestedTime: String(d.requestedTime) } : {}),
-        ...(d.timeRequestNote ? { timeRequestNote: String(d.timeRequestNote) } : {}),
-      },
-    };
-  }
-
-  if (input.kind === "listing" || input.sourceEntityId === "tour.stop") {
-    const title = String(d.title ?? input.message ?? `Stop listing from @${input.fromCell}`).trim();
-    const slug = String(d.alias ?? `#stop-${input.fromCell}`).trim();
-    // Privacy invariant: NEVER forward private settlement or arrival fields from a Host Cell.
-    return {
-      kind: "listing",
-      summary: `Stop listing "${title}" from ${senderHandle} (@${input.fromCell})`,
-      suggestedIntentId: "tour.createStop",
-      suggestedPayload: {
-        alias: slug.startsWith("#") ? slug : `#${slug}`,
-        title,
-        ...(d.legRef ? { legRef: String(d.legRef) } : {}),
-        region: String(d.region ?? ""),
-        town: String(d.town ?? ""),
-        datesText: String(d.datesText ?? d.startDate ?? today),
-        startDate: String(d.startDate ?? today),
-        endDate: String(d.endDate ?? d.startDate ?? today),
-        ...(d.landScale ? { landScale: String(d.landScale) } : {}),
-        ...(d.publicArea ? { publicArea: String(d.publicArea) } : {}),
-        ...(d.landVision ? { landVision: String(d.landVision) } : {}),
-        ...(d.siteHistory ? { siteHistory: String(d.siteHistory) } : {}),
-        ...(d.featuresCsv ? { featuresCsv: String(d.featuresCsv) } : {}),
-        ...(d.heroImage ? { heroImage: String(d.heroImage) } : {}),
-        stewardAlias: String(d.stewardAlias ?? senderHandle),
-        ...(d.hostBio ? { hostBio: String(d.hostBio) } : {}),
-        ...(d.hostAvatar ? { hostAvatar: String(d.hostAvatar) } : {}),
-        hostCell: `@${input.fromCell}`,
-      },
-    };
-  }
-
-  if (input.kind === "invite" || input.sourceEntityId === "tour.hostInvite") {
-    const recipient = normalizeHandle(d.recipientAlias ?? "@grower", "@") || "@grower";
-    const note = String(d.inviteNote ?? input.message ?? `You're invited to host from @${input.fromCell}`).trim();
-    return {
-      kind: "invite",
-      summary: `Host invite from ${senderHandle} (@${input.fromCell}) for ${recipient}`,
-      suggestedIntentId: "tour.createHostInvite",
-      suggestedPayload: {
-        ...(d.alias ? { alias: String(d.alias) } : {}),
-        inviterAlias: senderHandle,
-        recipientAlias: recipient,
-        ...(d.suggestedRegion ? { suggestedRegion: String(d.suggestedRegion) } : {}),
-        targetCell: `@${input.fromCell}`,
-        inviteNote: note,
-      },
-    };
-  }
-
-  if (input.kind === "contact-card") {
-    return {
-      kind: "contact-card",
-      summary: `Handle & key card from ${senderHandle} (Space @${input.fromCell})${input.message ? ` — ${input.message}` : ""}`,
-      suggestedIntentId: "core.createContact",
-      suggestedPayload: {
-        alias: senderHandle,
-        type: "partner",
-        remoteCell: `@${input.fromCell}`,
-        ...(input.senderPubKey ? { signingPubKey: input.senderPubKey } : {}),
-        notes: input.message
-          ? `${input.message} (Linked Space @${input.fromCell})`
-          : `Federated handle linked to Space @${input.fromCell}.`,
-      },
-    };
-  }
-
-  const msgText = String(input.message ?? "Hello from our linked Space!").trim();
+  const msgText = String(input.message ?? `Envelope from ${senderHandle} (@${input.fromCell})`).trim();
   return {
-    kind: "message",
+    kind: VALID_KINDS.has(input.kind) ? input.kind : "message",
     summary: msgText,
-    suggestedIntentId: "chat.sendMessage",
-    suggestedPayload: {
-      roomKey: "#general",
-      roomLabel: "#general",
-      scopeKind: "workspace",
-      kind: "message",
-      body: `[Envelope from ${senderHandle} · @${input.fromCell}] ${msgText}`,
-    },
+    suggestedIntentId: "",
+    suggestedPayload: {},
   };
 }
