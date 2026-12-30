@@ -923,12 +923,22 @@ async function main() {
     assert.equal(Object.keys(bunAfterRestart.json.projection.entities["collab.note"] ?? {}).length, 3);
     console.log("  ✓ Bun SQLite restart durability verified (identical headHash & 3 notes persisted on disk)");
 
-    // 7. Milestone 2 Live Chaos Gate: Cloudflare DO /archive status + 4-of-6 Reed-Solomon Chaos Recovery into Bun SQLite
-    console.log("\n[Milestone 2 Chaos Gate] Cloudflare DO → 4-of-6 Reed-Solomon Archive → Bit-Rot/Loss → Bun SQLite Recovery");
-    const cfArchiveStatus = await apiJson(cfUrl, `/api/cells/${migCell}/archive`);
+    // 7. Milestone 2 Live Chaos Gate: 3-Host /archive Parity + 4-of-6 Reed-Solomon Chaos Recovery into Bun SQLite
+    console.log("\n[Milestone 2 Chaos Gate] 3-Host /archive Parity → 4-of-6 Reed-Solomon Archive → Bit-Rot/Loss → Bun SQLite Recovery");
+    const [cfArchiveStatus, nodeArchiveStatus, bunArchiveStatus] = await Promise.all([
+      apiJson(cfUrl, `/api/cells/${migCell}/archive`),
+      apiJson(nodeUrl, `/api/cells/${migCell}/archive`),
+      apiJson(bunUrl, `/api/cells/${migCell}/archive`),
+    ]);
     assert.equal(cfArchiveStatus.status, 200, `Cloudflare DO /archive failed: ${cfArchiveStatus.text}`);
+    assert.equal(nodeArchiveStatus.status, 200, `Node 22 /archive failed: ${nodeArchiveStatus.text}`);
+    assert.equal(bunArchiveStatus.status, 200, `Bun 1.2 /archive failed: ${bunArchiveStatus.text}`);
     assert.equal(cfArchiveStatus.json.cellId, migCell);
-    console.log(`  ✓ Cloudflare DO GET /archive verified (configuredSinks: ${cfArchiveStatus.json.configuredSinks?.length ?? 0})`);
+    assert.equal(nodeArchiveStatus.json.cellId, migCell);
+    assert.equal(bunArchiveStatus.json.cellId, migCell);
+    console.log(
+      `  ✓ 3-Host GET /archive parity verified across Cloudflare DO, Node 22 & Bun 1.2 (configuredSinks: ${cfArchiveStatus.json.configuredSinks?.length ?? 0})`,
+    );
 
     const cfLatestExport = await apiJson(cfUrl, `/api/cells/${migCell}/export`);
     assert.equal(cfLatestExport.status, 200);
@@ -978,8 +988,8 @@ async function main() {
     assert.equal(scrubReport.unrecoverableCount, 0);
     console.log("  ✓ Autonomous cold-archive bit-rot scrubber auto-healed all 3 injected disk faults");
 
-    // 8. Milestone 3 Live Gate: Reverse-Proxy Custom-Domain SSR, JSON-LD, Web Importer & 3-Tier Identity Ladder
-    console.log("\n[Milestone 3 Live Gate] Reverse-Proxy Custom-Domain SSR + Web Importer + 3-Tier Identity Ladder");
+    // 8. Milestone 3 Live Gate: Reverse-Proxy Custom-Domain SSR, RFC 7239 Forwarded, Web Importer & Locked-Space 3-Tier Identity Ladder
+    console.log("\n[Milestone 3 Live Gate] Reverse-Proxy Custom-Domain SSR + Web Importer + Locked-Space 3-Tier Identity Ladder");
     await nodeServer.close();
     nodeServer = await createLocalDevServer({
       port: NODE_PORT,
@@ -998,10 +1008,21 @@ async function main() {
     });
     assert.equal(importedSite.dispatched.length, 4);
 
-    // 8b. Real HTTP Reverse-Proxy Front simulating Caddy/Nginx TLS termination (`X-Forwarded-Proto: https`, `X-Forwarded-Host: orchard.local`)
+    // 8b. Real HTTP Reverse-Proxy Front simulating Caddy/Nginx TLS termination (`X-Forwarded-*` AND RFC 7239 `Forwarded`)
     const PROXY_PORT = await getFreePort();
     const proxyServer = http.createServer((req, res) => {
       const target = new URL(req.url || "/", nodeUrl);
+      const useRfc7239 = target.searchParams.get("rfc7239") === "1";
+      const fwdHeaders = useRfc7239
+        ? {
+            host: "orchard.local",
+            forwarded: "for=203.0.113.10;proto=https;host=orchard.local",
+          }
+        : {
+            host: "orchard.local",
+            "x-forwarded-proto": "https",
+            "x-forwarded-host": "orchard.local",
+          };
       const upstreamReq = http.request(
         {
           hostname: "127.0.0.1",
@@ -1010,9 +1031,7 @@ async function main() {
           method: req.method,
           headers: {
             ...req.headers,
-            host: "orchard.local",
-            "x-forwarded-proto": "https",
-            "x-forwarded-host": "orchard.local",
+            ...fwdHeaders,
           },
         },
         (upRes) => {
@@ -1032,25 +1051,41 @@ async function main() {
       const proxyHtml = await proxyHome.text();
       assert.equal(proxyHome.status, 200);
       assert.ok(proxyHtml.includes('data-site-visitor="1"'), "Custom-domain SSR must set visitor mode");
+      assert.ok(proxyHtml.includes('data-custom-domain="1"'), "Custom-domain SSR must set data-custom-domain=\"1\"");
       assert.ok(proxyHtml.includes('<link rel="canonical" href="https://orchard.local/">'), "Custom-domain canonical URL must honor X-Forwarded-Proto/Host");
       assert.ok(proxyHtml.includes('<script type="application/ld+json">'), "SSR must inject Schema.org JSON-LD");
       assert.ok(proxyHtml.includes('"url":"https://orchard.local/"'), "JSON-LD must carry reverse-proxy HTTPS custom domain URL");
       assert.ok(proxyHtml.includes('<script id="sc-initial-state" type="application/json">'), "SSR must embed #sc-initial-state for zero-flash hydration");
       assert.ok(!proxyHtml.includes("Opening space…"), "SSR must replace Opening space placeholder");
 
+      // Also verify RFC 7239 Forwarded header parity
+      const rfcHome = await fetch(`http://127.0.0.1:${PROXY_PORT}/?rfc7239=1`);
+      const rfcHtml = await rfcHome.text();
+      assert.equal(rfcHome.status, 200);
+      assert.ok(rfcHtml.includes('data-custom-domain="1"'), "RFC 7239 Forwarded SSR must set data-custom-domain=\"1\"");
+      assert.ok(rfcHtml.includes('<link rel="canonical" href="https://orchard.local/">'), "RFC 7239 Forwarded must resolve https://orchard.local/");
+
       const proxySitemap = await (await fetch(`http://127.0.0.1:${PROXY_PORT}/sitemap.xml`)).text();
       assert.ok(proxySitemap.includes("<urlset") && proxySitemap.includes("https://orchard.local"), "Reverse-proxy sitemap.xml must use public HTTPS origin");
-      console.log("  ✓ Reverse-Proxy Custom-Domain Front verified (HTTPS X-Forwarded-* + JSON-LD + #sc-initial-state + sitemap.xml)");
+      console.log("  ✓ Reverse-Proxy Custom-Domain Front verified (X-Forwarded-* + RFC 7239 Forwarded + data-custom-domain + JSON-LD + #sc-initial-state + sitemap.xml)");
     } finally {
       await new Promise((resolve) => proxyServer.close(resolve));
     }
 
-    // 8c. Live 3-Tier Identity Ladder across all 3 hosts:
-    //     Tier 1A: Real ES256 WebAuthn Passkey on Cloudflare DO (register -> challenge -> verify -> anti-replay -> signCount rollback)
+    // 8c. Live End-to-End Locked-Space 3-Tier Identity Ladder across all 3 hosts:
+    //     Tier 1A: Real ES256 WebAuthn Passkey on Cloudflare DO unlocking a token-required Cell!
     const pkPair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
     const pkRaw = new Uint8Array(await crypto.subtle.exportKey("raw", pkPair.publicKey));
     const pkB64 = kernel.bytesToBase64Url(pkRaw);
     const authCell = "identity-ladder-live";
+    await apiJson(cfUrl, `/api/cells/${authCell}/intents`, {
+      method: "POST",
+      body: {
+        intentId: "kernel.installApp",
+        payload: { appId: "collab", autoInstallDeps: true },
+        actor: { id: "u-1", alias: "@steward", role: "owner" },
+      },
+    });
     const cfReg = await apiJson(cfUrl, `/api/cells/${authCell}/auth`, {
       method: "POST",
       body: {
@@ -1063,6 +1098,23 @@ async function main() {
       },
     });
     assert.equal(cfReg.status, 201, `CF passkey.register failed: ${cfReg.text}`);
+
+    // Lock the Cloudflare Cell (`accessMode: "token-required"`) and verify anonymous GET /state is 401
+    const cfAdminTok = await apiJson(cfUrl, `/api/cells/${authCell}/tokens`, {
+      method: "POST",
+      body: { label: "@steward-bootstrap", scopes: ["read", "write", "admin"] },
+    });
+    assert.equal(cfAdminTok.status, 201);
+    const cfLock = await apiJson(cfUrl, `/api/cells/${authCell}/access`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${cfAdminTok.json.secret}` },
+      body: { accessMode: "token-required" },
+    });
+    assert.equal(cfLock.status, 200);
+    const cfAnonLocked = await apiJson(cfUrl, `/api/cells/${authCell}/state`);
+    assert.equal(cfAnonLocked.status, 401, "Locked Cloudflare Cell must reject anonymous GET /state");
+
+    // Now sign in anonymously via WebAuthn Passkey -> receive real sessionToken -> unlock Cell!
     const cfChal = await apiJson(cfUrl, `/api/cells/${authCell}/auth`, {
       method: "POST",
       body: { op: "passkey.challenge" },
@@ -1090,6 +1142,25 @@ async function main() {
     assert.equal(cfVerify.status, 200, `CF passkey.verify failed: ${cfVerify.text}`);
     assert.equal(cfVerify.json.verified, true);
     assert.equal(cfVerify.json.tier, "passkey");
+    const pkSessionToken = cfVerify.json.sessionToken;
+    assert.ok(typeof pkSessionToken === "string" && pkSessionToken.startsWith("sc_"), `Expected minted Passkey sessionToken, got ${cfVerify.text}`);
+
+    const cfUnlockedState = await apiJson(cfUrl, `/api/cells/${authCell}/state`, {
+      headers: { Authorization: `Bearer ${pkSessionToken}` },
+    });
+    assert.equal(cfUnlockedState.status, 200, `Passkey sessionToken must unlock GET /state: ${cfUnlockedState.text}`);
+    const cfUnlockedWrite = await apiJson(cfUrl, `/api/cells/${authCell}/intents`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${pkSessionToken}` },
+      body: {
+        intentId: "collab.createNote",
+        effectiveDate: "2026-09-01",
+        payload: { alias: "#passkey-note", tag: "ops", content: "Written using minted Passkey sessionToken!" },
+        actor: { id: "u-passkey", alias: "@steward", role: "owner" },
+      },
+    });
+    assert.equal(cfUnlockedWrite.status, 201, `Passkey sessionToken must authorize write intent: ${cfUnlockedWrite.text}`);
+
     // Anti-replay check
     const cfReplay = await apiJson(cfUrl, `/api/cells/${authCell}/auth`, {
       method: "POST",
@@ -1103,7 +1174,7 @@ async function main() {
       },
     });
     assert.equal(cfReplay.status, 400, "Replayed WebAuthn challenge must be rejected");
-    console.log("  ✓ Cloudflare DO Tier-1A WebAuthn ES256 Passkey register, verify & anti-replay passed");
+    console.log("  ✓ Cloudflare DO Tier-1A Locked-Space Passkey sign-in minted sessionToken, unlocked state & write, and blocked replay");
 
     //     Tier 1B: Portable Home Identity Cell claim (`scid_v1_`) verified live on Bun 1.2 (JavaScriptCore!)
     const homeKeys = await kernel.generateHandleSigningKeyPair();
@@ -1117,14 +1188,58 @@ async function main() {
     });
     const bunHomeVerify = await apiJson(bunUrl, `/api/cells/${authCell}/auth`, {
       method: "POST",
-      body: { op: "home.verify", token: homeToken },
+      body: { op: "home.verify", token: homeToken, issueSession: true },
     });
     assert.equal(bunHomeVerify.status, 200, `Bun home.verify failed: ${bunHomeVerify.text}`);
     assert.equal(bunHomeVerify.json.tier, "home-cell");
     assert.equal(bunHomeVerify.json.claim.handle, "@steward");
-    console.log("  ✓ Bun 1.2 (JSC) Tier-1B Portable Home Identity Cell claim (scid_v1_) verified");
+    assert.ok(typeof bunHomeVerify.json.sessionToken === "string" && bunHomeVerify.json.sessionToken.startsWith("sc_"), "Bun home.verify must mint sessionToken on open cell");
+    console.log("  ✓ Bun 1.2 (JSC) Tier-1B Portable Home Identity Cell claim (scid_v1_) verified & minted sessionToken");
 
-    //     Tier 2: Zero-PII Edge Email OTP verified live on Node 22 (zero plaintext email in Fact Log)
+    //     Tier 2: Zero-PII Edge Email OTP on a locked Node 22 Cell:
+    //             1) Unlisted stranger email MUST NOT mint a sessionToken (anti-bypass guard!)
+    //             2) Allowlisted email hash (`otp.allow` stores ONLY hash, zero plaintext email!) DOES unlock the Cell!
+    const nodeAdminTok = await apiJson(nodeUrl, `/api/cells/${authCell}/tokens`, {
+      method: "POST",
+      body: { label: "@node-bootstrap", scopes: ["read", "write", "admin"] },
+    });
+    assert.equal(nodeAdminTok.status, 201);
+    const nodeLock = await apiJson(nodeUrl, `/api/cells/${authCell}/access`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${nodeAdminTok.json.secret}` },
+      body: { accessMode: "token-required" },
+    });
+    assert.equal(nodeLock.status, 200);
+    const nodeAnonLocked = await apiJson(nodeUrl, `/api/cells/${authCell}/state`);
+    assert.equal(nodeAnonLocked.status, 401, "Locked Node Cell must reject anonymous GET /state");
+
+    // 1) Stranger email OTP MUST NOT unlock a locked Cell
+    const strangerReq = await apiJson(nodeUrl, `/api/cells/${authCell}/auth`, {
+      method: "POST",
+      body: { op: "otp.request", email: "stranger@unlisted.org" },
+    });
+    assert.equal(strangerReq.status, 200);
+    const strangerVer = await apiJson(nodeUrl, `/api/cells/${authCell}/auth`, {
+      method: "POST",
+      body: {
+        op: "otp.verify",
+        challengeId: strangerReq.json.challengeId,
+        email: "stranger@unlisted.org",
+        code: strangerReq.json.sandboxCode,
+      },
+    });
+    assert.equal(strangerVer.status, 200);
+    assert.equal(strangerVer.json.sessionToken, undefined, "Unlisted email MUST NOT receive a sessionToken on a locked Cell");
+    assert.ok(strangerVer.json.sessionBlockedReason, "Expected sessionBlockedReason for unlisted email on locked Cell");
+
+    // 2) Steward allowlists member email via zero-PII hash (`otp.allow`), then member signs in and unlocks Cell
+    const allowRes = await apiJson(nodeUrl, `/api/cells/${authCell}/auth`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${nodeAdminTok.json.secret}` },
+      body: { op: "otp.allow", email: "zero-pii@example.org", handle: "@member" },
+    });
+    assert.equal(allowRes.status, 201, `otp.allow failed: ${allowRes.text}`);
+
     const otpReq = await apiJson(nodeUrl, `/api/cells/${authCell}/auth`, {
       method: "POST",
       body: { op: "otp.request", email: "zero-pii@example.org" },
@@ -1141,9 +1256,21 @@ async function main() {
     });
     assert.equal(otpVer.status, 200);
     assert.equal(otpVer.json.tier, "email-otp");
-    const authEvents = await apiJson(nodeUrl, `/api/cells/${authCell}/events`);
+    assert.equal(otpVer.json.allowlisted, true);
+    const otpSessionToken = otpVer.json.sessionToken;
+    assert.ok(typeof otpSessionToken === "string" && otpSessionToken.startsWith("sc_"), `Expected minted OTP sessionToken, got ${otpVer.text}`);
+
+    const nodeUnlockedState = await apiJson(nodeUrl, `/api/cells/${authCell}/state`, {
+      headers: { Authorization: `Bearer ${otpSessionToken}` },
+    });
+    assert.equal(nodeUnlockedState.status, 200, `OTP sessionToken must unlock GET /state: ${nodeUnlockedState.text}`);
+
+    const authEvents = await apiJson(nodeUrl, `/api/cells/${authCell}/events`, {
+      headers: { Authorization: `Bearer ${otpSessionToken}` },
+    });
+    assert.equal(authEvents.status, 200);
     assert.ok(!authEvents.text.includes("zero-pii@example.org"), "Raw email must NEVER enter Fact Log");
-    console.log("  ✓ Node 22 Tier-2 Zero-PII Edge Email OTP verified (zero email stored in Fact Log)");
+    console.log("  ✓ Node 22 Tier-2 Locked-Space Zero-PII Email OTP blocked stranger, unlocked allowlisted member & kept Fact Log PII-free");
 
     console.log("\n🎉 ALL 3-HOST DISTRIBUTION MATRIX + MILESTONE 2 CHAOS + MILESTONE 3 PROXY/SSR/IDENTITY TESTS PASSED!");
   } catch (err) {

@@ -8,17 +8,12 @@ import { extractBearerToken, requiredScopeForIntent } from "./kernel/access";
 import { composeApps } from "./kernel/compose";
 import { SovereignCellDO } from "./runtime/cell-do";
 import {
-  buildSiteJsonLd,
-  injectSiteHtmlMeta,
+  createJsonDomainResolver,
   isProtectedRootCell,
   normalizeCellId,
-  parseSurfacePath,
-  renderSiteJsonFeed,
-  renderSiteSitemapXml,
-  resolveCellIdFromHost,
-  resolveCustomDomainSurfacePath,
   resolvePublicOrigin,
 } from "./runtime/routing";
+import { handleSurfaceRequest } from "./runtime/surface-router";
 import type { CellProjection, CompiledCellSchema } from "./kernel/ir";
 import { APP_STORAGE_LIMITS, parseHttpByteRange } from "./runtime/app-storage";
 
@@ -1080,7 +1075,10 @@ export default {
         if (action === "auth" && request.method === "POST") {
           const body = await readJsonBody(request);
           const writeAuth = await stub.authorize(cellId, "write", rawToken);
-          const { origin: reqOrigin, hostname: reqHost } = resolvePublicOrigin(url, request.headers);
+          const trustProxy = (env as unknown as { TRUST_PROXY?: string }).TRUST_PROXY !== "0";
+          const { origin: reqOrigin, hostname: reqHost } = resolvePublicOrigin(url, request.headers, {
+            trustProxy,
+          });
           const result = await stub.runAuthOperation(
             cellId,
             JSON.stringify(body),
@@ -1098,195 +1096,66 @@ export default {
         return jsonResponse({ error: "API endpoint not found." }, 404);
       }
 
-      // Generic AppPackage.surfaceAdapter SSR, prehydration, JSON-LD, sitemap.xml & feed.json (zero hardcoded app schemas)
-      const envVars = env as unknown as { ROOT_CELL_ID?: string; CUSTOM_DOMAINS_JSON?: string };
-      const { origin: publicOrigin, hostname: publicHostname } = resolvePublicOrigin(url, request.headers);
+      // Unified Surface, Custom-Domain, Multi-Cell ViewKernel SSR, JSON-LD, sitemap.xml & feed.json Router
+      const envVars = env as unknown as {
+        ROOT_CELL_ID?: string;
+        CUSTOM_DOMAINS_JSON?: string;
+        TRUST_PROXY?: string;
+      };
       const registeredAdapters = APP_REGISTRY.listPackages()
         .map((p) => ({ appId: p.def.id, adapter: p.surfaceAdapter }))
-        .filter((entry): entry is { appId: string; adapter: NonNullable<typeof entry.adapter> } => Boolean(entry.adapter));
-      const defaultAdapter = registeredAdapters[0]?.adapter;
-
-      // Custom domains serve the mapped Cell's SSR surface directly at `/` and `/:slug` (and `/sitemap.xml`, `/feed.json`)
-      const customDomainRoute =
-        request.method === "GET" && defaultAdapter && envVars.CUSTOM_DOMAINS_JSON
-          ? resolveCustomDomainSurfacePath(
-              pathname,
-              publicHostname,
-              envVars.CUSTOM_DOMAINS_JSON,
-              defaultAdapter.routePrefix,
-            )
-          : null;
-
-      // Bare-root redirect to ROOT_CELL_ID when not served by a custom domain
-      if (!customDomainRoute && pathname === "/" && request.method === "GET" && !url.search) {
-        const mappedCell = normalizeCellId(envVars.ROOT_CELL_ID ?? "");
-        if (mappedCell && defaultAdapter) {
-          return Response.redirect(`${publicOrigin}${defaultAdapter.routePrefix}/${mappedCell}`, 302);
-        }
-      }
-
-      const surfaceRoute =
-        customDomainRoute ??
-        (request.method === "GET"
-          ? parseSurfacePath(
-              pathname,
-              registeredAdapters.map((entry) => entry.adapter.routePrefix),
-            )
-          : null);
-      if (surfaceRoute) {
-        const matchedAdapterEntry = registeredAdapters.find(
-          (entry) => entry.adapter.routePrefix === surfaceRoute.prefix,
+        .filter((entry): entry is { appId: string; adapter: NonNullable<typeof entry.adapter> } =>
+          Boolean(entry.adapter),
         );
-        if (matchedAdapterEntry) {
-          const { adapter } = matchedAdapterEntry;
-          try {
-            const stub = env.SOVEREIGN_CELL.getByName(surfaceRoute.cellId);
+      try {
+        const surfaceRes = await handleSurfaceRequest({
+          method: request.method,
+          url,
+          headers: request.headers,
+          trustProxy: envVars.TRUST_PROXY !== "0",
+          domainResolver: createJsonDomainResolver(envVars.CUSTOM_DOMAINS_JSON),
+          rootCellId: envVars.ROOT_CELL_ID ?? null,
+          adapters: registeredAdapters,
+          loadCellSurface: async (targetCellId) => {
+            const stub = env.SOVEREIGN_CELL.getByName(targetCellId);
             const rawToken = extractBearerToken(
               request.headers.get("Authorization"),
               request.headers.get("X-Cell-Token"),
               url.searchParams.get("token"),
             );
-            const auth = await stub.authorize(surfaceRoute.cellId, "read", rawToken);
+            const auth = await stub.authorize(targetCellId, "read", rawToken);
+            if (!auth.ok) {
+              return { authorized: false, status: auth.status, error: auth.error };
+            }
             const lensJson =
-              auth.ok && (auth.lens || (auth.allowedIntents && auth.allowedIntents.length > 0) || auth.authenticated)
+              auth.lens || (auth.allowedIntents && auth.allowedIntents.length > 0) || auth.authenticated
                 ? JSON.stringify({
                     lens: auth.lens,
                     scopes: auth.scopes,
                     allowedIntents: auth.allowedIntents,
                   })
                 : undefined;
-
-            if (surfaceRoute.special === "sitemap.xml" || surfaceRoute.special === "feed.json") {
-              if (!auth.ok) {
-                return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
-              }
-              const stateJson = await stub.getState(surfaceRoute.cellId, lensJson);
-              const parsedState = JSON.parse(stateJson) as {
-                schema?: CompiledCellSchema;
-                projection?: CellProjection;
-                installedAppIds?: string[];
-              };
-              const proj = parsedState.projection;
-              if (!proj) return jsonResponse({ error: "Projection unavailable." }, 500);
-              if (surfaceRoute.special === "sitemap.xml") {
-                const routes = adapter.listPublishedRoutes?.({
-                  cellId: surfaceRoute.cellId,
-                  projection: proj,
-                }) ?? [{ slug: "", path: `${adapter.routePrefix}/${surfaceRoute.cellId}` }];
-                return new Response(renderSiteSitemapXml(publicOrigin, routes), {
-                  status: 200,
-                  headers: {
-                    "Content-Type": "application/xml; charset=utf-8",
-                    "Cache-Control": "no-store",
-                  },
-                });
-              }
-              const meta = adapter.resolveMeta({
-                cellId: surfaceRoute.cellId,
-                slug: null,
-                projection: proj,
-              });
-              const items = adapter.listFeedItems?.({
-                cellId: surfaceRoute.cellId,
-                projection: proj,
-              }) ?? [];
-              return new Response(
-                renderSiteJsonFeed(publicOrigin, {
-                  title: meta.title || `@${surfaceRoute.cellId}`,
-                  description: meta.description,
-                  homePath: `${adapter.routePrefix}/${surfaceRoute.cellId}`,
-                  feedPath: `${adapter.routePrefix}/${surfaceRoute.cellId}/feed.json`,
-                  items,
-                }),
-                {
-                  status: 200,
-                  headers: {
-                    "Content-Type": "application/feed+json; charset=utf-8",
-                    "Cache-Control": "no-store",
-                  },
-                },
-              );
-            }
-
+            const state = JSON.parse(await stub.getState(targetCellId, lensJson)) as Record<
+              string,
+              unknown
+            > & { schema?: CompiledCellSchema; projection?: CellProjection };
+            return { authorized: true, authenticated: auth.authenticated, state };
+          },
+          readBaseHtml: async () => {
             const assetRes = await env.ASSETS.fetch(new Request(`${url.origin}/`, { method: "GET" }));
-            const contentType = assetRes.headers.get("Content-Type") || "";
-            if (assetRes.ok && contentType.includes("text/html")) {
-              const baseHtml = await assetRes.text();
-              let title: string | undefined;
-              let description: string | undefined;
-              let canonicalUrl: string | undefined;
-              let visitorMode = true;
-              let ssrFallbackHtml: string | undefined;
-              let initialStateJson: string | undefined;
-              let jsonLd: Record<string, unknown> | undefined;
-              if (auth.ok) {
-                const rawState = JSON.parse(await stub.getState(surfaceRoute.cellId, lensJson)) as Record<string, unknown> & {
-                  schema?: CompiledCellSchema;
-                  projection?: CellProjection;
-                };
-                if (rawState.projection) {
-                  const meta = adapter.resolveMeta({
-                    cellId: surfaceRoute.cellId,
-                    slug: surfaceRoute.slug,
-                    projection: rawState.projection,
-                  });
-                  title = meta.title;
-                  description = meta.description;
-                  canonicalUrl = customDomainRoute
-                    ? `${publicOrigin}${surfaceRoute.slug ? `/${surfaceRoute.slug}` : "/"}`
-                    : meta.canonicalPath
-                      ? `${publicOrigin}${meta.canonicalPath}`
-                      : undefined;
-                  visitorMode = meta.visitorMode ?? true;
-                  jsonLd = buildSiteJsonLd({
-                    cellId: surfaceRoute.cellId,
-                    title,
-                    description,
-                    url: `${publicOrigin}${pathname}`,
-                    canonicalUrl,
-                    slug: surfaceRoute.slug,
-                  });
-                  if (rawState.schema && adapter.renderSsrFallback) {
-                    ssrFallbackHtml = adapter.renderSsrFallback({
-                      cellId: surfaceRoute.cellId,
-                      slug: surfaceRoute.slug,
-                      schema: rawState.schema,
-                      projection: rawState.projection,
-                    });
-                  }
-                }
-                const safeState = auth.authenticated
-                  ? rawState
-                  : { ...rawState, tokens: [], accessAlerts: undefined };
-                initialStateJson = JSON.stringify(safeState);
-              }
-              const enrichedHtml = injectSiteHtmlMeta(baseHtml, {
-                title,
-                description,
-                url: auth.ok ? `${publicOrigin}${pathname}` : undefined,
-                canonicalUrl,
-                visitorMode,
-                ssrFallbackHtml,
-                initialStateJson,
-                jsonLd,
-              });
-              const headers = new Headers(assetRes.headers);
-              headers.set("Content-Type", "text/html; charset=utf-8");
-              headers.set("Cache-Control", "no-store");
-              return new Response(enrichedHtml, { status: 200, headers });
-            }
-          } catch (err) {
-            console.error(
-              JSON.stringify({
-                event: "surface_ssr_error",
-                cellId: surfaceRoute.cellId,
-                prefix: surfaceRoute.prefix,
-                error: err instanceof Error ? err.message : String(err),
-              }),
-            );
-            // Fall through cleanly to static asset response
-          }
-        }
+            const ct = assetRes.headers.get("Content-Type") || "";
+            return assetRes.ok && ct.includes("text/html") ? assetRes.text() : null;
+          },
+        });
+        if (surfaceRes) return surfaceRes;
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            event: "surface_ssr_error",
+            pathname,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
       }
 
       // Serve static assets (SPA fallback handled by wrangler.jsonc assets config)

@@ -5211,6 +5211,79 @@ window.SovereignCellUI = {
   listSiteCardDecorators: () => Array.from(siteCardDecoratorRegistry.values()),
   listSiteArticleSources: () => Array.from(siteArticleSourceRegistry.values()),
   listSiteActionDefaults: () => Array.from(siteActionDefaultRegistry.values()),
+  isCustomDomainMode: () => document.documentElement?.dataset?.customDomain === "1",
+  formatSurfacePath: (cellId = state.cellId, slug = "") => {
+    const cleanSlug = String(slug || "").trim().toLowerCase().replace(/^\/+|\/+$/g, "");
+    if (document.documentElement?.dataset?.customDomain === "1") {
+      return cleanSlug && cleanSlug !== "home" ? `/${encodeURIComponent(cleanSlug)}` : "/";
+    }
+    const cleanCell = encodeURIComponent(String(cellId || state.cellId || "demo").trim().toLowerCase());
+    return cleanSlug && cleanSlug !== "home"
+      ? `/s/${cleanCell}/${encodeURIComponent(cleanSlug)}`
+      : `/s/${cleanCell}`;
+  },
+  registerPasskey: async (opts = {}) => {
+    const mod = await import("/core/auth-client.js");
+    return mod.registerPasskey({
+      cellId: opts.cellId || state.cellId,
+      handle: opts.handle || state.actorAlias || "@member",
+      label: opts.label || "Browser Passkey",
+      cellFetch,
+    });
+  },
+  signInWithPasskey: async (opts = {}) => {
+    const mod = await import("/core/auth-client.js");
+    const targetCell = opts.cellId || state.cellId;
+    return mod.signInWithPasskey({
+      cellId: targetCell,
+      credentialId: opts.credentialId,
+      cellFetch,
+      onSessionToken: (secret) => {
+        setCellToken(secret, targetCell);
+        fetchInitialFallback();
+        connectWebSocket();
+      },
+    });
+  },
+  verifyHomeIdentityClaim: async (opts = {}) => {
+    const mod = await import("/core/auth-client.js");
+    const targetCell = opts.cellId || state.cellId;
+    return mod.verifyHomeIdentityClaim({
+      cellId: targetCell,
+      token: opts.token,
+      issueSession: opts.issueSession !== false,
+      cellFetch,
+      onSessionToken: (secret) => {
+        setCellToken(secret, targetCell);
+        fetchInitialFallback();
+        connectWebSocket();
+      },
+    });
+  },
+  requestEmailOtp: async (opts = {}) => {
+    const mod = await import("/core/auth-client.js");
+    return mod.requestEmailOtp({
+      cellId: opts.cellId || state.cellId,
+      email: opts.email,
+      cellFetch,
+    });
+  },
+  verifyEmailOtp: async (opts = {}) => {
+    const mod = await import("/core/auth-client.js");
+    const targetCell = opts.cellId || state.cellId;
+    return mod.verifyEmailOtp({
+      cellId: targetCell,
+      challengeId: opts.challengeId,
+      email: opts.email,
+      code: opts.code,
+      cellFetch,
+      onSessionToken: (secret) => {
+        setCellToken(secret, targetCell);
+        fetchInitialFallback();
+        connectWebSocket();
+      },
+    });
+  },
   previewLensView: (lensSpec = {}) => {
     const scope = createUiScope({ origin: "preview:lens", ...lensSpec });
     const projected = scope.projectState(state);

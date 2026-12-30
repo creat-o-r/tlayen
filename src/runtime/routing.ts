@@ -148,9 +148,84 @@ export function parseSitePath(pathname: string): { cellId: string; slug: string 
   return { cellId: parsed.cellId, slug: parsed.slug };
 }
 
+export interface DomainResolver {
+  resolve(hostname: string): Promise<string | null> | string | null;
+}
+
+/**
+ * Parses a static JSON map (`{"example.org":"my-cell"}`) once and exposes it through `DomainResolver`.
+ */
+export function createJsonDomainResolver(customDomainsJson?: string | null): DomainResolver {
+  let parsedMap: Record<string, string> | null = null;
+  if (customDomainsJson) {
+    try {
+      const parsed = JSON.parse(customDomainsJson);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const next: Record<string, string> = {};
+        for (const [rawHost, rawCell] of Object.entries(parsed as Record<string, unknown>)) {
+          const cleanHost = rawHost.trim().toLowerCase().replace(/:\d+$/, "");
+          const cleanCell = typeof rawCell === "string" ? normalizeCellId(rawCell) : null;
+          if (cleanHost && cleanCell) next[cleanHost] = cleanCell;
+        }
+        parsedMap = next;
+      }
+    } catch {
+      parsedMap = null;
+    }
+  }
+  return {
+    resolve(hostname: string): string | null {
+      if (!parsedMap) return null;
+      const clean = hostname.trim().toLowerCase().replace(/:\d+$/, "");
+      return parsedMap[clean] ?? null;
+    },
+  };
+}
+
+/**
+ * Chains multiple DomainResolvers (e.g. Env JSON -> KV -> Registry Cell -> DNS TXT).
+ * First non-null resolution wins.
+ */
+export function createCompositeDomainResolver(
+  resolvers: readonly DomainResolver[],
+): DomainResolver {
+  return {
+    async resolve(hostname: string): Promise<string | null> {
+      for (const resolver of resolvers) {
+        const hit = await resolver.resolve(hostname);
+        if (hit) return normalizeCellId(hit);
+      }
+      return null;
+    },
+  };
+}
+
+/**
+ * Parses RFC 7239 `Forwarded: for=1.2.3.4;proto=https;host="example.org"` header values.
+ */
+export function parseRfc7239Forwarded(headerValue: string): { proto?: string; host?: string } {
+  const firstHop = String(headerValue ?? "").split(",")[0]?.trim() ?? "";
+  if (!firstHop) return {};
+  let proto: string | undefined;
+  let host: string | undefined;
+  for (const part of firstHop.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq <= 0) continue;
+    const key = part.slice(0, eq).trim().toLowerCase();
+    let val = part.slice(eq + 1).trim();
+    if (val.startsWith('"') && val.endsWith('"') && val.length >= 2) {
+      val = val.slice(1, -1).replace(/\\"/g, '"');
+    }
+    if (key === "proto" && !proto) proto = val.toLowerCase();
+    if (key === "host" && !host) host = val;
+  }
+  return { proto, host };
+}
+
 export function resolvePublicOrigin(
   url: URL,
   headers?: { get?(name: string): string | null } | Record<string, string | string[] | undefined>,
+  opts?: { trustProxy?: boolean },
 ): { origin: string; hostname: string } {
   const readHeader = (name: string): string => {
     if (!headers) return "";
@@ -161,8 +236,14 @@ export function resolvePublicOrigin(
     const raw = rec[name] ?? rec[name.toLowerCase()];
     return Array.isArray(raw) ? String(raw[0] ?? "").trim() : String(raw ?? "").trim();
   };
-  const fwdProto = readHeader("x-forwarded-proto").split(",")[0]?.trim().toLowerCase();
-  const fwdHost = readHeader("x-forwarded-host").split(",")[0]?.trim();
+  const trustProxy = opts?.trustProxy !== false;
+  let fwdProto = "";
+  let fwdHost = "";
+  if (trustProxy) {
+    const rfc = parseRfc7239Forwarded(readHeader("forwarded"));
+    fwdProto = rfc.proto || readHeader("x-forwarded-proto").split(",")[0]?.trim().toLowerCase() || "";
+    fwdHost = rfc.host || readHeader("x-forwarded-host").split(",")[0]?.trim() || "";
+  }
   const reqHost = fwdHost || readHeader("host").split(",")[0]?.trim() || url.host;
   const proto = fwdProto === "https" || fwdProto === "http" ? `${fwdProto}:` : url.protocol;
   const hostname = reqHost.replace(/:\d+$/, "").toLowerCase();
@@ -172,13 +253,12 @@ export function resolvePublicOrigin(
   };
 }
 
-export function resolveCustomDomainSurfacePath(
+export function parseCustomDomainPath(
   pathname: string,
-  hostname: string | undefined | null,
-  customDomainsJson?: string | null,
+  mappedCellId: string | null | undefined,
   defaultPrefix = "/s",
 ): ParsedSurfacePath | null {
-  const mappedCell = resolveCellIdFromHost(hostname, customDomainsJson);
+  const mappedCell = normalizeCellId(mappedCellId);
   if (!mappedCell) return null;
   const clean = pathname.replace(/\/+$/, "") || "/";
   if (clean === "/") {
@@ -199,6 +279,16 @@ export function resolveCustomDomainSurfacePath(
     return { prefix: defaultPrefix, cellId: mappedCell, slug: seg };
   }
   return null;
+}
+
+export function resolveCustomDomainSurfacePath(
+  pathname: string,
+  hostname: string | undefined | null,
+  customDomainsJson?: string | null,
+  defaultPrefix = "/s",
+): ParsedSurfacePath | null {
+  const mappedCell = resolveCellIdFromHost(hostname, customDomainsJson);
+  return parseCustomDomainPath(pathname, mappedCell, defaultPrefix);
 }
 
 export function buildSiteJsonLd(input: {
@@ -237,16 +327,23 @@ export function injectSiteHtmlMeta(
     url?: string;
     canonicalUrl?: string;
     visitorMode?: boolean;
+    customDomain?: boolean;
     ssrFallbackHtml?: string;
     initialStateJson?: string;
     jsonLd?: Record<string, unknown>;
   },
 ): string {
   let out = html;
-  if (meta.visitorMode) {
-    out = out.replace(/<html\b([^>]*)>/i, (full, attrs: string) => {
-      if (/\bdata-site-visitor\s*=/i.test(attrs)) return full;
-      return `<html${attrs} data-site-visitor="1">`;
+  if (meta.visitorMode || meta.customDomain) {
+    out = out.replace(/<html\b([^>]*)>/i, (_full, attrs: string) => {
+      let nextAttrs = attrs;
+      if (meta.visitorMode && !/\bdata-site-visitor\s*=/i.test(nextAttrs)) {
+        nextAttrs += ' data-site-visitor="1"';
+      }
+      if (meta.customDomain && !/\bdata-custom-domain\s*=/i.test(nextAttrs)) {
+        nextAttrs += ' data-custom-domain="1"';
+      }
+      return `<html${nextAttrs}>`;
     });
   }
   const safeTitle = meta.title ? escapeHtmlAttr(meta.title) : "";

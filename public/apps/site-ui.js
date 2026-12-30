@@ -1672,8 +1672,12 @@ function wireSiteShell(root, ui) {
 
   root.querySelectorAll("[data-site-share-link]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const slugUrl = `${location.origin}/s/${encodeURIComponent(state.cellId)}`;
-      ui.copyTextWithFeedback(slugUrl, btn, "Copied /s/ Link");
+      const surfacePath =
+        typeof ui.formatSurfacePath === "function"
+          ? ui.formatSurfacePath(state.cellId)
+          : `/s/${encodeURIComponent(state.cellId)}`;
+      const slugUrl = `${location.origin}${surfacePath}`;
+      ui.copyTextWithFeedback(slugUrl, btn, ui.isCustomDomainMode?.() ? "Copied Site Link" : "Copied /s/ Link");
     });
   });
 
@@ -1689,7 +1693,11 @@ function wireSiteShell(root, ui) {
           bindMyKey: true,
         });
         if (!minted?.token) return;
-        const link = `${location.origin}/s/${encodeURIComponent(state.cellId)}#token=${encodeURIComponent(minted.token)}`;
+        const surfacePath =
+          typeof ui.formatSurfacePath === "function"
+            ? ui.formatSurfacePath(state.cellId)
+            : `/s/${encodeURIComponent(state.cellId)}`;
+        const link = `${location.origin}${surfacePath}#token=${encodeURIComponent(minted.token)}`;
         ui.copyTextWithFeedback(link, btn, "Copied Scoped Link");
         ui.toast(`Copied visitor link scoped to: ${allowedIntents.join(", ") || "read-only"}.`, "success");
       } catch (err) {
@@ -2156,7 +2164,7 @@ function registerSiteUI() {
              <div style="display:flex;flex-wrap:wrap;align-items:center;gap:0.4rem">
                ${extSiteActionsHtml}
                <button type="button" class="btn btn-secondary btn-sm" data-site-toggle-visitor>Visitor Preview (Chromeless)</button>
-               <button type="button" class="btn btn-primary btn-sm" data-site-share-link>Copy /s/${esc(curSpaceSlug)} Link</button>
+               <button type="button" class="btn btn-primary btn-sm" data-site-share-link>${ui.isCustomDomainMode?.() ? "Copy Site Link" : `Copy /s/${esc(curSpaceSlug)} Link`}</button>
              </div>
            </div>`
         : `<div class="sc-site-visitor-float">

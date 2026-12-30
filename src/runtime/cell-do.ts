@@ -2757,7 +2757,23 @@ export class SovereignCellDO extends DurableObject<Env> {
         rpId,
         origin,
         canWrite,
+        accessMode: this.store.getAccessMode(),
         allowSandboxOtp,
+        issueSessionToken: async ({ label, handle, scopes }) => {
+          const rawSecret = generateRawAccessToken();
+          const tokenHash = await hashAccessToken(rawSecret);
+          const rec = {
+            id: `tok_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
+            label,
+            scopes,
+            tokenHash,
+            createdAt: new Date().toISOString(),
+            createdBy: handle,
+            revokedAt: null,
+          };
+          this.store.createAccessToken(rec);
+          return { secret: rawSecret, token: toPublicAccessToken(rec) as unknown as Record<string, unknown> };
+        },
       });
       return { status: res.status, body: JSON.stringify(res.body) };
     });

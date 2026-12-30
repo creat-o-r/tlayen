@@ -13,7 +13,10 @@ import {
 import { getCellAuthStatus, handleCellAuthOperation, type AuthMetaStore } from "../src/runtime/auth-routes";
 import {
   buildSiteJsonLd,
+  createCompositeDomainResolver,
+  createJsonDomainResolver,
   injectSiteHtmlMeta,
+  parseRfc7239Forwarded,
   resolveCustomDomainSurfacePath,
   resolvePublicOrigin,
 } from "../src/runtime/routing";
@@ -284,6 +287,42 @@ describe("Milestone 3: 3-Tier Identity Ladder, Custom-Domain Proxy SSR, JSON-LD 
       "x-forwarded-host": "orchard.example.org",
     });
     expect(proxied).toEqual({ origin: "https://orchard.example.org", hostname: "orchard.example.org" });
+
+    // TRUST_PROXY=false MUST ignore spoofed Forwarded / X-Forwarded-* headers
+    const untrusted = resolvePublicOrigin(
+      new URL("http://127.0.0.1:8788/about"),
+      {
+        host: "127.0.0.1:8788",
+        forwarded: 'proto=https;host="evil.spoof"',
+        "x-forwarded-proto": "https",
+        "x-forwarded-host": "evil.spoof",
+      },
+      { trustProxy: false },
+    );
+    expect(untrusted).toEqual({ origin: "http://127.0.0.1:8788", hostname: "127.0.0.1" });
+
+    // RFC 7239 Forwarded header takes priority when trustProxy=true
+    expect(parseRfc7239Forwarded('for=192.0.2.1;proto=https;host="custom.rfc.org"')).toEqual({
+      proto: "https",
+      host: "custom.rfc.org",
+    });
+    const rfcProxied = resolvePublicOrigin(new URL("http://127.0.0.1:8788/"), {
+      forwarded: 'for=203.0.113.5;proto=https;host="custom.rfc.org"',
+    });
+    expect(rfcProxied).toEqual({ origin: "https://custom.rfc.org", hostname: "custom.rfc.org" });
+
+    // Pluggable async CompositeDomainResolver chains static JSON + async registry lookup
+    const composite = createCompositeDomainResolver([
+      createJsonDomainResolver(JSON.stringify({ "static.example": "static-cell" })),
+      {
+        async resolve(host: string) {
+          return host === "dynamic.example" ? "dynamic-cell" : null;
+        },
+      },
+    ]);
+    expect(await composite.resolve("static.example")).toBe("static-cell");
+    expect(await composite.resolve("dynamic.example")).toBe("dynamic-cell");
+    expect(await composite.resolve("unknown.example")).toBeNull();
 
     const domains = JSON.stringify({ "orchard.example.org": "orchard-cell" });
     expect(resolveCustomDomainSurfacePath("/", "orchard.example.org", domains)).toEqual({

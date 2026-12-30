@@ -106,7 +106,15 @@ describe("Cross-Layer Congruency Guard", () => {
         }, `Syntax check failed for ${diskPath}`).not.toThrow();
       }
     }
-    for (const rootJs of [path.join("public", "app.js")]) {
+    const coreDir = path.join("public", "core");
+    const coreJsFiles = fs.existsSync(coreDir)
+      ? fs
+          .readdirSync(coreDir)
+          .filter((f) => f.endsWith(".js"))
+          .sort()
+          .map((f) => path.join(coreDir, f))
+      : [];
+    for (const rootJs of [path.join("public", "app.js"), ...coreJsFiles]) {
       expect(() => {
         execFileSync("node", ["--check", rootJs], { stdio: "pipe" });
       }, `Syntax check failed for ${rootJs}`).not.toThrow();
@@ -896,10 +904,10 @@ describe("Cross-Layer Congruency Guard", () => {
     const { fs, path } = await loadNodeModules();
     const { appJs } = readAllPublicSources(fs, path);
 
-    // 1. Frozen public/ root file allowlist (all app UI modules must live in public/apps/)
+    // 1. Frozen public/ root file allowlist (all app UI modules live in public/apps/, core modules in public/core/)
     const publicRootFiles = fs
       .readdirSync("public")
-      .filter((entry) => entry !== "apps" && entry !== "assets")
+      .filter((entry) => entry !== "apps" && entry !== "assets" && entry !== "core")
       .sort();
     expect(publicRootFiles).toEqual(["app.js", "index.html", "styles.css"]);
 
