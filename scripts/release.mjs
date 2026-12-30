@@ -126,6 +126,15 @@ const TLAYEN_NEW_FEATURES = [
     summary:
       "Decoupled `#tlayen` dogfood seed from generic `projects` app and automated `verify -> deploy -> smoke -> idempotent HTTP Intent` release recording straight to `/s/tlayen`.",
   },
+  {
+    alias: "#merkle-dag-crypto-shred-segments",
+    category: "protocol",
+    phaseTag: "phase-1-kernel",
+    status: "verified",
+    ownerAlias: "@tlayen-ops",
+    summary:
+      "Canonical Merkle-DAG Fact Log (`parents[]`, `schemaVersion`, `payloadDigest`), per-subject `shred:v1:` crypto-shredding, and content-addressed Merkle-rooted sealed segments.",
+  },
 ];
 
 const TLAYEN_WEBSITE_PAGES = [
@@ -136,13 +145,13 @@ const TLAYEN_WEBSITE_PAGES = [
       slug: "home",
       headline: "Experiences",
       tagline:
-        "Workspace-native Development Project Portal — switch between For Users, Gradual & Contextual, and For Developers views.",
+        "Cells hold sovereign truth (Merkle DAG Fact Logs + Registers); websites and workspaces are live Experience Views across any mounted Cells.",
       theme: "storefront",
       fontStyle: "sans",
       layoutWidth: "wide",
       accentColor: "#4f46e5",
-      heroBadge: "Development Project Portal",
-      footerText: "Every experience card, app count, release, and ledger metric on /s/tlayen is projected live from the running AppRegistry and SQLite Fact Log.",
+      heroBadge: "Multi-Cell Experience Portal",
+      footerText: "Every experience card, app count, release, and ledger metric on /s/tlayen is projected live from the running AppRegistry and Merkle DAG Fact Log.",
       navOrder: 1,
       status: "published",
     },
@@ -152,8 +161,8 @@ const TLAYEN_WEBSITE_PAGES = [
         sectionKind: "app-slot",
         slotName: "projects.portal",
         sortOrder: 5,
-        eyebrow: "DEVELOPMENT PROJECT PORTAL",
-        heading: "Choose an Experience — For Users, Gradual & Contextual, or For Developers.",
+        eyebrow: "SOVEREIGN CELL PORTAL",
+        heading: "Choose an Experience — For Life, For Business, For Developers, or Gradual.",
       },
     ],
   },
@@ -164,7 +173,7 @@ const TLAYEN_WEBSITE_PAGES = [
       slug: "whitepaper",
       headline: "Protocol Paper",
       tagline:
-        "Complete 10-section technical whitepaper projected live from @tlayen's keystroke-collaborative `#protocol-whitepaper` Shared Note.",
+        "Complete technical specification — 6-engine micro-kernel, Merkle DAG + crypto-shredding, survivable storage fabric, MountGraph & Disposable AppViews — projected live from `#protocol-whitepaper`.",
       theme: "storefront",
       fontStyle: "sans",
       layoutWidth: "reading",
@@ -189,7 +198,7 @@ const TLAYEN_WEBSITE_PAGES = [
         sectionKind: "note-article",
         sortOrder: 10,
         eyebrow: "KEYSTROKE-LIVE PROTOCOL SPECIFICATION",
-        heading: "Sovereign Cell Protocol — Technical Whitepaper",
+        heading: "Sovereign Cell Protocol — Resilient Multi-Cell Architecture",
         sourceNoteRef: "#protocol-whitepaper",
       },
     ],
@@ -199,8 +208,8 @@ const TLAYEN_WEBSITE_PAGES = [
     page: {
       alias: "#roadmap",
       slug: "roadmap",
-      headline: "5-Phase Roadmap",
-      tagline: "Live feature delivery matrix grouped across Phases 1–5 from @tlayen's `projects.feature` entities and `projects.featureLedger`.",
+      headline: "5-Milestone Roadmap",
+      tagline: "Live feature delivery matrix from @tlayen's `projects.feature` entities and `projects.featureLedger`.",
       theme: "storefront",
       fontStyle: "sans",
       layoutWidth: "wide",

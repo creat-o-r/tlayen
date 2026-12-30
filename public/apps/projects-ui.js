@@ -3972,7 +3972,7 @@ function renderProjectExperienceChooserHtml(ui, state, _sec, opts = {}) {
           <div class="proj-exp-title-row">
             <div>
               <h1>Spaces for everyday life, friends &amp; community</h1>
-              <p class="proj-exp-sub">Live across phone &amp; laptop. Your history stays yours — zero ads, algorithms, or lock-in.</p>
+              <p class="proj-exp-sub">Live across phone &amp; laptop. Your Spaces hold your verifiable truth — any website or shared view shows only the exact fields, counters, or buttons you choose, with zero ads or lock-in.</p>
             </div>
             ${showInlineAngleBar ? renderPortalAngleSwitcherHtml(angle) : targetBarHtml}
           </div>
@@ -4025,8 +4025,8 @@ function renderProjectExperienceChooserHtml(ui, state, _sec, opts = {}) {
         <div class="proj-exp-header-card">
           <div class="proj-exp-title-row">
             <div>
-              <h1>Run operations and your public /s/ site in one Space</h1>
-              <p class="proj-exp-sub">Update stock, bookings, or articles once — your team workspace, public website, and partner B2B trade share one verified ledger.</p>
+              <h1>Run operations and your public /s/ site across one or many Spaces</h1>
+              <p class="proj-exp-sub">Update stock, bookings, or articles once — your team workspace, multi-Space public website, and partner B2B trade project one tamper-evident ledger down to individual fields and live counters.</p>
             </div>
             ${showInlineAngleBar ? renderPortalAngleSwitcherHtml(angle) : targetBarHtml}
           </div>
@@ -4398,10 +4398,10 @@ function renderProjectExperienceChooserHtml(ui, state, _sec, opts = {}) {
           <div class="proj-dev-panel-inner">
             <div class="proj-gradual-detail">
               <div style="display:flex;flex-direction:column;gap:0.65rem">
-                <span class="proj-exp-eyebrow">OPEN HTTP / WEBSOCKET / MCP PROTOCOL</span>
-                <h2 style="margin:0;font-size:1.12rem">Any internal or external app integrates via JSON Intents — zero SDK lock-in</h2>
+                <span class="proj-exp-eyebrow">RESILIENT LOG-FIRST PROTOCOL · ZERO LOCK-IN</span>
+                <h2 style="margin:0;font-size:1.12rem">Cells hold sovereign truth. Websites &amp; workspaces are views across any Cells.</h2>
                 <p style="margin:0;font-size:0.84rem;color:var(--site-muted,var(--muted));line-height:1.52">
-                  Isolated SQLite Durable Object per Space · real-time WebSocket delta &amp; OT stream (<code>/ws/cells/:cellId</code>) · ECDSA <code>did:p256</code> &amp; <code>scgrant_</code> capability tokens · signed two-sided Envelopes · <strong>${esc(String(m.catalogIntents))}</strong> auto-compiled MCP tools.
+                  Pure TypeScript micro-kernel (zero SQL, cloud, or DOM imports) · content-addressed Merkle DAG Fact Log (<code>parents[]</code>, <code>schemaVersion</code>, <code>payloadDigest</code>, <code>shred:v1:</code> crypto-shredding &amp; sealed segments) · swappable SQLite hosts (edge DO, local Node, browser WASM) · ECDSA <code>did:p256</code> &amp; <code>scgrant_</code> lenses · <strong>${esc(String(m.catalogIntents))}</strong> auto-compiled MCP tools.
                 </p>
                 <div style="display:flex;flex-wrap:wrap;gap:0.4rem">
                   ${specDoc ? `<button type="button" class="btn btn-primary btn-sm" data-proj-select-dev-tab="spec">Read ${esc(specDoc.label)} →</button>` : ""}
@@ -4412,6 +4412,30 @@ function renderProjectExperienceChooserHtml(ui, state, _sec, opts = {}) {
               <div>
                 <pre class="proj-code-pre"><code>${esc(sampleCurl)}</code></pre>
               </div>
+            </div>
+
+            <div class="proj-exp-grid" aria-label="Layered database and multi-Cell view architecture">
+              <article class="proj-exp-card" style="--exp-accent:#4f46e5">
+                <div style="display:flex;flex-direction:column;gap:0.35rem">
+                  <span class="proj-exp-eyebrow">1. IMMUTABLE TRUTH &amp; SURVIVAL</span>
+                  <h3 style="font-size:0.93rem">Merkle DAG Log + Crypto-Shredding + Sealed Segments</h3>
+                  <p style="font-size:0.8rem">Signed append-only frames link via <code>parents[]</code> and commit to <code>payloadDigest</code>, so per-subject <code>shred:v1:</code> erasure preserves full chain validity. Sealed Merkle segments replicate asynchronously across independent storage sinks and erasure-coded cold archives.</p>
+                </div>
+              </article>
+              <article class="proj-exp-card" style="--exp-accent:#0f766e">
+                <div style="display:flex;flex-direction:column;gap:0.35rem">
+                  <span class="proj-exp-eyebrow">2. DUAL CONSISTENCY &amp; DISPOSABLE INDEXES</span>
+                  <h3 style="font-size:0.93rem">Causal Ledgers + CRDT Collab + Pluggable Engines</h3>
+                  <p style="font-size:0.8rem">Economic, stock, and governance registers fold deterministically by <code>(effectiveDate, seq)</code> while collaborative notes converge lock-free via OT/CRDTs. SQLite FTS5, Parquet/Arrow snapshots, and vector/graph projections stay disposable and rebuildable from the log.</p>
+                </div>
+              </article>
+              <article class="proj-exp-card" style="--exp-accent:#d97706">
+                <div style="display:flex;flex-direction:column;gap:0.35rem">
+                  <span class="proj-exp-eyebrow">3. ANY DISTRIBUTION · MICRO-LEVEL UX</span>
+                  <h3 style="font-size:0.93rem">Direct MountGraph (1–20) + Network AppViews (100k+)</h3>
+                  <p style="font-size:0.8rem">Experience Views mount 1–20 Cells live via algebraic <code>ScopeLens</code> slices — down to individual fields (<code>fields</code>/<code>excludeFields</code>), single derived counters (<code>register-only</code>), single scoped buttons, and live keystrokes — or scale to massive public networks via disposable firehose <code>AppView</code> indexers.</p>
+                </div>
+              </article>
             </div>
 
             <div class="proj-exp-card" style="border-inline-start-width:1px">

@@ -1,16 +1,22 @@
 /**
- * Layer 3 Adapter: SQLite-backed FactLogStore for Cloudflare Durable Objects
- * Safely migrates legacy `actor_name` -> `actor_alias` and `title` -> `alias`,
- * and persists projection checkpoints, idempotency keys, envelopes, and grant revocations.
+ * Layer 3 Adapter: Clean-Slate SQLite-backed Merkle DAG FactLogStore & ShredKeyStore
+ * Persists append-only DAG events (parents[], schemaVersion, payloadDigest),
+ * external mutable per-subject shred keys (cell_shred_keys), projection checkpoints,
+ * idempotency keys, envelopes, and grant revocations.
  */
 
 import type { AccessScope, CellAccessMode, StoredAccessToken } from "../kernel/access";
 import type { LiveDraftRecord } from "../kernel/collab-text";
 import type { EnvelopeDirection, EnvelopeKind, EnvelopeStatus, StoredEnvelope } from "../kernel/envelope";
+import { generateSubjectShredKey } from "../kernel/identity";
 import type {
   EventCausality,
+  EventEncryptionMeta,
   FactLogStore,
   NewStoredEvent,
+  ShredKeyMeta,
+  ShredKeyRecord,
+  ShredKeyStore,
   StoredEvent,
   StoredProjectionCheckpoint,
 } from "../kernel/storage";
@@ -52,6 +58,7 @@ interface EventRow extends Record<string, SqlStorageValue> {
   cell_id: string;
   intent_id: string;
   app_id: string;
+  schema_version: number;
   effective_date: string;
   created_at: string;
   actor_id: string;
@@ -61,9 +68,22 @@ interface EventRow extends Record<string, SqlStorageValue> {
   signed_payload_json: string | null;
   idempotency_key: string | null;
   causality_json: string | null;
+  encryption_json: string | null;
+  payload_digest: string;
+  payload_detached: number;
   payload_json: string;
+  parents_json: string;
   prev_hash: string;
   hash: string;
+}
+
+interface ShredKeyRow extends Record<string, SqlStorageValue> {
+  key_id: string;
+  subject_ref: string;
+  key_b64url: string | null;
+  created_at: string;
+  destroyed_at: string | null;
+  destroyed_by: string | null;
 }
 
 interface EnvelopeRow extends Record<string, SqlStorageValue> {
@@ -311,12 +331,25 @@ function mapTokenRow(row: TokenRow): StoredAccessToken {
 }
 
 function mapRow(row: EventRow): StoredEvent {
+  let parents: string[] = [String(row.prev_hash)];
+  if (row.parents_json) {
+    try {
+      const parsed = JSON.parse(String(row.parents_json));
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        parents = parsed.map((p) => String(p));
+      }
+    } catch {
+      parents = [String(row.prev_hash)];
+    }
+  }
+  const payloadDetached = Number(row.payload_detached ?? 0) === 1;
   return {
     seq: Number(row.seq),
     id: String(row.id),
     cellId: String(row.cell_id),
     intentId: String(row.intent_id),
     appId: String(row.app_id),
+    schemaVersion: Number(row.schema_version ?? 1),
     effectiveDate: String(row.effective_date),
     createdAt: String(row.created_at),
     actorId: String(row.actor_id),
@@ -330,7 +363,13 @@ function mapRow(row: EventRow): StoredEvent {
     ...(row.causality_json
       ? { causality: JSON.parse(String(row.causality_json)) as EventCausality }
       : {}),
-    payload: JSON.parse(String(row.payload_json)) as Record<string, unknown>,
+    ...(row.encryption_json
+      ? { encryption: JSON.parse(String(row.encryption_json)) as EventEncryptionMeta }
+      : {}),
+    payloadDigest: String(row.payload_digest),
+    ...(payloadDetached ? { payloadDetached: true } : {}),
+    payload: payloadDetached ? {} : (JSON.parse(String(row.payload_json)) as Record<string, unknown>),
+    parents,
     prevHash: String(row.prev_hash),
     hash: String(row.hash),
   };
@@ -387,7 +426,7 @@ function mapRevokedGrantRow(row: RevokedGrantRow): RevokedCapabilityGrant {
   };
 }
 
-export class SqliteFactLogStore implements FactLogStore {
+export class SqliteFactLogStore implements FactLogStore, ShredKeyStore {
   constructor(private readonly sql: SqlStorage) {}
 
   initSchema(): void {
@@ -398,19 +437,43 @@ export class SqliteFactLogStore implements FactLogStore {
         cell_id TEXT NOT NULL,
         intent_id TEXT NOT NULL,
         app_id TEXT NOT NULL,
+        schema_version INTEGER NOT NULL DEFAULT 1,
         effective_date TEXT NOT NULL,
         created_at TEXT NOT NULL,
         actor_id TEXT NOT NULL,
         actor_alias TEXT NOT NULL,
+        actor_pub_key TEXT,
+        actor_sig TEXT,
+        signed_payload_json TEXT,
+        idempotency_key TEXT,
+        causality_json TEXT,
+        encryption_json TEXT,
+        payload_digest TEXT NOT NULL,
+        payload_detached INTEGER NOT NULL DEFAULT 0,
         payload_json TEXT NOT NULL,
+        parents_json TEXT NOT NULL,
         prev_hash TEXT NOT NULL,
         hash TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_events_effective_seq
         ON events (effective_date, seq);
+      CREATE INDEX IF NOT EXISTS idx_events_idempotency_key
+        ON events (idempotency_key)
+        WHERE idempotency_key IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_events_actor_sig
+        ON events (actor_sig)
+        WHERE actor_sig IS NOT NULL;
       CREATE TABLE IF NOT EXISTS cell_meta (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS cell_shred_keys (
+        key_id TEXT PRIMARY KEY,
+        subject_ref TEXT NOT NULL,
+        key_b64url TEXT,
+        created_at TEXT NOT NULL,
+        destroyed_at TEXT,
+        destroyed_by TEXT
       );
       CREATE TABLE IF NOT EXISTS live_drafts (
         note_id TEXT PRIMARY KEY,
@@ -428,7 +491,15 @@ export class SqliteFactLogStore implements FactLogStore {
         allowed_intents_json TEXT,
         created_at TEXT NOT NULL,
         created_by TEXT NOT NULL,
-        revoked_at TEXT
+        revoked_at TEXT,
+        policy_json TEXT,
+        use_count INTEGER NOT NULL DEFAULT 0,
+        bound_device_did TEXT,
+        seen_devices_json TEXT,
+        approved_devices_json TEXT,
+        pending_devices_json TEXT,
+        last_used_at TEXT,
+        last_colo TEXT
       );
       CREATE TABLE IF NOT EXISTS cell_envelopes (
         id TEXT NOT NULL,
@@ -532,65 +603,92 @@ export class SqliteFactLogStore implements FactLogStore {
       CREATE INDEX IF NOT EXISTS idx_app_blob_chunks_key_seq
         ON cell_app_blob_chunks (app_id, blob_key, seq ASC);
     `);
+  }
 
-    // Additive Layer 6 policy/usage columns on cell_tokens (keeps Layer 1 StoredAccessToken unchanged)
-    const tokenCols = this.sql
-      .exec<PragmaColRow>("PRAGMA table_info(cell_tokens)")
-      .toArray()
-      .map((c) => String(c.name));
-    const addTokenCol = (name: string, ddl: string) => {
-      if (!tokenCols.includes(name)) {
-        this.sql.exec(`ALTER TABLE cell_tokens ADD COLUMN ${ddl}`);
-      }
+  ensureKey(subjectRef: string, keyId?: string): ShredKeyRecord {
+    const cleanSubject = subjectRef.trim();
+    const id = (keyId?.trim() || `shk_${cleanSubject.replace(/[^a-zA-Z0-9._-]/g, "_")}`).slice(0, 64);
+    const existing = this.sql
+      .exec<ShredKeyRow>("SELECT * FROM cell_shred_keys WHERE key_id = ? LIMIT 1", id)
+      .toArray();
+    if (existing.length > 0) {
+      const row = existing[0];
+      return {
+        keyId: String(row.key_id),
+        subjectRef: String(row.subject_ref),
+        keyB64Url: row.key_b64url ? String(row.key_b64url) : null,
+        createdAt: String(row.created_at),
+        destroyedAt: row.destroyed_at ? String(row.destroyed_at) : null,
+        destroyedBy: row.destroyed_by ? String(row.destroyed_by) : null,
+      };
+    }
+    const now = new Date().toISOString();
+    const keyB64Url = generateSubjectShredKey();
+    this.sql.exec(
+      `INSERT INTO cell_shred_keys (key_id, subject_ref, key_b64url, created_at, destroyed_at, destroyed_by)
+       VALUES (?, ?, ?, ?, NULL, NULL)`,
+      id,
+      cleanSubject,
+      keyB64Url,
+      now,
+    );
+    return {
+      keyId: id,
+      subjectRef: cleanSubject,
+      keyB64Url,
+      createdAt: now,
+      destroyedAt: null,
+      destroyedBy: null,
     };
-    addTokenCol("policy_json", "policy_json TEXT");
-    addTokenCol("use_count", "use_count INTEGER NOT NULL DEFAULT 0");
-    addTokenCol("bound_device_did", "bound_device_did TEXT");
-    addTokenCol("seen_devices_json", "seen_devices_json TEXT");
-    addTokenCol("approved_devices_json", "approved_devices_json TEXT");
-    addTokenCol("pending_devices_json", "pending_devices_json TEXT");
-    addTokenCol("last_used_at", "last_used_at TEXT");
-    addTokenCol("last_colo", "last_colo TEXT");
+  }
 
-    // Migrate existing Durable Objects from actor_name -> actor_alias, title -> alias, signed event columns, and idempotency_key
-    const eventCols = this.sql
-      .exec<PragmaColRow>("PRAGMA table_info(events)")
-      .toArray()
-      .map((c) => String(c.name));
-    if (eventCols.includes("actor_name") && !eventCols.includes("actor_alias")) {
-      this.sql.exec("ALTER TABLE events RENAME COLUMN actor_name TO actor_alias");
-    }
-    if (!eventCols.includes("actor_pub_key")) {
-      this.sql.exec("ALTER TABLE events ADD COLUMN actor_pub_key TEXT");
-    }
-    if (!eventCols.includes("actor_sig")) {
-      this.sql.exec("ALTER TABLE events ADD COLUMN actor_sig TEXT");
-    }
-    if (!eventCols.includes("signed_payload_json")) {
-      this.sql.exec("ALTER TABLE events ADD COLUMN signed_payload_json TEXT");
-    }
-    if (!eventCols.includes("idempotency_key")) {
-      this.sql.exec("ALTER TABLE events ADD COLUMN idempotency_key TEXT");
-    }
-    if (!eventCols.includes("causality_json")) {
-      this.sql.exec("ALTER TABLE events ADD COLUMN causality_json TEXT");
-    }
-    this.sql.exec(`
-      CREATE INDEX IF NOT EXISTS idx_events_idempotency_key
-        ON events (idempotency_key)
-        WHERE idempotency_key IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS idx_events_actor_sig
-        ON events (actor_sig)
-        WHERE actor_sig IS NOT NULL;
-    `);
+  getKey(keyId: string): string | null {
+    const rows = this.sql
+      .exec<ShredKeyRow>(
+        "SELECT * FROM cell_shred_keys WHERE key_id = ? AND destroyed_at IS NULL LIMIT 1",
+        keyId.trim(),
+      )
+      .toArray();
+    if (rows.length === 0 || !rows[0].key_b64url) return null;
+    return String(rows[0].key_b64url);
+  }
 
-    const draftCols = this.sql
-      .exec<PragmaColRow>("PRAGMA table_info(live_drafts)")
-      .toArray()
-      .map((c) => String(c.name));
-    if (draftCols.includes("title") && !draftCols.includes("alias")) {
-      this.sql.exec("ALTER TABLE live_drafts RENAME COLUMN title TO alias");
-    }
+  destroyKey(keyId: string, destroyedBy = "@steward"): ShredKeyMeta | null {
+    const cleanId = keyId.trim();
+    const existing = this.sql
+      .exec<ShredKeyRow>("SELECT * FROM cell_shred_keys WHERE key_id = ? LIMIT 1", cleanId)
+      .toArray();
+    if (existing.length === 0) return null;
+    const now = existing[0].destroyed_at ? String(existing[0].destroyed_at) : new Date().toISOString();
+    const actor = existing[0].destroyed_by ? String(existing[0].destroyed_by) : destroyedBy;
+    this.sql.exec(
+      `UPDATE cell_shred_keys
+       SET key_b64url = NULL, destroyed_at = ?, destroyed_by = ?
+       WHERE key_id = ?`,
+      now,
+      actor,
+      cleanId,
+    );
+    return {
+      keyId: cleanId,
+      subjectRef: String(existing[0].subject_ref),
+      createdAt: String(existing[0].created_at),
+      destroyedAt: now,
+      destroyedBy: actor,
+    };
+  }
+
+  listKeyMeta(): ShredKeyMeta[] {
+    const rows = this.sql
+      .exec<ShredKeyRow>("SELECT * FROM cell_shred_keys ORDER BY created_at DESC")
+      .toArray();
+    return rows.map((row) => ({
+      keyId: String(row.key_id),
+      subjectRef: String(row.subject_ref),
+      createdAt: String(row.created_at),
+      destroyedAt: row.destroyed_at ? String(row.destroyed_at) : null,
+      destroyedBy: row.destroyed_by ? String(row.destroyed_by) : null,
+    }));
   }
 
   resetForDemoReseed(): void {
@@ -1460,18 +1558,21 @@ export class SqliteFactLogStore implements FactLogStore {
   }
 
   appendEvent(event: NewStoredEvent): StoredEvent {
+    const parents = event.parents && event.parents.length > 0 ? event.parents : [event.prevHash];
     const rows = this.sql
       .exec<EventRow>(
         `INSERT INTO events (
-          id, cell_id, intent_id, app_id, effective_date, created_at,
+          id, cell_id, intent_id, app_id, schema_version, effective_date, created_at,
           actor_id, actor_alias, actor_pub_key, actor_sig, signed_payload_json,
-          idempotency_key, causality_json, payload_json, prev_hash, hash
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          idempotency_key, causality_json, encryption_json,
+          payload_digest, payload_detached, payload_json, parents_json, prev_hash, hash
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         RETURNING *`,
         event.id,
         event.cellId,
         event.intentId,
         event.appId,
+        event.schemaVersion ?? 1,
         event.effectiveDate,
         event.createdAt,
         event.actorId,
@@ -1481,8 +1582,12 @@ export class SqliteFactLogStore implements FactLogStore {
         event.signedPayload ? JSON.stringify(event.signedPayload) : null,
         event.idempotencyKey ?? null,
         event.causality ? JSON.stringify(event.causality) : null,
-        JSON.stringify(event.payload),
-        event.prevHash,
+        event.encryption ? JSON.stringify(event.encryption) : null,
+        event.payloadDigest,
+        event.payloadDetached ? 1 : 0,
+        event.payloadDetached ? "{}" : JSON.stringify(event.payload),
+        JSON.stringify(parents),
+        parents[0],
         event.hash,
       )
       .toArray();
@@ -1490,6 +1595,19 @@ export class SqliteFactLogStore implements FactLogStore {
       throw new Error("Failed to append event to SQLite fact log.");
     }
     return mapRow(rows[0]);
+  }
+
+  detachEventPayload(seq: number): boolean {
+    const existing = this.sql
+      .exec<CountRow>("SELECT COUNT(*) AS cnt FROM events WHERE seq = ? LIMIT 1", seq)
+      .toArray();
+    if (existing.length === 0 || Number(existing[0].cnt) === 0) return false;
+    this.sql.exec(
+      "UPDATE events SET payload_json = '{}', payload_detached = 1 WHERE seq = ?",
+      seq,
+    );
+    this.clearCheckpoint();
+    return true;
   }
 
   /**

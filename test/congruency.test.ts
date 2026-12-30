@@ -950,6 +950,7 @@ describe("Cross-Layer Congruency Guard", () => {
       "cell_envelopes",
       "cell_meta",
       "cell_revoked_grants",
+      "cell_shred_keys",
       "cell_tokens",
       "events",
       "live_drafts",

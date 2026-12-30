@@ -18,17 +18,18 @@ This document maps all four operational scope layers of the protocol, distinguis
   4. **Vertical / Operational Suites:** `social`, `barter`, `projects`, and `tour`.
 - **Starter Packs:** Curated combinations (`APP_PACKS`) install apps with topological dependency resolution and optional sample seeds.
 
-### Layer B — Access & Capability Scope Lenses (`ScopeLensSpec`)
+### Layer B — Access, Partial-Mount & Capability Scope Lenses (`ScopeLensSpec` & `MountGraph`)
 - Implemented in `src/kernel/lens.ts` and `src/kernel/access.ts`.
-- **Coarse Scopes:** `read` | `write` | `admin` across opaque `sc_` tokens and stateless multi-hop `did:p256` `scgrant_` capability links.
-- **Declarative Virtual Sub-Cells:** `narrowScopeLens()` monotonically attenuates:
+- **Coarse Scopes & Access Modes:** `read` | `write` | `admin` across opaque `sc_` tokens and stateless multi-hop `did:p256` `scgrant_` capability links, paired with `"token-required"`, `"public-read"`, and opt-in `"open"` modes.
+- **Declarative Virtual Sub-Cells & Micro-Level Slicing:** `narrowScopeLens()` monotonically attenuates:
   - `cells`, `peers` (cross-Space visibility and mounting)
   - `entities`, `withTraits`, `registers`, `intents`
-  - `scopeRefs` (record graph anchoring)
-  - `where` (exact field-value predicates)
+  - `scopeRefs` (single-record or subgraph anchoring)
+  - `where` (exact and range/set predicates)
+  - `fields` / `excludeFields` (per-entity read-projection redaction masks enforced uniformly across `/state`, SSR prehydration, live WS deltas, MCP, and exports)
+  - `mode` (`full` | `projection-only` | `register-only` | `window`) enabling single-metric partial mounts with zero underlying record exposure
   - `maxHops` (delegation chain depth)
-- Enforced across `/api/cells/:id/state`, `/api/cells/:id/intents`, Cross-Space Envelopes, Streamable Push MCP (`/mcp`), and multi-shard mounted workspaces (`mergeFederatedCellViews`).
-- **Planned Extension (Track 3):** Add monotonic **`fields`** / **`excludeFields`** read-projection masks to `ScopeLensSpec`, enforced uniformly across `/state`, SSR prehydration, MCP responses, and browser `createUiScope()` projections (replacing ad-hoc client `enc:v1:` checks and manual field stripping).
+- **Cross-Cell Composition (`MountGraph` & Disposable `AppView`):** Experience Views compose 1–20 Cells directly via symmetric `@cell::entity::id` mounts (`ViewKernel` joins, rollups, and Intent-vs-Envelope write routing) or 20–100k+ Cells via Disposable Network `AppView` firehose indexers honoring the exact same `ScopeLensSpec` contract.
 
 ### Layer C — 6-Circle App Isolation Scope (`AppScopeManifest` & `AppCapabilities`)
 - Defined in `src/kernel/ir.ts` and guarded by `test/congruency.test.ts`.

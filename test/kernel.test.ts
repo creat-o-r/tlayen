@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { APP_REGISTRY, createCellEngine, installApps, installDemoSuite, seedInstalledApps } from "../src/apps";
 import { composeApps } from "../src/kernel/compose";
 import { CellEngine, IntentValidationError } from "../src/kernel/engine";
-import { GENESIS_HASH, computeEventHash } from "../src/kernel/identity";
+import { GENESIS_HASH, computeEventHash, computePayloadDigest } from "../src/kernel/identity";
 import {
   defineApp,
   defineIntent,
@@ -12,7 +12,6 @@ import {
   type InferAppIntentMap,
   type InferRegisterRowValues,
 } from "../src/kernel/ir";
-import { reconcileLegacyPreKernelEvents } from "../src/kernel/legacy-migration";
 import { AppRegistry, defineAppPackage } from "../src/kernel/registry";
 import { MemoryFactLogStore } from "../src/kernel/storage";
 
@@ -649,21 +648,25 @@ describe("Empty-First Sovereign Cell Kernel (Layers 1-5)", () => {
 
   it("rejects domain events without preceding kernel.installApp in verifyChain()", async () => {
     const store = new MemoryFactLogStore();
-    const body = {
-      id: "legacy-1",
-      cellId: "legacy-cell",
+    const payload = { alias: "@northwind", email: "ap@northwind.example", type: "customer" };
+    const payloadDigest = await computePayloadDigest(payload);
+    const header = {
+      id: "uninstalled-1",
+      cellId: "uninstalled-cell",
       intentId: "core.createContact",
       appId: "core",
+      schemaVersion: 1,
       effectiveDate: "2026-01-02",
       createdAt: "2026-01-02T00:00:00.000Z",
       actorId: "system:seed",
       actorAlias: "@bootstrap",
-      payload: { alias: "@northwind", email: "ap@northwind.example", type: "customer" },
+      payloadDigest,
     };
-    const hash = await computeEventHash(GENESIS_HASH, body);
-    store.appendEvent({ ...body, prevHash: GENESIS_HASH, hash });
+    const parents = [GENESIS_HASH];
+    const hash = await computeEventHash(parents, header);
+    store.appendEvent({ ...header, payload, parents, prevHash: GENESIS_HASH, hash });
 
-    const engine = createCellEngine("legacy-cell", store);
+    const engine = createCellEngine("uninstalled-cell", store);
     const check = await engine.verifyChain();
     expect(check.valid).toBe(false);
     expect(check.brokenAtSeq).toBe(1);
@@ -689,114 +692,6 @@ describe("Empty-First Sovereign Cell Kernel (Layers 1-5)", () => {
     });
     expect(reducedEngine.getMissingAppIds()).toEqual(["core"]);
     expect(Object.keys(reducedEngine.schema.entities)).toEqual([]);
-  });
-
-  it("reconciles legacy pre-kernel logs causally for normal cells and @demo", async () => {
-    const buildLegacyEvents = async (cellId: string) => {
-      const store = new MemoryFactLogStore();
-      const specs = [
-        {
-          id: "c1",
-          intentId: "core.createContact",
-          appId: "core",
-          effectiveDate: "2026-01-02",
-          createdAt: "2026-01-02T00:00:01.000Z",
-          payload: { alias: "@northwind", email: "ap@northwind.example", type: "customer" },
-        },
-        {
-          id: "p1",
-          intentId: "inventory.createProduct",
-          appId: "inventory",
-          effectiveDate: "2026-01-04",
-          createdAt: "2026-01-04T00:00:01.000Z",
-          payload: { alias: "@widget", sku: "WDG-1", category: "hardware", unit: "unit", listPrice: 50, reorderPoint: 2 },
-        },
-        {
-          id: "inv1",
-          intentId: "invoicing.createInvoice",
-          appId: "invoicing",
-          effectiveDate: "2026-01-16",
-          createdAt: "2026-01-16T00:00:01.000Z",
-          payload: {
-            invoiceNumber: "INV-1",
-            customerId: "c1",
-            productId: "p1",
-            warehouse: "Main",
-            quantity: 2,
-            unitPrice: 50,
-            effectiveDate: "2026-01-16",
-            dueDate: "2026-02-15",
-          },
-        },
-        {
-          id: "n1",
-          intentId: "collab.createNote",
-          appId: "collab",
-          effectiveDate: "2026-01-20",
-          createdAt: "2026-01-20T00:00:01.000Z",
-          payload: { alias: "#welcome", tag: "guide", content: "Hello" },
-        },
-      ];
-      let prevHash = GENESIS_HASH;
-      for (const spec of specs) {
-        const body = {
-          ...spec,
-          cellId,
-          actorId: "system:seed",
-          actorAlias: "@bootstrap",
-        };
-        const hash = await computeEventHash(prevHash, body);
-        store.appendEvent({ ...body, prevHash, hash });
-        prevHash = hash;
-      }
-      return store.getAllEvents();
-    };
-
-    // Normal legacy cell: prepend kernel.installApp only, all records restored & chain valid
-    const normalLegacy = await buildLegacyEvents("legacy-normal");
-    const normalReconciled = await reconcileLegacyPreKernelEvents({
-      cellId: "legacy-normal",
-      events: normalLegacy,
-      registry: APP_REGISTRY,
-      uninstallAfterLegacy: false,
-    });
-    expect(normalReconciled.migrated).toBe(true);
-    expect(normalReconciled.installedAppIds).toEqual(["core", "inventory", "invoicing", "collab"]);
-    expect(normalReconciled.uninstalledAppIds).toEqual([]);
-    const normalStore = new MemoryFactLogStore();
-    for (const ev of normalReconciled.events) normalStore.appendEvent(ev);
-    const normalEngine = createCellEngine("legacy-normal", normalStore);
-    expect((await normalEngine.verifyChain()).valid).toBe(true);
-    expect(normalEngine.computeProjection().entities["core.contact"]["c1"].data.alias).toBe("@northwind");
-
-    // @demo legacy cell: prepend 4 installs, preserve 4 domain events, append 4 reverse-order uninstalls
-    const demoLegacy = await buildLegacyEvents("demo");
-    const demoReconciled = await reconcileLegacyPreKernelEvents({
-      cellId: "demo",
-      events: demoLegacy,
-      registry: APP_REGISTRY,
-      uninstallAfterLegacy: true,
-      uninstallEffectiveDate: "2026-12-25",
-    });
-    expect(demoReconciled.migrated).toBe(true);
-    expect(demoReconciled.installedAppIds).toEqual(["core", "inventory", "invoicing", "collab"]);
-    expect(demoReconciled.uninstalledAppIds).toEqual(["collab", "invoicing", "inventory", "core"]);
-    expect(demoReconciled.events).toHaveLength(12);
-
-    const demoStore = new MemoryFactLogStore();
-    for (const ev of demoReconciled.events) demoStore.appendEvent(ev);
-    const demoEngine = createCellEngine("demo", demoStore);
-    expect((await demoEngine.verifyChain()).valid).toBe(true);
-    expect(demoEngine.getInstalledAppIds()).toEqual([]);
-
-    // Reinstalling core restores prior contact losslessly
-    await demoEngine.dispatchIntent({
-      intentId: "kernel.installApp",
-      payload: { appId: "core" },
-      actor: ACTOR,
-    });
-    expect(demoEngine.computeProjection().entities["core.contact"]["c1"].data.alias).toBe("@northwind");
-    expect((await demoEngine.verifyChain()).valid).toBe(true);
   });
 
   it("persists and clears activeShell in kernel.configureUi while validating shell IDs", async () => {

@@ -52,7 +52,6 @@ import {
 } from "../kernel/envelope";
 import { normalizeHandle, type Principal } from "../kernel/identity";
 import type { CellProjection, CompiledCellSchema, InstalledAppPin } from "../kernel/ir";
-import { reconcileLegacyPreKernelEvents } from "../kernel/legacy-migration";
 import {
   checkEnvelopeAgainstLens,
   checkIntentAgainstLens,
@@ -287,43 +286,6 @@ export class SovereignCellDO extends DurableObject<Env> {
       return normalized;
     }
     return this.store.getMeta("cellId") ?? "demo";
-  }
-
-  private async ensureLegacyLogReconciled(cellId: string): Promise<void> {
-    if (this.store.getMeta("legacy_lifecycle_migrated") === "v1") return;
-    const events = this.store.getAllEvents();
-    if (events.length === 0 || events.some((e) => e.appId === "kernel")) {
-      this.store.setMeta("legacy_lifecycle_migrated", "v1");
-      return;
-    }
-
-    const reconciled = await reconcileLegacyPreKernelEvents({
-      cellId,
-      events,
-      registry: APP_REGISTRY,
-      uninstallAfterLegacy: cellId === "demo",
-    });
-
-    if (!reconciled.migrated) {
-      this.store.setMeta("legacy_lifecycle_migrated", "v1");
-      return;
-    }
-
-    this.ctx.storage.transactionSync(() => {
-      if (this.store.getMeta("legacy_lifecycle_migrated") === "v1") return;
-      this.store.replaceAllEvents(reconciled.events);
-      this.store.setMeta("legacy_lifecycle_migrated", "v1");
-    });
-
-    console.log(
-      JSON.stringify({
-        event: "legacy_log_reconciled",
-        cellId,
-        installedApps: reconciled.installedAppIds,
-        uninstalledApps: reconciled.uninstalledAppIds,
-        totalEvents: reconciled.events.length,
-      }),
-    );
   }
 
   private decoratePublicToken(token: ReturnType<SqliteFactLogStore["listAccessTokens"]>[number]): DecoratedPublicAccessToken {
@@ -1819,7 +1781,6 @@ export class SovereignCellDO extends DurableObject<Env> {
 
   async getState(cellId: string, lensJson?: string): Promise<string> {
     const id = this.resolveCellId(cellId);
-    await this.ensureLegacyLogReconciled(id);
     const engine = createCellEngine(id, this.store);
     const installedApps = engine.getInstalledApps();
     const installedAppIds = installedApps.map((p) => p.appId);
@@ -1944,7 +1905,6 @@ export class SovereignCellDO extends DurableObject<Env> {
     issues?: Record<string, string>;
   }> {
     const id = this.resolveCellId(cellId);
-    await this.ensureLegacyLogReconciled(id);
     const engine = createCellEngine(id, this.store);
     const accessMode = this.store.getAccessMode();
     const lockedWorkspaceNonAdmin = accessMode === "token-required" && !input.callerIsAdmin;
@@ -2137,7 +2097,6 @@ export class SovereignCellDO extends DurableObject<Env> {
     inputJson: string,
   ): Promise<{ ok: boolean; status: number; body: string }> {
     const id = this.resolveCellId(cellId);
-    await this.ensureLegacyLogReconciled(id);
     let parsed: {
       intentId?: string;
       payload?: Record<string, unknown>;
@@ -2203,7 +2162,6 @@ export class SovereignCellDO extends DurableObject<Env> {
     callerJson: string,
   ): Promise<{ status: number; body: string }> {
     const id = this.resolveCellId(cellId);
-    await this.ensureLegacyLogReconciled(id);
     let rpc: McpJsonRpcRequest;
     let caller: {
       scopes?: AccessScope[];
@@ -2349,7 +2307,6 @@ export class SovereignCellDO extends DurableObject<Env> {
 
   async seedDemo(cellId: string, actorAlias?: string, actorId?: string): Promise<string> {
     const id = this.resolveCellId(cellId);
-    await this.ensureLegacyLogReconciled(id);
     const engine = createCellEngine(id, this.store);
     const seeded = await seedInstalledApps(engine, {
       id: actorId?.trim() || SYSTEM_ACTOR.id,
@@ -2382,7 +2339,6 @@ export class SovereignCellDO extends DurableObject<Env> {
     includeSampleData = true,
   ): Promise<string> {
     const id = this.resolveCellId(cellId);
-    await this.ensureLegacyLogReconciled(id);
     const engine = createCellEngine(id, this.store);
     const result = await installDemoSuite(
       engine,
@@ -2419,7 +2375,6 @@ export class SovereignCellDO extends DurableObject<Env> {
     includeSampleData = true,
   ): Promise<string> {
     const id = this.resolveCellId(cellId);
-    await this.ensureLegacyLogReconciled(id);
     const engine = createCellEngine(id, this.store);
     const result = await installFamilySuite(
       engine,
@@ -2462,7 +2417,6 @@ export class SovereignCellDO extends DurableObject<Env> {
     includeSampleData = true,
   ): Promise<{ ok: boolean; status: number; body: string }> {
     const id = this.resolveCellId(cellId);
-    await this.ensureLegacyLogReconciled(id);
     const engine = createCellEngine(id, this.store);
     try {
       const result = await installAppPack(
@@ -2510,7 +2464,6 @@ export class SovereignCellDO extends DurableObject<Env> {
 
   async replayRegisters(cellId: string): Promise<string> {
     const id = this.resolveCellId(cellId);
-    await this.ensureLegacyLogReconciled(id);
     this.store.clearCheckpoint();
     const engine = createCellEngine(id, this.store);
     const schema = engine.schema;
@@ -2553,7 +2506,6 @@ export class SovereignCellDO extends DurableObject<Env> {
 
   async exportBundle(cellId: string): Promise<string> {
     const id = this.resolveCellId(cellId);
-    await this.ensureLegacyLogReconciled(id);
     const engine = createCellEngine(id, this.store);
     const bundle: CellExportBundle = await engine.exportBundle();
     return JSON.stringify(bundle, null, 2);
@@ -2641,7 +2593,6 @@ export class SovereignCellDO extends DurableObject<Env> {
     authJson?: string,
   ): Promise<{ ok: boolean; status: number; toCell?: string; wireJson?: string; body: string }> {
     const id = this.resolveCellId(cellId);
-    await this.ensureLegacyLogReconciled(id);
 
     let callerLens: ScopeLensSpec | undefined;
     if (authJson && authJson.trim()) {
@@ -2817,7 +2768,6 @@ export class SovereignCellDO extends DurableObject<Env> {
     wireJson: string,
   ): Promise<{ ok: boolean; status: number; body: string }> {
     const id = this.resolveCellId(cellId);
-    await this.ensureLegacyLogReconciled(id);
 
     let wire: SignedEnvelopeWire;
     try {
@@ -2911,7 +2861,6 @@ export class SovereignCellDO extends DurableObject<Env> {
     inputJson: string,
   ): Promise<{ ok: boolean; status: number; body: string }> {
     const id = this.resolveCellId(cellId);
-    await this.ensureLegacyLogReconciled(id);
 
     let parsed: {
       action?: "accept" | "reject";
@@ -3274,7 +3223,6 @@ export class SovereignCellDO extends DurableObject<Env> {
     const url = new URL(request.url);
     if (url.pathname === "/__mcp_sse") {
       const cellId = this.resolveCellId(url.searchParams.get("cellId") ?? "demo");
-      await this.ensureLegacyLogReconciled(cellId);
       const rawToken = extractBearerToken(
         request.headers.get("Authorization"),
         request.headers.get("X-Cell-Token"),
@@ -3343,7 +3291,6 @@ export class SovereignCellDO extends DurableObject<Env> {
     }
     const cellIdParam = url.searchParams.get("cellId") ?? url.pathname.split("/").pop() ?? "demo";
     const cellId = this.resolveCellId(cellIdParam);
-    await this.ensureLegacyLogReconciled(cellId);
 
     const rawColo = (request as Request & { cf?: { colo?: unknown } }).cf?.colo;
     const colo =

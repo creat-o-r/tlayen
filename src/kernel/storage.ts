@@ -1,7 +1,9 @@
 /**
- * Layer 3: Pluggable Append-Only Fact Log Store
- * Pure storage contract + in-memory implementation for unit tests.
+ * Layer 3: Pluggable Append-Only Merkle DAG Fact Log & Crypto-Shredding Key Ports
+ * Pure storage contracts + in-memory implementations for unit tests.
  */
+
+import { generateSubjectShredKey } from "./identity";
 
 export interface EventCausality {
   correlationId?: string;
@@ -10,12 +12,19 @@ export interface EventCausality {
   agentId?: string;
 }
 
+export interface EventEncryptionMeta {
+  mode: "none" | "field-sealed" | "subject-shred" | "blind-relay";
+  epoch?: string;
+  shredKeyIds?: string[];
+}
+
 export interface StoredEvent {
   seq: number;
   id: string;
   cellId: string;
   intentId: string;
   appId: string;
+  schemaVersion: number;
   effectiveDate: string;
   createdAt: string;
   actorId: string;
@@ -25,7 +34,11 @@ export interface StoredEvent {
   signedPayload?: Record<string, unknown>;
   idempotencyKey?: string;
   causality?: EventCausality;
+  encryption?: EventEncryptionMeta;
+  payloadDigest: string;
+  payloadDetached?: boolean;
   payload: Record<string, unknown>;
+  parents: string[];
   prevHash: string;
   hash: string;
 }
@@ -67,16 +80,49 @@ export interface FactLogStore {
   findEventByIdempotencyKey?(idempotencyKey: string): StoredEvent | null;
   hasEventWithSignature?(actorSig: string): boolean;
   appendEvent(event: NewStoredEvent): StoredEvent;
+  detachEventPayload?(seq: number): boolean;
   getCheckpoint?(): StoredProjectionCheckpoint | null;
   saveCheckpoint?(checkpoint: StoredProjectionCheckpoint): void;
   clearCheckpoint?(): void;
 }
 
+export interface ShredKeyMeta {
+  keyId: string;
+  subjectRef: string;
+  createdAt: string;
+  destroyedAt: string | null;
+  destroyedBy?: string | null;
+}
+
+export interface ShredKeyRecord extends ShredKeyMeta {
+  keyB64Url: string | null;
+}
+
+/**
+ * Pure port for per-subject Data Encryption Keys stored strictly OUTSIDE the immutable Fact Log.
+ * Destroying a subject's key permanently erases `shred:v1:` fields without breaking Merkle DAG hashes.
+ */
+export interface ShredKeyStore {
+  ensureKey(subjectRef: string, keyId?: string): ShredKeyRecord;
+  getKey(keyId: string): string | null;
+  destroyKey(keyId: string, destroyedBy?: string): ShredKeyMeta | null;
+  listKeyMeta(): ShredKeyMeta[];
+}
+
 function cloneStoredEvent(e: StoredEvent): StoredEvent {
   return {
     ...e,
+    parents: [...e.parents],
     ...(e.signedPayload ? { signedPayload: structuredClone(e.signedPayload) } : {}),
     ...(e.causality ? { causality: { ...e.causality } } : {}),
+    ...(e.encryption
+      ? {
+          encryption: {
+            ...e.encryption,
+            ...(e.encryption.shredKeyIds ? { shredKeyIds: [...e.encryption.shredKeyIds] } : {}),
+          },
+        }
+      : {}),
     payload: structuredClone(e.payload),
   };
 }
@@ -123,15 +169,42 @@ export class MemoryFactLogStore implements FactLogStore {
   }
 
   appendEvent(event: NewStoredEvent): StoredEvent {
+    const parents = event.parents && event.parents.length > 0 ? [...event.parents] : [event.prevHash];
     const stored: StoredEvent = {
       ...event,
       seq: this.events.length + 1,
+      schemaVersion: event.schemaVersion ?? 1,
+      parents,
+      prevHash: parents[0],
       ...(event.signedPayload ? { signedPayload: structuredClone(event.signedPayload) } : {}),
       ...(event.causality ? { causality: { ...event.causality } } : {}),
+      ...(event.encryption
+        ? {
+            encryption: {
+              ...event.encryption,
+              ...(event.encryption.shredKeyIds ? { shredKeyIds: [...event.encryption.shredKeyIds] } : {}),
+            },
+          }
+        : {}),
       payload: structuredClone(event.payload),
     };
     this.events.push(stored);
     return cloneStoredEvent(stored);
+  }
+
+  /**
+   * Detaches payload bytes for legal/privacy erasure while preserving `payloadDigest` and DAG integrity.
+   */
+  detachEventPayload(seq: number): boolean {
+    const idx = this.events.findIndex((e) => e.seq === seq);
+    if (idx === -1) return false;
+    this.events[idx] = {
+      ...this.events[idx],
+      payload: {},
+      payloadDetached: true,
+    };
+    this.checkpoint = null;
+    return true;
   }
 
   getCheckpoint(): StoredProjectionCheckpoint | null {
@@ -149,10 +222,62 @@ export class MemoryFactLogStore implements FactLogStore {
     this.checkpoint = null;
   }
 
-  /** Test helper for verifying tamper-detection on the hash chain */
+  /** Test helper for verifying tamper-detection on the Merkle DAG & payloadDigest */
   __tamperEventPayloadForTest(seq: number, payload: Record<string, unknown>): void {
     const idx = this.events.findIndex((e) => e.seq === seq);
     if (idx === -1) throw new Error(`No event with seq ${seq}`);
     this.events[idx] = { ...this.events[idx], payload };
+  }
+
+  /** Test helper for verifying tamper-detection on DAG parent pointers */
+  __tamperEventParentsForTest(seq: number, parents: string[]): void {
+    const idx = this.events.findIndex((e) => e.seq === seq);
+    if (idx === -1) throw new Error(`No event with seq ${seq}`);
+    this.events[idx] = { ...this.events[idx], parents: [...parents], prevHash: parents[0] ?? "" };
+  }
+}
+
+export class MemoryShredKeyStore implements ShredKeyStore {
+  private readonly keys = new Map<string, ShredKeyRecord>();
+
+  ensureKey(subjectRef: string, keyId?: string): ShredKeyRecord {
+    const cleanSubject = subjectRef.trim();
+    const id = (keyId?.trim() || `shk_${cleanSubject.replace(/[^a-zA-Z0-9._-]/g, "_")}`).slice(0, 64);
+    const existing = this.keys.get(id);
+    if (existing) return { ...existing };
+    const created: ShredKeyRecord = {
+      keyId: id,
+      subjectRef: cleanSubject,
+      keyB64Url: generateSubjectShredKey(),
+      createdAt: new Date().toISOString(),
+      destroyedAt: null,
+      destroyedBy: null,
+    };
+    this.keys.set(id, created);
+    return { ...created };
+  }
+
+  getKey(keyId: string): string | null {
+    const rec = this.keys.get(keyId.trim());
+    if (!rec || rec.destroyedAt !== null) return null;
+    return rec.keyB64Url;
+  }
+
+  destroyKey(keyId: string, destroyedBy = "@steward"): ShredKeyMeta | null {
+    const rec = this.keys.get(keyId.trim());
+    if (!rec) return null;
+    const updated: ShredKeyRecord = {
+      ...rec,
+      keyB64Url: null,
+      destroyedAt: rec.destroyedAt ?? new Date().toISOString(),
+      destroyedBy: rec.destroyedBy ?? destroyedBy,
+    };
+    this.keys.set(rec.keyId, updated);
+    const { keyB64Url: _wiped, ...meta } = updated;
+    return meta;
+  }
+
+  listKeyMeta(): ShredKeyMeta[] {
+    return Array.from(this.keys.values()).map(({ keyB64Url: _wiped, ...meta }) => ({ ...meta }));
   }
 }

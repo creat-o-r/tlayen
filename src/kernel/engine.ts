@@ -9,6 +9,7 @@ import {
   GENESIS_HASH,
   canonicalJson,
   computeEventHash,
+  computePayloadDigest,
   createEventId,
   isValidEncryptionPubKeyFormat,
   isValidSigningPubKeyFormat,
@@ -52,6 +53,7 @@ import {
   MemoryFactLogStore,
   type CheckpointInstalledPin,
   type EventCausality,
+  type EventEncryptionMeta,
   type FactLogStore,
   type StoredEvent,
   type StoredProjectionCheckpoint,
@@ -238,6 +240,9 @@ export interface DispatchIntentRequest {
   expectedSeq?: number;
   expectedHeadHash?: string;
   causality?: EventCausality;
+  extraParents?: string[];
+  schemaVersion?: number;
+  encryption?: EventEncryptionMeta;
   maxAgentHops?: number;
   lens?: ScopeLensSpec;
 }
@@ -786,6 +791,7 @@ export class CellEngine {
     eventId?: string;
     intentId: string;
     appId: string;
+    schemaVersion?: number;
     effectiveDate: string;
     actor: Principal;
     actorPubKey?: string;
@@ -793,18 +799,30 @@ export class CellEngine {
     signedPayload?: Record<string, unknown>;
     idempotencyKey?: string;
     causality?: EventCausality;
+    extraParents?: string[];
+    encryption?: EventEncryptionMeta;
     payload: Record<string, unknown>;
   }): Promise<StoredEvent> {
     const createdAt = new Date().toISOString();
     const eventId = input.eventId && input.eventId.length > 0 ? input.eventId : createEventId();
     const last = this.store.getLastEvent();
     const prevHash = last ? last.hash : GENESIS_HASH;
+    const extra = (input.extraParents ?? [])
+      .map((p) => String(p).trim())
+      .filter((p) => p.length > 0 && p !== prevHash);
+    const parents = Array.from(new Set([prevHash, ...extra]));
+    const schemaVersion =
+      typeof input.schemaVersion === "number" && Number.isInteger(input.schemaVersion) && input.schemaVersion >= 1
+        ? input.schemaVersion
+        : 1;
+    const payloadDigest = await computePayloadDigest(input.payload);
 
-    const eventBody = {
+    const hashHeader = {
       id: eventId,
       cellId: this.cellId,
       intentId: input.intentId,
       appId: input.appId,
+      schemaVersion,
       effectiveDate: input.effectiveDate,
       createdAt,
       actorId: input.actor.id,
@@ -814,12 +832,15 @@ export class CellEngine {
       ...(input.signedPayload ? { signedPayload: input.signedPayload } : {}),
       ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
       ...(input.causality ? { causality: input.causality } : {}),
-      payload: input.payload,
+      ...(input.encryption ? { encryption: input.encryption } : {}),
+      payloadDigest,
     };
 
-    const hash = await computeEventHash(prevHash, eventBody);
+    const hash = await computeEventHash(parents, hashHeader);
     return this.store.appendEvent({
-      ...eventBody,
+      ...hashHeader,
+      payload: input.payload,
+      parents,
       prevHash,
       hash,
     });
@@ -1428,6 +1449,7 @@ export class CellEngine {
       eventId: explicitEventId,
       intentId: intent.id,
       appId: intent.appId,
+      schemaVersion: req.schemaVersion,
       effectiveDate,
       actor: req.actor,
       actorPubKey,
@@ -1435,6 +1457,8 @@ export class CellEngine {
       ...(signedPayloadDiffers ? { signedPayload: verifiedSignedPayload } : {}),
       ...(idempotencyKey ? { idempotencyKey } : {}),
       ...(normalizedCausality ? { causality: normalizedCausality } : {}),
+      ...(req.extraParents && req.extraParents.length > 0 ? { extraParents: req.extraParents } : {}),
+      ...(req.encryption ? { encryption: req.encryption } : {}),
       payload: normalized,
     });
 
@@ -1653,6 +1677,9 @@ export class CellEngine {
         }
         continue;
       }
+      if (event.payloadDetached) {
+        continue;
+      }
       const handler = handlerByApp.get(event.appId);
       const appDef = defByApp.get(event.appId);
       if (handler && appDef) {
@@ -1794,23 +1821,54 @@ export class CellEngine {
     }
 
     const headHash = last.hash;
+    const seenHashes = new Set<string>([GENESIS_HASH, prevHash]);
+    const isFullScan = fromCheckpointSeq === undefined;
 
     for (const event of events) {
-      if (event.prevHash !== prevHash) {
+      const parents = Array.isArray(event.parents) && event.parents.length > 0 ? event.parents : [event.prevHash];
+      if (event.prevHash !== prevHash || parents[0] !== prevHash) {
         return {
           valid: false,
           checked: totalCount,
           signedCount,
           headHash,
           brokenAtSeq: event.seq,
-          reason: `Event #${event.seq} prevHash mismatch.`,
+          reason: `Event #${event.seq} prevHash / DAG parent[0] mismatch.`,
         };
       }
-      const expected = await computeEventHash(prevHash, {
+      if (isFullScan) {
+        for (const parentHash of parents) {
+          if (!seenHashes.has(parentHash)) {
+            return {
+              valid: false,
+              checked: totalCount,
+              signedCount,
+              headHash,
+              brokenAtSeq: event.seq,
+              reason: `Event #${event.seq} references unknown Merkle DAG parent "${parentHash}".`,
+            };
+          }
+        }
+      }
+      if (!event.payloadDetached) {
+        const actualPayloadDigest = await computePayloadDigest(event.payload);
+        if (actualPayloadDigest !== event.payloadDigest) {
+          return {
+            valid: false,
+            checked: totalCount,
+            signedCount,
+            headHash,
+            brokenAtSeq: event.seq,
+            reason: `Event #${event.seq} payloadDigest mismatch (possible payload tampering).`,
+          };
+        }
+      }
+      const expected = await computeEventHash(parents, {
         id: event.id,
         cellId: event.cellId,
         intentId: event.intentId,
         appId: event.appId,
+        schemaVersion: event.schemaVersion ?? 1,
         effectiveDate: event.effectiveDate,
         createdAt: event.createdAt,
         actorId: event.actorId,
@@ -1820,7 +1878,8 @@ export class CellEngine {
         ...(event.signedPayload ? { signedPayload: event.signedPayload } : {}),
         ...(event.idempotencyKey ? { idempotencyKey: event.idempotencyKey } : {}),
         ...(event.causality ? { causality: event.causality } : {}),
-        payload: event.payload,
+        ...(event.encryption ? { encryption: event.encryption } : {}),
+        payloadDigest: event.payloadDigest,
       });
       if (expected !== event.hash) {
         return {
@@ -1832,6 +1891,7 @@ export class CellEngine {
           reason: `Event #${event.seq} SHA-256 digest mismatch (possible tampering).`,
         };
       }
+      seenHashes.add(event.hash);
 
       if (event.actorPubKey || event.actorSig) {
         if (!event.actorPubKey || !event.actorSig) {
@@ -1844,28 +1904,30 @@ export class CellEngine {
             reason: `Event #${event.seq} has incomplete cryptographic signature metadata.`,
           };
         }
-        const claimPayload = event.signedPayload ?? event.payload;
-        const sigOk = await verifyIntentClaim(
-          event.actorPubKey,
-          {
-            cellId: event.cellId,
-            intentId: event.intentId,
-            effectiveDate: event.effectiveDate,
-            actorId: event.actorId,
-            actorAlias: event.actorAlias,
-            payload: claimPayload,
-          },
-          event.actorSig,
-        );
-        if (!sigOk) {
-          return {
-            valid: false,
-            checked: totalCount,
-            signedCount,
-            headHash,
-            brokenAtSeq: event.seq,
-            reason: `Event #${event.seq} ECDSA P-256 signature verification failed.`,
-          };
+        if (!event.payloadDetached) {
+          const claimPayload = event.signedPayload ?? event.payload;
+          const sigOk = await verifyIntentClaim(
+            event.actorPubKey,
+            {
+              cellId: event.cellId,
+              intentId: event.intentId,
+              effectiveDate: event.effectiveDate,
+              actorId: event.actorId,
+              actorAlias: event.actorAlias,
+              payload: claimPayload,
+            },
+            event.actorSig,
+          );
+          if (!sigOk) {
+            return {
+              valid: false,
+              checked: totalCount,
+              signedCount,
+              headHash,
+              brokenAtSeq: event.seq,
+              reason: `Event #${event.seq} ECDSA P-256 signature verification failed.`,
+            };
+          }
         }
         signedCount += 1;
       }

@@ -1,10 +1,10 @@
 # Sovereign Cell Protocol
 
-An open, brand-free, 7-layer operational protocol built with plain TypeScript, append-only hash-chained logs, deterministic registers, composable apps, and portable web surfaces.
+An open, brand-free, 7-layer operational protocol built with a pure TypeScript micro-kernel, content-addressed **Merkle DAG Fact Logs** (`parents[]`, `schemaVersion`, `payloadDigest`, per-subject **crypto-shredding**, and sealed Merkle segments), deterministic registers, composable apps, and **first-class Experience Views** (websites and workspaces projected across any set of mounted Cells via `MountGraph` or Disposable Network `AppView` indexers).
 
 This repository is intentionally host-agnostic:
 - **Git is the source of truth** — no required dependency on any single Git host, CI vendor, or proprietary issue tracker. Any host (GitHub, Codeberg, GitLab, self-hosted Forgejo/Gitea, SSH bare repo, or offline `git bundle`) works identically as a mirror.
-- **Deployment is a swappable adapter** — run entirely locally on Node.js (`scripts/dev-local.mjs`) or deploy to edge Workers (`wrangler.jsonc` + `scripts/release.mjs`).
+- **Storage & deployment are swappable adapters** — SQLite is strictly a local adapter (Cloudflare Durable Objects, local Node.js `scripts/dev-local.mjs`, or browser WASM SQLite), paired with sealed content-addressed segments and multi-provider archives.
 
 ## Quick Start
 

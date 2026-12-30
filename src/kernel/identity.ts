@@ -78,11 +78,21 @@ export async function sha256Hex(input: string): Promise<string> {
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+export async function computePayloadDigest(
+  payload: Record<string, unknown> | null | undefined,
+): Promise<string> {
+  return sha256Hex(canonicalJson(payload ?? {}));
+}
+
 export async function computeEventHash(
-  prevHash: string,
+  parents: string | readonly string[],
   eventBody: Record<string, unknown>,
 ): Promise<string> {
-  const material = `${prevHash}\n${canonicalJson(eventBody)}`;
+  const parentList = Array.isArray(parents)
+    ? parents.map((p) => String(p).trim()).filter(Boolean)
+    : [String(parents).trim()].filter(Boolean);
+  const normalizedParents = parentList.length > 0 ? parentList : [GENESIS_HASH];
+  const material = `${canonicalJson(normalizedParents)}\n${canonicalJson(eventBody)}`;
   return sha256Hex(material);
 }
 
@@ -442,3 +452,91 @@ export async function unsealTextWithPrivateKey(
     return null;
   }
 }
+
+// ---------- Per-Subject Crypto-Shredding Envelopes (AES-256-GCM, shred:v1:) ----------
+
+const SHRED_TOKEN_PREFIX = "shred:v1:";
+const SHRED_KEY_ID_RE = /^[A-Za-z0-9._:-]{1,64}$/;
+
+export function isShreddedCiphertext(raw: unknown): boolean {
+  return typeof raw === "string" && raw.trim().startsWith(SHRED_TOKEN_PREFIX);
+}
+
+export function extractShredKeyId(raw: unknown): string | null {
+  if (!isShreddedCiphertext(raw)) return null;
+  const body = String(raw).trim().slice(SHRED_TOKEN_PREFIX.length);
+  const firstColon = body.indexOf(":");
+  if (firstColon <= 0) return null;
+  const keyId = body.slice(0, firstColon);
+  return SHRED_KEY_ID_RE.test(keyId) ? keyId : null;
+}
+
+export function generateSubjectShredKey(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return bytesToBase64Url(bytes);
+}
+
+export async function shredSealText(
+  plaintext: string,
+  keyId: string,
+  rawKeyB64Url: string,
+): Promise<string> {
+  const cleanKeyId = keyId.trim();
+  if (!SHRED_KEY_ID_RE.test(cleanKeyId)) {
+    throw new Error("Invalid shred keyId format.");
+  }
+  const keyBytes = base64UrlToBytes(rawKeyB64Url.trim());
+  if (keyBytes.byteLength !== 32) {
+    throw new Error("Subject shred key must be 32 bytes (256-bit AES-GCM).");
+  }
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const aad = new TextEncoder().encode(`${SHRED_TOKEN_PREFIX}${cleanKeyId}`);
+  const cryptoKey = await crypto.subtle.importKey(
+    "raw",
+    keyBytes.buffer as ArrayBuffer,
+    { name: "AES-GCM" },
+    false,
+    ["encrypt"],
+  );
+  const ctBuf = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv: iv.buffer as ArrayBuffer, additionalData: aad },
+    cryptoKey,
+    new TextEncoder().encode(plaintext),
+  );
+  return `${SHRED_TOKEN_PREFIX}${cleanKeyId}:${bytesToBase64Url(iv)}:${bytesToBase64Url(new Uint8Array(ctBuf))}`;
+}
+
+export async function shredUnsealText(
+  shredToken: string,
+  rawKeyB64Url: string | null | undefined,
+): Promise<string | null> {
+  try {
+    if (!rawKeyB64Url || !isShreddedCiphertext(shredToken)) return null;
+    const body = shredToken.trim().slice(SHRED_TOKEN_PREFIX.length);
+    const parts = body.split(":");
+    if (parts.length !== 3) return null;
+    const [keyId, ivB64, ctB64] = parts;
+    if (!SHRED_KEY_ID_RE.test(keyId)) return null;
+    const keyBytes = base64UrlToBytes(rawKeyB64Url.trim());
+    if (keyBytes.byteLength !== 32) return null;
+    const iv = base64UrlToBytes(ivB64);
+    const ct = base64UrlToBytes(ctB64);
+    const aad = new TextEncoder().encode(`${SHRED_TOKEN_PREFIX}${keyId}`);
+    const cryptoKey = await crypto.subtle.importKey(
+      "raw",
+      keyBytes.buffer as ArrayBuffer,
+      { name: "AES-GCM" },
+      false,
+      ["decrypt"],
+    );
+    const ptBuf = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: iv.buffer as ArrayBuffer, additionalData: aad },
+      cryptoKey,
+      ct.buffer as ArrayBuffer,
+    );
+    return new TextDecoder().decode(ptBuf);
+  } catch {
+    return null;
+  }
+}
+
