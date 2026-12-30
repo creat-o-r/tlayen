@@ -254,6 +254,7 @@ export function composeApps(apps: AppDef[]): CompiledCellSchema {
       label: entity.label,
       pluralLabel: entity.pluralLabel,
       description: entity.description,
+      consistency: entity.consistency,
       titleField: entity.titleField,
       traits: [...entity.traits],
       fields: entity.fields,
