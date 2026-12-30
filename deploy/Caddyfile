@@ -1,12 +1,22 @@
 # Drop-in Caddy v2 Reverse Proxy for Sovereign Cell (Node 22 / Bun 1.2 / Docker)
 # Supports automatic Let's Encrypt TLS, custom domains mapped via CUSTOM_DOMAINS_JSON,
-# native WebSocket upgrades, and zero-buffering SSE / MCP push streams.
+# native WebSocket upgrades, zero-buffering SSE / MCP push streams, and header hardening.
+# Set TRUST_PROXY=1 on the upstream Sovereign Cell process ONLY when behind this proxy.
 
 {$SOVEREIGN_DOMAINS:example.org} {
     encode zstd gzip
 
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        X-Frame-Options "SAMEORIGIN"
+    }
+
     reverse_proxy {$SOVEREIGN_UPSTREAM:127.0.0.1:8787} {
-        # Preserve original Host and TLS scheme for custom-domain SSR, canonical URLs, JSON-LD & WebAuthn rpId
+        # Strip untrusted client-supplied RFC 7239 Forwarded header so clients cannot spoof Host/Proto
+        header_up -Forwarded
+        # Preserve verified Host and TLS scheme for custom-domain SSR, canonical URLs, JSON-LD & WebAuthn rpId
         header_up Host {http.request.host}
         header_up X-Forwarded-Proto {http.request.scheme}
         header_up X-Forwarded-Host {http.request.host}

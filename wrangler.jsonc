@@ -31,7 +31,9 @@
     }
   ],
   "vars": {
-    "ROOT_CELL_ID": "tlayen"
+    "ROOT_CELL_ID": "tlayen",
+    "TRUST_PROXY": "0",
+    "MAIL_SANDBOX_RETURN_OTP": "0"
   },
   "assets": {
     "directory": "./public",

@@ -699,6 +699,9 @@ export function filterEventsThroughLens(
       return {
         ...ev,
         payload: redactObjectFields(ev.payload ?? {}, allow, deny),
+        ...(ev.signedPayload
+          ? { signedPayload: redactObjectFields(ev.signedPayload, allow, deny) }
+          : {}),
       };
     });
   }

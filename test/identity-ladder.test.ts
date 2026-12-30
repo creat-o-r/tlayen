@@ -282,10 +282,35 @@ describe("Milestone 3: 3-Tier Identity Ladder, Custom-Domain Proxy SSR, JSON-LD 
   });
 
   it("resolves reverse-proxy headers, custom-domain surface routes, Schema.org JSON-LD, and Stage 6 HTML Web Importer intents", async () => {
-    const proxied = resolvePublicOrigin(new URL("http://127.0.0.1:8788/about"), {
+    // Fail-closed default: without trustProxy: true, forwarded headers MUST be ignored!
+    const defaultUntrusted = resolvePublicOrigin(new URL("http://127.0.0.1:8788/about"), {
+      host: "127.0.0.1:8788",
+      forwarded: 'proto=https;host="evil.spoof"',
       "x-forwarded-proto": "https",
-      "x-forwarded-host": "orchard.example.org",
+      "x-forwarded-host": "evil.spoof",
     });
+    expect(defaultUntrusted).toEqual({ origin: "http://127.0.0.1:8788", hostname: "127.0.0.1" });
+
+    // Malformed host header (e.g. open-redirect "@" or "/") MUST be rejected even with trustProxy: true
+    const badHost = resolvePublicOrigin(
+      new URL("http://127.0.0.1:8788/about"),
+      {
+        host: "127.0.0.1:8788",
+        "x-forwarded-proto": "https",
+        "x-forwarded-host": "evil.com@good.org/path",
+      },
+      { trustProxy: true },
+    );
+    expect(badHost).toEqual({ origin: "https://127.0.0.1:8788", hostname: "127.0.0.1" });
+
+    const proxied = resolvePublicOrigin(
+      new URL("http://127.0.0.1:8788/about"),
+      {
+        "x-forwarded-proto": "https",
+        "x-forwarded-host": "orchard.example.org",
+      },
+      { trustProxy: true },
+    );
     expect(proxied).toEqual({ origin: "https://orchard.example.org", hostname: "orchard.example.org" });
 
     // TRUST_PROXY=false MUST ignore spoofed Forwarded / X-Forwarded-* headers
@@ -306,9 +331,13 @@ describe("Milestone 3: 3-Tier Identity Ladder, Custom-Domain Proxy SSR, JSON-LD 
       proto: "https",
       host: "custom.rfc.org",
     });
-    const rfcProxied = resolvePublicOrigin(new URL("http://127.0.0.1:8788/"), {
-      forwarded: 'for=203.0.113.5;proto=https;host="custom.rfc.org"',
-    });
+    const rfcProxied = resolvePublicOrigin(
+      new URL("http://127.0.0.1:8788/"),
+      {
+        forwarded: 'for=203.0.113.5;proto=https;host="custom.rfc.org"',
+      },
+      { trustProxy: true },
+    );
     expect(rfcProxied).toEqual({ origin: "https://custom.rfc.org", hostname: "custom.rfc.org" });
 
     // Pluggable async CompositeDomainResolver chains static JSON + async registry lookup
@@ -384,5 +413,145 @@ describe("Milestone 3: 3-Tier Identity Ladder, Custom-Domain Proxy SSR, JSON-LD 
       "site.createSection",
       "site.createSection",
     ]);
+  });
+
+  it("enforces Pass 1 P0 security guards: fail-closed sandbox OTP, no passkey overwrite, strict origin, $-replacer safety, and token/grant expiry", async () => {
+    const { evaluateAccess, hashAccessToken, verifySignedCapabilityGrant } = await import("../src/kernel/access");
+
+    // 1. allowSandboxOtp MUST fail closed by default AND when delivery === "mail"
+    const meta = new MemoryMetaStore();
+    const defaultOtp = await handleCellAuthOperation({
+      cellId: "sec-cell",
+      body: { op: "otp.request", email: "user@example.org" },
+      store: meta,
+      rpId: "sec.example",
+      origin: "https://sec.example",
+      canWrite: false,
+    });
+    expect(defaultOtp.status).toBe(200);
+    expect(defaultOtp.body.sandboxCode).toBeUndefined();
+
+    const mailOtp = await handleCellAuthOperation({
+      cellId: "sec-cell",
+      body: { op: "otp.request", email: "user@example.org" },
+      store: meta,
+      rpId: "sec.example",
+      origin: "https://sec.example",
+      canWrite: false,
+      allowSandboxOtp: true,
+      queueOtpEmail: async () => true,
+    });
+    expect(mailOtp.status).toBe(200);
+    expect(mailOtp.body.delivery).toBe("mail");
+    expect(mailOtp.body.sandboxCode).toBeUndefined();
+
+    // 2. passkey.register MUST reject duplicate credentialId overwrite (409) & passkey.verify MUST ignore spoofed body.origin
+    const pk1 = await generatePasskeyRawPair();
+    const pk2 = await generatePasskeyRawPair();
+    const reg1 = await handleCellAuthOperation({
+      cellId: "sec-cell",
+      body: { op: "passkey.register", credentialId: "cred_dup", pubKeyB64Url: pk1.pubKeyB64Url, handle: "@owner" },
+      store: meta,
+      rpId: "sec.example",
+      origin: "https://sec.example",
+      canWrite: true,
+      canAdmin: true,
+    });
+    expect(reg1.status).toBe(201);
+    const regDup = await handleCellAuthOperation({
+      cellId: "sec-cell",
+      body: { op: "passkey.register", credentialId: "cred_dup", pubKeyB64Url: pk2.pubKeyB64Url, handle: "@owner" },
+      store: meta,
+      rpId: "sec.example",
+      origin: "https://sec.example",
+      canWrite: true,
+      canAdmin: true,
+    });
+    expect(regDup.status).toBe(409);
+
+    const ch = await handleCellAuthOperation({
+      cellId: "sec-cell",
+      body: { op: "passkey.challenge" },
+      store: meta,
+      rpId: "sec.example",
+      origin: "https://sec.example",
+      canWrite: false,
+    });
+    const evilAssertion = await createWebAuthnAssertion({
+      privateKey: pk1.privateKey,
+      rpId: "sec.example",
+      origin: "https://evil.attacker",
+      challenge: String(ch.body.challenge),
+      signCount: 1,
+    });
+    const spoofedOriginRes = await handleCellAuthOperation({
+      cellId: "sec-cell",
+      body: {
+        op: "passkey.verify",
+        challengeId: String(ch.body.challengeId),
+        credentialId: "cred_dup",
+        origin: "https://evil.attacker", // attacker tries to override expectedOrigin
+        clientDataJSON: evilAssertion.clientDataJSONB64Url,
+        authenticatorData: evilAssertion.authenticatorDataB64Url,
+        signature: evilAssertion.signatureB64Url,
+      },
+      store: meta,
+      rpId: "sec.example",
+      origin: "https://sec.example",
+      canWrite: false,
+    });
+    expect(spoofedOriginRes.status).toBe(401);
+
+    // 3. injectSiteHtmlMeta MUST NOT expand $', $`, or $& patterns in title or #sc-initial-state
+    const dollarHtml = injectSiteHtmlMeta(
+      '<!doctype html><html><head><title>OLD</title></head><body><div id="view-root" class="view-root"><div class="empty-state"><p>Opening space…</p></div></div></body></html>',
+      {
+        title: "Price $100 $' $` $&",
+        initialStateJson: JSON.stringify({ note: "literal $' $` $&" }),
+      },
+    );
+    expect(dollarHtml).toContain("<title>Price $100 $&#39; $` $&amp;</title>");
+    expect(dollarHtml).toContain('"note":"literal $\' $` $\\u0026"');
+    expect(dollarHtml.split("</body>").length).toBe(2);
+
+    // 4. Expired StoredAccessToken and malformed grant exp ("never") MUST fail closed
+    const secret = "sc_expired_test_token";
+    const expiredCheck = await evaluateAccess({
+      accessMode: "token-required",
+      requiredScope: "read",
+      rawToken: secret,
+      tokens: [
+        {
+          id: "tok_exp",
+          label: "@expired",
+          tokenHash: await hashAccessToken(secret),
+          scopes: ["read", "write"],
+          createdAt: "2026-01-01T00:00:00.000Z",
+          createdBy: "@steward",
+          revokedAt: null,
+          expiresAt: "2026-01-02T00:00:00.000Z",
+        },
+      ],
+      nowIso: "2026-06-01T00:00:00.000Z",
+    });
+    expect(expiredCheck.ok).toBe(false);
+    expect(expiredCheck.code).toBe("token_expired");
+
+    const keys = await generateHandleSigningKeyPair();
+    const { mintSignedCapabilityGrant } = await import("../src/kernel/access");
+    const malformedExpGrant = await mintSignedCapabilityGrant(keys.privateKey, {
+      cellId: "sec-cell",
+      issPubKey: keys.pubKeyToken,
+      issAlias: "@steward",
+      sub: "@guest",
+      scopes: ["read"],
+      exp: "never",
+    });
+    const verifiedMalformed = await verifySignedCapabilityGrant(malformedExpGrant, {
+      cellId: "sec-cell",
+      trustedIssuerPubKeys: [keys.pubKeyToken],
+      nowIso: "2026-06-01T00:00:00.000Z",
+    });
+    expect(verifiedMalformed.ok).toBe(false);
   });
 });

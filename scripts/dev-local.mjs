@@ -13,11 +13,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { WebSocketServer } from "ws";
-import { NodeSqliteFactLogStore } from "./node-sqlite-store.mjs";
+import { NodeSqliteFactLogStore, deleteSqliteDatabaseFiles } from "./node-sqlite-store.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
-const PUBLIC_DIR = path.join(ROOT, "public");
+const PUBLIC_DIR = fs.realpathSync(path.join(ROOT, "public"));
 
 const MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -89,41 +89,91 @@ function nodeHeadersToWebHeaders(rawHeaders) {
   return headers;
 }
 
+function shouldEvictEntry(entry, rule) {
+  if (rule.all) return true;
+  if (rule.requireAuthenticated && !entry.auth?.authenticated) return true;
+  if (rule.revokedTokenId && entry.auth?.tokenId === rule.revokedTokenId) return true;
+  if (
+    rule.revokedGrantJti &&
+    (entry.auth?.grantJti === rule.revokedGrantJti ||
+      entry.auth?.grantChainJtis?.includes(rule.revokedGrantJti))
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export async function createLocalDevServer({
   port = Number(process.env.PORT || 8787),
-  host = "127.0.0.1",
+  host = process.env.HOST || "127.0.0.1",
   dataDir = process.env.TLAYEN_DATA_DIR || path.join(ROOT, ".tlayen-data"),
   customDomainsJson = process.env.CUSTOM_DOMAINS_JSON || "",
-  trustProxy = process.env.TRUST_PROXY !== "0",
+  trustProxy = process.env.TRUST_PROXY === "1",
+  allowSandboxOtp = process.env.MAIL_SANDBOX_RETURN_OTP === "1",
   archiveSinks = [],
 } = {}) {
   const { createStandaloneHost, normalizeCellId } = await loadSharedHostBundle();
   fs.mkdirSync(dataDir, { recursive: true });
 
   const socketsByCell = new Map();
-  const broadcastWs = (cellId, msg, excludeSessionId) => {
+  const broadcastWs = (cellId, buildPayload, excludeSessionId) => {
     const sockets = socketsByCell.get(cellId);
-    if (!sockets) return;
-    const raw = JSON.stringify(msg);
+    if (!sockets || sockets.size === 0) return;
     for (const entry of sockets) {
       if (excludeSessionId && entry.sessionId === excludeSessionId) continue;
-      if (entry.ws.readyState === 1) entry.ws.send(raw);
+      if (entry.ws.readyState !== 1) continue;
+      Promise.resolve(buildPayload(entry.auth))
+        .then((msg) => {
+          if (msg && entry.ws.readyState === 1) {
+            entry.ws.send(JSON.stringify(msg));
+          }
+        })
+        .catch(() => {
+          // ignore closed socket
+        });
     }
+  };
+
+  const evictWs = (cellId, rule) => {
+    const sockets = socketsByCell.get(cellId);
+    if (!sockets) return;
+    for (const entry of [...sockets]) {
+      if (!shouldEvictEntry(entry, rule)) continue;
+      try {
+        entry.ws.close(rule.code ?? 4001, rule.reason ?? "Session invalidated");
+      } catch {
+        // ignore
+      }
+      sockets.delete(entry);
+    }
+    if (sockets.size === 0) socketsByCell.delete(cellId);
   };
 
   const standalone = createStandaloneHost({
     createStore: (cellId) => new NodeSqliteFactLogStore(path.join(dataDir, `${cellId}.sqlite`)),
+    deleteStore: (cellId) => deleteSqliteDatabaseFiles(path.join(dataDir, `${cellId}.sqlite`)),
     readBaseHtml: async () => fs.readFileSync(path.join(PUBLIC_DIR, "index.html"), "utf8"),
     readStaticAsset: async (pathname) => {
       const relPath = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
       const candidate = path.resolve(PUBLIC_DIR, relPath);
-      if (candidate.startsWith(PUBLIC_DIR) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-        const ext = path.extname(candidate).toLowerCase();
-        return new Response(fs.readFileSync(candidate), {
+      if (!fs.existsSync(candidate)) return null;
+      let realCandidate;
+      try {
+        realCandidate = fs.realpathSync(candidate);
+      } catch {
+        return null;
+      }
+      if (
+        (realCandidate === PUBLIC_DIR || realCandidate.startsWith(PUBLIC_DIR + path.sep)) &&
+        fs.statSync(realCandidate).isFile()
+      ) {
+        const ext = path.extname(realCandidate).toLowerCase();
+        return new Response(fs.readFileSync(realCandidate), {
           status: 200,
           headers: {
             "Content-Type": MIME_TYPES[ext] || "application/octet-stream",
             "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
           },
         });
       }
@@ -133,8 +183,9 @@ export async function createLocalDevServer({
     trustProxy,
     rootCellId: process.env.ROOT_CELL_ID ?? null,
     archiveSinks,
-    allowSandboxOtp: process.env.MAIL_SANDBOX_RETURN_OTP !== "0",
+    allowSandboxOtp,
     onBroadcast: broadcastWs,
+    onEvictSockets: evictWs,
   });
 
   const server = http.createServer(async (req, res) => {
@@ -167,57 +218,73 @@ export async function createLocalDevServer({
   });
 
   const wss = new WebSocketServer({ noServer: true });
-  server.on("upgrade", (req, socket, head) => {
-    const url = new URL(req.url || "/", `http://${req.headers.host || `${host}:${port}`}`);
-    const match = /^\/ws\/cells\/([^/]+)$/.exec(url.pathname);
-    if (!match) {
-      socket.destroy();
-      return;
-    }
-    const cid = normalizeCellId(decodeURIComponent(match[1]));
-    if (!cid) {
-      socket.destroy();
-      return;
-    }
-    wss.handleUpgrade(req, socket, head, async (ws) => {
+  server.on("upgrade", async (req, socket, head) => {
+    try {
+      const url = new URL(req.url || "/", `http://${req.headers.host || `${host}:${port}`}`);
+      const match = /^\/ws\/cells\/([^/]+)$/.exec(url.pathname);
+      if (!match) {
+        socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      const cid = normalizeCellId(decodeURIComponent(match[1]));
+      if (!cid) {
+        socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      // Enforce authorization BEFORE completing the 101 WebSocket handshake!
       const cell = standalone.getCell(cid);
       const auth = await standalone.authorizeCell(cell, "read", nodeHeadersToWebHeaders(req.headers), url);
       if (!auth.ok) {
-        ws.close(4001, auth.error || "Unauthorized");
+        const status = auth.status ?? 401;
+        socket.write(`HTTP/1.1 ${status} Unauthorized\r\nConnection: close\r\n\r\n`);
+        socket.destroy();
         return;
       }
-      const sessionId = crypto.randomUUID();
-      let set = socketsByCell.get(cell.id);
-      if (!set) {
-        set = new Set();
-        socketsByCell.set(cell.id, set);
-      }
-      const sockEntry = { sessionId, ws };
-      set.add(sockEntry);
-      cell.presence.set(sessionId, {
-        sessionId,
-        alias: auth.principalAlias || url.searchParams.get("alias") || "@guest",
-        color: url.searchParams.get("color") || "#0ea5e9",
-        activeView: url.searchParams.get("view") || "overview",
-        connectedAt: new Date().toISOString(),
-      });
-
-      const st = await standalone.buildState(cell, auth);
-      ws.send(JSON.stringify({ type: "cell:sync", ...st }));
-
-      ws.on("message", (raw) => {
-        try {
-          const parsed = JSON.parse(String(raw));
-          if (parsed?.type === "ping") ws.send(JSON.stringify({ type: "pong" }));
-        } catch {
-          // ignore
+      wss.handleUpgrade(req, socket, head, async (ws) => {
+        const sessionId = crypto.randomUUID();
+        let set = socketsByCell.get(cell.id);
+        if (!set) {
+          set = new Set();
+          socketsByCell.set(cell.id, set);
         }
+        const sockEntry = { sessionId, ws, auth };
+        set.add(sockEntry);
+        cell.presence.set(sessionId, {
+          sessionId,
+          alias: auth.principalAlias || url.searchParams.get("alias") || "@guest",
+          color: url.searchParams.get("color") || "#0ea5e9",
+          activeView: url.searchParams.get("view") || "overview",
+          connectedAt: new Date().toISOString(),
+        });
+
+        const st = await standalone.buildState(cell, auth);
+        ws.send(JSON.stringify({ type: "cell:sync", sessionId, ...st }));
+
+        ws.on("message", (raw) => {
+          const text = String(raw);
+          if (text === "ping") {
+            ws.send("pong");
+            return;
+          }
+          try {
+            const parsed = JSON.parse(text);
+            if (parsed?.type === "ping") ws.send(JSON.stringify({ type: "pong" }));
+          } catch {
+            // ignore
+          }
+        });
+        ws.on("close", () => {
+          set.delete(sockEntry);
+          if (set.size === 0) socketsByCell.delete(cell.id);
+          const loaded = standalone.getLoadedCell(cell.id);
+          loaded?.presence.delete(sessionId);
+        });
       });
-      ws.on("close", () => {
-        set.delete(sockEntry);
-        cell.presence.delete(sessionId);
-      });
-    });
+    } catch {
+      socket.destroy();
+    }
   });
 
   await new Promise((resolve) => server.listen(port, host, resolve));
@@ -247,6 +314,6 @@ export async function createLocalDevServer({
 const isDirect = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isDirect) {
   createLocalDevServer().then(({ port }) => {
-    console.log(`Node Sovereign Cell host listening at http://127.0.0.1:${port}`);
+    console.log(`Node Sovereign Cell host listening at http://${process.env.HOST || "127.0.0.1"}:${port}`);
   });
 }

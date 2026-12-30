@@ -22,6 +22,8 @@ import {
 export interface AuthMetaStore {
   getMeta(key: string): string | null;
   setMeta(key: string, value: string): void;
+  deleteMeta?(key: string): void;
+  listMetaByPrefix?(prefix: string): Array<{ key: string; value: string }>;
 }
 
 interface TrustedHomeRecord {
@@ -40,6 +42,45 @@ interface OtpAllowRecord {
 const PASSKEYS_META_KEY = "auth_passkeys_json";
 const TRUSTED_HOMES_META_KEY = "auth_trusted_homes_json";
 const OTP_ALLOWLIST_META_KEY = "auth_otp_allowlist_json";
+const DEFAULT_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+
+function removeMetaKey(store: AuthMetaStore, key: string): void {
+  if (typeof store.deleteMeta === "function") {
+    store.deleteMeta(key);
+  } else {
+    store.setMeta(key, "");
+  }
+}
+
+function sweepExpiredChallenges(store: AuthMetaStore, prefix: string, maxKeep = 64): void {
+  if (typeof store.listMetaByPrefix !== "function") return;
+  const rows = store.listMetaByPrefix(prefix);
+  const now = Date.now();
+  const active: Array<{ key: string; expMs: number }> = [];
+  for (const row of rows) {
+    if (!row.value) {
+      removeMetaKey(store, row.key);
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(row.value) as { expiresAt?: string };
+      const expMs = parsed.expiresAt ? Date.parse(parsed.expiresAt) : 0;
+      if (!Number.isFinite(expMs) || expMs <= now) {
+        removeMetaKey(store, row.key);
+      } else {
+        active.push({ key: row.key, expMs });
+      }
+    } catch {
+      removeMetaKey(store, row.key);
+    }
+  }
+  if (active.length > maxKeep) {
+    active.sort((a, b) => a.expMs - b.expMs);
+    for (let i = 0; i < active.length - maxKeep; i += 1) {
+      removeMetaKey(store, active[i].key);
+    }
+  }
+}
 
 function readJsonArray<T>(store: AuthMetaStore, key: string): T[] {
   const raw = store.getMeta(key);
@@ -118,12 +159,14 @@ export async function handleCellAuthOperation(input: {
   rpId: string;
   origin: string;
   canWrite: boolean;
+  canAdmin?: boolean;
   accessMode?: CellAccessMode;
   allowSandboxOtp?: boolean;
   issueSessionToken?: (spec: {
     label: string;
     handle: string;
     scopes: Array<"read" | "write" | "admin">;
+    expiresAt: string;
   }) => Promise<AuthSessionMintResult>;
   queueOtpEmail?: (spec: {
     toAddress: string;
@@ -133,8 +176,10 @@ export async function handleCellAuthOperation(input: {
 }): Promise<{ status: number; body: Record<string, unknown> }> {
   const op = String(input.body.op ?? "").trim();
   const accessMode: CellAccessMode = input.accessMode ?? "open";
+  const defaultSessionExpiresAt = () => new Date(Date.now() + DEFAULT_SESSION_TTL_MS).toISOString();
 
   if (op === "passkey.challenge") {
+    sweepExpiredChallenges(input.store, "auth_challenge:");
     const requestedRpId = resolveAllowedRpId(input.rpId, input.body.rpId);
     const rec = generateWebAuthnChallenge(requestedRpId, 300);
     input.store.setMeta(`auth_challenge:${rec.challengeId}`, JSON.stringify(rec));
@@ -151,8 +196,13 @@ export async function handleCellAuthOperation(input: {
   }
 
   if (op === "passkey.register") {
-    if (!input.canWrite) {
-      return { status: 403, body: { ok: false, error: "Write authorization required to register a passkey." } };
+    const allowedToRegister =
+      accessMode === "open" ? input.canWrite : (input.canAdmin ?? input.canWrite);
+    if (!allowedToRegister) {
+      return {
+        status: 403,
+        body: { ok: false, error: "Admin/write authorization required to register a passkey." },
+      };
     }
     const credentialId = String(input.body.credentialId ?? "").trim();
     const pubKeyB64Url = String(input.body.pubKeyB64Url ?? "").trim();
@@ -164,6 +214,12 @@ export async function handleCellAuthOperation(input: {
     }
     const passkeys = readPasskeys(input.store);
     const existingIdx = passkeys.findIndex((p) => p.credentialId === credentialId);
+    if (existingIdx >= 0) {
+      return {
+        status: 409,
+        body: { ok: false, error: "Passkey credentialId is already registered; overwrites are forbidden." },
+      };
+    }
     const nextRec: StoredPasskeyRecord = {
       credentialId,
       pubKeyB64Url,
@@ -171,10 +227,9 @@ export async function handleCellAuthOperation(input: {
       handle,
       ...(label ? { label } : {}),
       signCount: Math.max(0, Number(input.body.signCount ?? 0)),
-      createdAt: existingIdx >= 0 ? passkeys[existingIdx].createdAt : new Date().toISOString(),
+      createdAt: new Date().toISOString(),
     };
-    if (existingIdx >= 0) passkeys[existingIdx] = nextRec;
-    else passkeys.push(nextRec);
+    passkeys.push(nextRec);
     writePasskeys(input.store, passkeys);
     return {
       status: 201,
@@ -208,10 +263,11 @@ export async function handleCellAuthOperation(input: {
     try {
       challengeRec = JSON.parse(rawChallenge) as WebAuthnChallengeRecord;
     } catch {
+      removeMetaKey(input.store, `auth_challenge:${challengeId}`);
       return { status: 400, body: { ok: false, error: "Corrupted WebAuthn challenge state." } };
     }
-    // Single-use anti-replay consumption
-    input.store.setMeta(`auth_challenge:${challengeId}`, "");
+    // Single-use anti-replay consumption (delete row completely)
+    removeMetaKey(input.store, `auth_challenge:${challengeId}`);
     if (Date.parse(challengeRec.expiresAt) < Date.now()) {
       return { status: 400, body: { ok: false, error: "WebAuthn challenge has expired." } };
     }
@@ -221,12 +277,12 @@ export async function handleCellAuthOperation(input: {
       return { status: 404, body: { ok: false, error: "Passkey credential not registered in this Cell." } };
     }
     const cred = passkeys[credIdx];
-    const expectedOrigin = String(input.body.origin ?? input.origin).trim() || input.origin;
+    // Strictly bind origin to server-derived request origin (NEVER trust client body.origin)
     const verified = await verifyWebAuthnAssertion({
       pubKeyB64Url: cred.pubKeyB64Url,
       keyFormat: cred.keyFormat,
       rpId: challengeRec.rpId,
-      expectedOrigin,
+      expectedOrigin: input.origin,
       expectedChallenge: challengeRec.challenge,
       clientDataJSONB64Url,
       authenticatorDataB64Url,
@@ -247,6 +303,7 @@ export async function handleCellAuthOperation(input: {
           label: `Passkey ${cred.handle}${cred.label ? ` (${cred.label})` : ""}`,
           handle: cred.handle,
           scopes: ["read", "write"],
+          expiresAt: defaultSessionExpiresAt(),
         })
       : null;
     return {
@@ -265,8 +322,9 @@ export async function handleCellAuthOperation(input: {
   }
 
   if (op === "home.trust") {
-    if (!input.canWrite) {
-      return { status: 403, body: { ok: false, error: "Write authorization required to trust a Home Identity Cell." } };
+    const allowedToTrust = accessMode === "open" ? input.canWrite : (input.canAdmin ?? input.canWrite);
+    if (!allowedToTrust) {
+      return { status: 403, body: { ok: false, error: "Admin/write authorization required to trust a Home Identity Cell." } };
     }
     const pubKeyToken = String(input.body.pubKeyToken ?? "").trim();
     if (!pubKeyToken) {
@@ -308,6 +366,7 @@ export async function handleCellAuthOperation(input: {
           label: `Home Cell ${res.payload.handle} (@${res.payload.homeCellId})`,
           handle: res.payload.handle,
           scopes,
+          expiresAt: defaultSessionExpiresAt(),
         });
       }
     }
@@ -326,8 +385,9 @@ export async function handleCellAuthOperation(input: {
   }
 
   if (op === "otp.allow") {
-    if (!input.canWrite) {
-      return { status: 403, body: { ok: false, error: "Write authorization required to allowlist an email hash." } };
+    const allowedToAllow = accessMode === "open" ? input.canWrite : (input.canAdmin ?? input.canWrite);
+    if (!allowedToAllow) {
+      return { status: 403, body: { ok: false, error: "Admin/write authorization required to allowlist an email hash." } };
     }
     const rawEmail = String(input.body.email ?? "").trim();
     let emailHash = String(input.body.emailHash ?? "").trim().toLowerCase();
@@ -355,6 +415,7 @@ export async function handleCellAuthOperation(input: {
   }
 
   if (op === "otp.request") {
+    sweepExpiredChallenges(input.store, "auth_otp:");
     const email = String(input.body.email ?? "").trim();
     try {
       const { record, code } = await createEmailOtpChallenge({
@@ -376,6 +437,8 @@ export async function handleCellAuthOperation(input: {
           delivery = "sandbox";
         }
       }
+      // Fail-closed: NEVER return sandboxCode unless explicitly opted in AND not delivered via real mail
+      const exposeSandboxCode = input.allowSandboxOtp === true && delivery !== "mail";
       return {
         status: 200,
         body: {
@@ -384,7 +447,7 @@ export async function handleCellAuthOperation(input: {
           emailHash: record.emailHash,
           expiresAt: record.expiresAt,
           delivery,
-          ...(input.allowSandboxOtp !== false ? { sandboxCode: code } : {}),
+          ...(exposeSandboxCode ? { sandboxCode: code } : {}),
         },
       };
     } catch (err) {
@@ -407,6 +470,7 @@ export async function handleCellAuthOperation(input: {
     try {
       rec = JSON.parse(raw) as EphemeralEmailOtpRecord;
     } catch {
+      removeMetaKey(input.store, `auth_otp:${challengeId}`);
       return { status: 400, body: { ok: false, error: "Corrupted OTP challenge." } };
     }
     const res = await verifyEmailOtpChallenge({
@@ -417,11 +481,15 @@ export async function handleCellAuthOperation(input: {
     });
     if (!res.ok) {
       rec.attempts += 1;
-      input.store.setMeta(`auth_otp:${challengeId}`, JSON.stringify(rec));
+      if (rec.attempts >= 5) {
+        removeMetaKey(input.store, `auth_otp:${challengeId}`);
+      } else {
+        input.store.setMeta(`auth_otp:${challengeId}`, JSON.stringify(rec));
+      }
       return { status: 401, body: { ok: false, error: res.reason || "Invalid verification code." } };
     }
     // Wipe ephemeral challenge immediately on verification
-    input.store.setMeta(`auth_otp:${challengeId}`, "");
+    removeMetaKey(input.store, `auth_otp:${challengeId}`);
     const allowlist = readOtpAllowlist(input.store);
     const matchedAllow = allowlist.find((e) => e.emailHash === res.emailHash);
     const isAllowlisted = Boolean(matchedAllow);
@@ -437,6 +505,7 @@ export async function handleCellAuthOperation(input: {
           label: `Email OTP (${String(res.emailHash || "").slice(0, 8)})`,
           handle: matchedAllow?.handle || `@otp-${String(res.emailHash || "peer").slice(0, 8)}`,
           scopes,
+          expiresAt: defaultSessionExpiresAt(),
         });
       }
     }

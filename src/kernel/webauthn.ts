@@ -9,6 +9,7 @@
  * Zero Cloudflare, Node, SQL, DOM, or third-party crypto dependencies.
  */
 
+import { constantTimeEqual } from "./access";
 import {
   base64UrlToBytes,
   bytesToBase64Url,
@@ -224,7 +225,7 @@ export async function verifyWebAuthnAssertion(input: {
     if (clientData.type !== "webauthn.get") {
       return { ok: false, reason: "Invalid WebAuthn clientData.type.", signCount: 0, userVerified: false, backupState: false };
     }
-    if (clientData.challenge !== input.expectedChallenge) {
+    if (!constantTimeEqual(String(clientData.challenge ?? ""), input.expectedChallenge)) {
       return { ok: false, reason: "WebAuthn challenge mismatch.", signCount: 0, userVerified: false, backupState: false };
     }
     const cleanOrigin = input.expectedOrigin.replace(/\/+$/, "");
@@ -235,7 +236,7 @@ export async function verifyWebAuthnAssertion(input: {
     const authDataBytes = base64UrlToBytes(input.authenticatorDataB64Url);
     const parsedAuth = parseAuthenticatorData(authDataBytes);
     const expectedRpHash = await sha256Hex(input.rpId.trim().toLowerCase());
-    if (parsedAuth.rpIdHashHex !== expectedRpHash) {
+    if (!constantTimeEqual(parsedAuth.rpIdHashHex, expectedRpHash)) {
       return { ok: false, reason: "WebAuthn rpIdHash mismatch.", signCount: parsedAuth.signCount, userVerified: parsedAuth.userVerified, backupState: parsedAuth.backupState };
     }
     if (!parsedAuth.userPresent) {
@@ -246,7 +247,7 @@ export async function verifyWebAuthnAssertion(input: {
     }
 
     const prevCount = Math.max(0, Number(input.previousSignCount ?? 0));
-    if (prevCount > 0 && parsedAuth.signCount > 0 && parsedAuth.signCount <= prevCount) {
+    if (prevCount > 0 && parsedAuth.signCount <= prevCount) {
       return {
         ok: false,
         reason: `WebAuthn signCount rollback detected (got ${parsedAuth.signCount}, previous ${prevCount}).`,
@@ -509,12 +510,12 @@ export async function verifyEmailOtpChallenge(input: {
   } catch {
     return { ok: false, reason: "Invalid email address." };
   }
-  if (emailHash !== input.record.emailHash) {
+  if (!constantTimeEqual(emailHash, input.record.emailHash)) {
     return { ok: false, reason: "Email does not match verification challenge." };
   }
   const cleanCode = String(input.code ?? "").trim();
   const candidateHash = await sha256Hex(`${input.record.salt}:${emailHash}:${cleanCode}`);
-  if (candidateHash !== input.record.codeHash) {
+  if (!constantTimeEqual(candidateHash, input.record.codeHash)) {
     return { ok: false, reason: "Invalid verification code." };
   }
   return { ok: true, emailHash };

@@ -1,13 +1,15 @@
 /**
- * Layer 6 Unified Standalone Host & Web-Standards HTTP Router (`src/runtime/standalone-host.ts`)
+ * Layer 6 Universal Standalone Sovereign Cell Host Runtime
  *
- * ONE single Web-Standards (`Request` -> `Response`) Sovereign Cell host used by:
- *   - Standalone Node 22 (`scripts/dev-local.mjs` + `node:sqlite` + `ws`)
- *   - Standalone Bun 1.2 (`scripts/dev-bun.ts` + `bun:sqlite` + native `Bun.serve`)
- *   - Future Deno / Docker / ServiceWorker hosts
+ * Pure Web-Standards (`Request` -> `Response`) Sovereign Cell server engine shared by:
+ *   - Node 22 (`scripts/dev-local.mjs`, thin `node:http` + `ws` + `node:sqlite` adapter)
+ *   - Bun 1.2 (`scripts/dev-bun.ts`, thin `Bun.serve` + native WS + `bun:sqlite` adapter)
+ *   - Future Deno / Docker / Fly / Desktop / Edge containers
  *
- * Zero Node, Bun, or Cloudflare runtime imports — plugs into any `FactLogStore`,
- * `ArchiveSink[]`, and `DomainResolver`.
+ * Zero Node, Bun, or Cloudflare imports. Provides full REST parity with the Cloudflare
+ * Worker + Durable Object runtime, unified custom-domain/reverse-proxy/ViewKernel SSR
+ * via `handleSurfaceRequest`, per-socket `ScopeLens` WS broadcast filtering, WS eviction
+ * hooks, and strict security defaults (fail-closed `trustProxy` & `allowSandboxOtp`).
  */
 
 import {
@@ -75,17 +77,18 @@ const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
   "Access-Control-Allow-Headers":
-    "Content-Type, Authorization, X-Cell-Token, Idempotency-Key, X-Expected-Seq, If-Match, MCP-Session-Id, Range, X-Blob-Mime, X-Blob-Meta",
+    "Content-Type, Authorization, X-Cell-Token, X-Device-Did, X-Device-Platform, Idempotency-Key, X-Expected-Seq, If-Match, MCP-Session-Id, Range, X-Blob-Mime, X-Blob-Meta",
   "Access-Control-Max-Age": "86400",
 };
 
-function jsonResponse(data: unknown, status = 200): Response {
+function jsonResponse(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
       ...CORS_HEADERS,
+      ...(extraHeaders ?? {}),
     },
   });
 }
@@ -93,6 +96,8 @@ function jsonResponse(data: unknown, status = 200): Response {
 export interface StandaloneCellStore extends FactLogStore {
   getMeta(key: string): string | null;
   setMeta(key: string, value: string): void;
+  deleteMeta?(key: string): void;
+  listMetaByPrefix?(prefix: string): Array<{ key: string; value: string }>;
   getEventsPaginated?(opts?: {
     afterSeq?: number;
     beforeSeq?: number;
@@ -106,8 +111,22 @@ export interface StandaloneCellStore extends FactLogStore {
   close?(): void;
 }
 
+export interface SocketEvictionRule {
+  all?: boolean;
+  requireAuthenticated?: boolean;
+  revokedTokenId?: string;
+  revokedGrantJti?: string;
+  code?: number;
+  reason?: string;
+}
+
+export type SocketPayloadBuilder = (
+  peerAuth?: AccessCheckResult,
+) => Promise<Record<string, unknown> | null> | Record<string, unknown> | null;
+
 export interface StandaloneHostOptions {
   createStore: (cellId: string) => StandaloneCellStore;
+  deleteStore?: (cellId: string) => void;
   readBaseHtml: () => Promise<string | null>;
   readStaticAsset?: (pathname: string) => Promise<Response | null>;
   domainResolver?: DomainResolver;
@@ -116,10 +135,16 @@ export interface StandaloneHostOptions {
   rootCellId?: string | null;
   archiveSinks?: readonly ArchiveSink[];
   allowSandboxOtp?: boolean;
-  onBroadcast?: (cellId: string, message: Record<string, unknown>, excludeSessionId?: string) => void;
+  queueOtpEmail?: (spec: { toAddress: string; subject: string; body: string }) => Promise<boolean>;
+  onBroadcast?: (
+    cellId: string,
+    buildPayload: SocketPayloadBuilder,
+    excludeSessionId?: string,
+  ) => void;
+  onEvictSockets?: (cellId: string, rule: SocketEvictionRule) => void;
 }
 
-interface LiveCellRecord {
+export interface LiveCellRecord {
   id: string;
   store: StandaloneCellStore;
   accessMode: CellAccessMode;
@@ -135,12 +160,18 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
   const domainResolver =
     opts.domainResolver ?? createJsonDomainResolver(opts.customDomainsJson ?? null);
   const archiveSinks = opts.archiveSinks ? [...opts.archiveSinks] : [];
+  const trustProxy = opts.trustProxy === true;
 
   function persistCellSecurity(cell: LiveCellRecord): void {
     cell.store.setMeta("access_mode", cell.accessMode);
     cell.store.setMeta("tokens_json", JSON.stringify(cell.tokens));
     cell.store.setMeta("revoked_grants_json", JSON.stringify(cell.revokedGrants));
     cell.store.setMeta("envelopes_json", JSON.stringify(cell.envelopes));
+  }
+
+  function getLoadedCell(rawCellId: string): LiveCellRecord | undefined {
+    const id = normalizeCellId(rawCellId);
+    return id ? cells.get(id) : undefined;
   }
 
   function getCell(rawCellId: string): LiveCellRecord {
@@ -184,14 +215,25 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
     return prev.then(fn).finally(() => release());
   }
 
-  function broadcast(cellId: string, msg: Record<string, unknown>, excludeSessionId?: string): void {
-    opts.onBroadcast?.(cellId, msg, excludeSessionId);
+  function broadcastPerSocket(
+    cellId: string,
+    buildPayload: SocketPayloadBuilder,
+    excludeSessionId?: string,
+  ): void {
+    opts.onBroadcast?.(cellId, buildPayload, excludeSessionId);
+  }
+
+  function broadcastCellSync(cell: LiveCellRecord): void {
+    broadcastPerSocket(cell.id, async (peerAuth) => {
+      const st = await buildState(cell, peerAuth);
+      return { type: "cell:sync", ...st };
+    });
   }
 
   function getTrustedIssuerPubKeys(cell: LiveCellRecord): string[] {
     const engine = createCellEngine(cell.id, cell.store);
-    const posture = engine.collectSigningKeyPosture();
-    return [...new Set([...posture.trusted, ...posture.grantIssuers])];
+    // Trust ONLY workspace grantIssuers (NEVER external customer/supplier/partner contacts!)
+    return [...new Set(engine.collectSigningKeyPosture().grantIssuers)];
   }
 
   async function authorizeCell(
@@ -234,32 +276,33 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
     let projection = rawProjection;
     let events = rawEvents;
     const activeLens: ScopeLensSpec | undefined = auth?.lens;
-    if (
-      activeLens &&
-      (hasDataRestrictionOnLens(activeLens) ||
-        (auth?.allowedIntents && auth.allowedIntents.length > 0))
-    ) {
+    const hasRestrictedLens = Boolean(activeLens && hasDataRestrictionOnLens(activeLens));
+    const hasIntentRestriction = Boolean(auth?.allowedIntents && auth.allowedIntents.length > 0);
+    if (hasRestrictedLens || hasIntentRestriction) {
       const projected = projectCellThroughLens({
         schema: rawSchema,
         projection: rawProjection,
-        lens: activeLens,
+        lens: activeLens ?? {},
         scopes: auth?.scopes,
         allowedIntents: auth?.allowedIntents,
       });
       schema = projected.schema;
       projection = projected.projection;
-      events = filterEventsThroughLens(rawEvents, {
-        fullSchema: rawSchema,
-        lensedSchema: schema,
-        lensedProjection: projection,
-        lens: activeLens,
-      });
+      if (hasRestrictedLens && activeLens) {
+        events = filterEventsThroughLens(rawEvents, {
+          fullSchema: rawSchema,
+          lensedSchema: schema,
+          lensedProjection: projection,
+          lens: activeLens,
+        });
+      }
     }
 
     const installedApps = engine.getInstalledApps();
     const isAdmin =
-      cell.accessMode === "open" ||
-      Boolean(auth?.authenticated && auth.scopes?.includes("admin"));
+      !hasRestrictedLens &&
+      (cell.accessMode === "open" ||
+        Boolean(auth?.authenticated && auth.scopes?.includes("admin")));
 
     return {
       cellId: cell.id,
@@ -274,7 +317,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       missingAppIds: engine.getMissingAppIds(),
       accessMode: cell.accessMode,
       tokens: isAdmin ? cell.tokens.map(toPublicAccessToken) : [],
-      envelopes: cell.envelopes,
+      envelopes: hasRestrictedLens ? [] : cell.envelopes,
       presence: Array.from(cell.presence.values()),
       liveDrafts: {},
       ...(activeLens ? { activeLens } : {}),
@@ -283,7 +326,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
 
   async function mintSessionToken(
     cell: LiveCellRecord,
-    spec: { label: string; handle: string; scopes: AccessScope[] },
+    spec: { label: string; handle: string; scopes: AccessScope[]; expiresAt: string },
   ) {
     const rawSecret = generateRawAccessToken();
     const tokenHash = await hashAccessToken(rawSecret);
@@ -295,6 +338,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       createdAt: new Date().toISOString(),
       createdBy: spec.handle,
       revokedAt: null,
+      expiresAt: spec.expiresAt,
     };
     cell.tokens.push(rec);
     persistCellSecurity(cell);
@@ -313,13 +357,20 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
     const pathname = url.pathname;
 
     if (pathname === "/api/health" && request.method === "GET") {
-      return jsonResponse({ ok: true, runtime: "standalone-sovereign-cell" });
+      return jsonResponse({
+        ok: true,
+        runtime: "standalone-sovereign-cell",
+        schemaVersion: "sovereign-cell-ir/v1",
+        catalogApps: APP_REGISTRY.listCatalog().length,
+        timestamp: new Date().toISOString(),
+      });
     }
     if (pathname === "/api/catalog" && request.method === "GET") {
-      return jsonResponse({ apps: APP_REGISTRY.listCatalog(), packs: APP_PACKS });
-    }
-    if (pathname === "/api/cells" && request.method === "GET") {
-      return jsonResponse({ cells: Array.from(cells.keys()) });
+      return jsonResponse({
+        version: "sovereign-cell-ir/v1",
+        apps: APP_REGISTRY.listCatalog(),
+        packs: APP_PACKS,
+      });
     }
 
     const deleteMatch = /^\/api\/cells\/([^/]+)$/.exec(pathname);
@@ -332,16 +383,66 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       const cell = getCell(cellId);
       const auth = await authorizeCell(cell, "admin", request.headers, url);
       if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
-      if (archiveSinks.length > 0 && cell.store.getAllEvents().length > 0) {
-        await sealAndReplicateSegments({
-          cellId: cell.id,
-          events: cell.store.getAllEvents(),
-          sinks: archiveSinks,
-        }).catch(() => {});
+      if (!auth.authenticated) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "Deleting a workspace requires an authenticated admin token.",
+          },
+          403,
+        );
       }
-      cell.store.close?.();
-      cells.delete(cellId);
-      return jsonResponse({ ok: true, deleted: cellId });
+      return runSerializedWrite(cell, async () => {
+        let finalArchiveReceipt: Record<string, unknown> | null = null;
+        if (archiveSinks.length > 0 && cell.store.getAllEvents().length > 0) {
+          const sealed = await sealAndReplicateSegments({
+            cellId: cell.id,
+            events: cell.store.getAllEvents(),
+            sinks: archiveSinks,
+          });
+          finalArchiveReceipt = {
+            sealedSegments: sealed.newlySealedSegments.length,
+            totalSegments: sealed.index?.segments.length ?? 0,
+          };
+        }
+        broadcastPerSocket(cell.id, () => ({ type: "cell:deleted", cellId: cell.id }));
+        opts.onEvictSockets?.(cell.id, { all: true, code: 1000, reason: "Workspace deleted" });
+        cell.store.close?.();
+        cells.delete(cellId);
+        opts.deleteStore?.(cellId);
+        return jsonResponse({ ok: true, deleted: cellId, finalArchiveReceipt });
+      });
+    }
+
+    // Canonical Pack install: POST /api/cells/:cellId/packs/:packId
+    const packParamMatch = /^\/api\/cells\/([^/]+)\/packs\/([^/]+)$/.exec(pathname);
+    if (packParamMatch && request.method === "POST") {
+      const cellId = normalizeCellId(decodeURIComponent(packParamMatch[1]));
+      const packId = decodeURIComponent(packParamMatch[2]);
+      if (!cellId) return jsonResponse({ error: "Invalid cellId." }, 400);
+      const cell = getCell(cellId);
+      const auth = await authorizeCell(cell, "admin", request.headers, url);
+      if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+      const pack = getAppPack(packId);
+      if (!pack) return jsonResponse({ ok: false, error: `Unknown pack "${packId}".` }, 404);
+      const body = (await request.json().catch(() => ({}))) as {
+        includeSampleData?: boolean;
+        actor?: { id?: string; alias?: string; role?: "owner" | "member" | "guest" };
+      };
+      const includeSampleData =
+        typeof body.includeSampleData === "boolean" ? body.includeSampleData : cellId === "demo";
+      const actor = {
+        id: body.actor?.id || "u-owner",
+        alias: auth.principalAlias || body.actor?.alias || "@owner",
+        role: "owner" as const,
+      };
+      return runSerializedWrite(cell, async () => {
+        const engine = createCellEngine(cell.id, cell.store);
+        const result = await installAppPack(engine, pack.id, actor, includeSampleData);
+        const st = await buildState(cell, auth);
+        broadcastCellSync(cell);
+        return jsonResponse({ ...result, state: st });
+      });
     }
 
     const tokenDelMatch = /^\/api\/cells\/([^/]+)\/tokens\/([^/]+)$/.exec(pathname);
@@ -353,14 +454,65 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       const auth = await authorizeCell(cell, "admin", request.headers, url);
       if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
       return runSerializedWrite(cell, async () => {
-        const before = cell.tokens.length;
-        cell.tokens = cell.tokens.filter((t) => t.id !== tokenId);
+        const target = cell.tokens.find((t) => t.id === tokenId && t.revokedAt === null);
+        if (!target) {
+          return jsonResponse({ ok: false, error: "Active token not found." }, 404);
+        }
+        if (cell.accessMode !== "open" && target.scopes.includes("admin")) {
+          const otherActiveAdmins = cell.tokens.filter(
+            (t) => t.id !== tokenId && t.revokedAt === null && t.scopes.includes("admin"),
+          );
+          if (otherActiveAdmins.length === 0) {
+            return jsonResponse(
+              {
+                ok: false,
+                error: "Cannot revoke the last active admin token while access mode is locked.",
+              },
+              400,
+            );
+          }
+        }
+        target.revokedAt = new Date().toISOString();
         persistCellSecurity(cell);
+        opts.onEvictSockets?.(cell.id, {
+          revokedTokenId: tokenId,
+          code: 4001,
+          reason: "Token revoked",
+        });
+        broadcastCellSync(cell);
         return jsonResponse({
           ok: true,
-          revoked: before !== cell.tokens.length,
+          revoked: true,
+          accessMode: cell.accessMode,
           tokens: cell.tokens.map(toPublicAccessToken),
         });
+      });
+    }
+
+    // Inbound envelope alias matching Cloudflare Worker: POST /api/cells/:cellId/envelopes/inbox
+    const envInboxMatch = /^\/api\/cells\/([^/]+)\/envelopes\/inbox$/.exec(pathname);
+    if (envInboxMatch && request.method === "POST") {
+      const cellId = normalizeCellId(decodeURIComponent(envInboxMatch[1]));
+      if (!cellId) return jsonResponse({ error: "Invalid cellId." }, 400);
+      const cell = getCell(cellId);
+      const body = (await request.json().catch(() => ({}))) as Partial<StoredEnvelope>;
+      if (body.toCell && normalizeCellId(body.toCell) !== cell.id) {
+        return jsonResponse({ ok: false, error: `Envelope toCell does not match "@${cell.id}".` }, 400);
+      }
+      const check = await verifyEnvelopeIntegrity(body as StoredEnvelope);
+      if (!check.valid) return jsonResponse({ ok: false, error: check.reason ?? "Invalid envelope." }, 400);
+      return runSerializedWrite(cell, async () => {
+        const stored: StoredEnvelope = {
+          ...(body as StoredEnvelope),
+          id: body.id || `env_${crypto.randomUUID().slice(0, 12)}`,
+          toCell: cell.id,
+          direction: "inbound",
+          status: "pending",
+        };
+        cell.envelopes.push(stored);
+        persistCellSecurity(cell);
+        broadcastCellSync(cell);
+        return jsonResponse({ ok: true, envelope: stored }, 201);
       });
     }
 
@@ -372,16 +524,20 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       const cell = getCell(cellId);
       const auth = await authorizeCell(cell, "write", request.headers, url);
       if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
-      const body = (await request.json().catch(() => ({}))) as { status?: string };
+      const body = (await request.json().catch(() => ({}))) as { action?: string; status?: string };
       return runSerializedWrite(cell, async () => {
         const envItem = cell.envelopes.find((e) => e.id === envId);
         if (!envItem) return jsonResponse({ ok: false, error: "Envelope not found." }, 404);
-        envItem.status = body.status === "rejected" ? "rejected" : "accepted";
+        const isReject = body.action === "reject" || body.status === "rejected";
+        envItem.status = isReject ? "rejected" : "accepted";
+        envItem.resolvedAt = new Date().toISOString();
         persistCellSecurity(cell);
+        broadcastCellSync(cell);
         return jsonResponse({ ok: true, envelope: envItem });
       });
     }
 
+    // Legacy & canonical grant revocation: POST /api/cells/:cellId/grants/revoke
     const grantRevokeMatch = /^\/api\/cells\/([^/]+)\/grants\/revoke$/.exec(pathname);
     if (grantRevokeMatch && request.method === "POST") {
       const cellId = normalizeCellId(decodeURIComponent(grantRevokeMatch[1]));
@@ -393,20 +549,27 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       const jti = String(body.jti ?? "").trim();
       if (!jti) return jsonResponse({ ok: false, error: "jti is required." }, 400);
       return runSerializedWrite(cell, async () => {
-        cell.revokedGrants.push({
-          jti,
-          revokedAt: new Date().toISOString(),
-          revokedBy: auth.principalAlias ?? "@admin",
-          reason: body.reason,
+        if (!cell.revokedGrants.some((g) => g.jti === jti)) {
+          cell.revokedGrants.push({
+            jti,
+            revokedAt: new Date().toISOString(),
+            revokedBy: auth.principalAlias ?? "@admin",
+            reason: body.reason,
+          });
+          persistCellSecurity(cell);
+        }
+        opts.onEvictSockets?.(cell.id, {
+          revokedGrantJti: jti,
+          code: 4001,
+          reason: "Grant revoked",
         });
-        persistCellSecurity(cell);
-        return jsonResponse({ ok: true, jti });
+        return jsonResponse({ ok: true, jti, revokedGrants: cell.revokedGrants });
       });
     }
 
     // Cell REST API: /api/cells/:cellId/:action
     const cellMatch =
-      /^\/api\/cells\/([^/]+)\/(state|intents|dry-run|events|export|import|archive|auth|tokens|access|envelopes|mcp|replay|seed|demo-suite|family-suite|pack)$/.exec(
+      /^\/api\/cells\/([^/]+)\/(state|intents|dry-run|events|export|import|archive|auth|tokens|access|grants|envelopes|mcp|replay|seed|demo-suite|family-suite|pack)$/.exec(
         pathname,
       );
     if (cellMatch) {
@@ -431,8 +594,9 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       if (action === "auth" && request.method === "POST") {
         const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
         const writeAuth = await authorizeCell(cell, "write", request.headers, url);
+        const canAdmin = Boolean(writeAuth.ok && writeAuth.scopes.includes("admin"));
         const { origin: reqOrigin, hostname: reqHost } = resolvePublicOrigin(url, request.headers, {
-          trustProxy: opts.trustProxy,
+          trustProxy,
         });
         const result = await runSerializedWrite(cell, () =>
           handleCellAuthOperation({
@@ -442,26 +606,12 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
             rpId: reqHost || url.hostname,
             origin: reqOrigin,
             canWrite: Boolean(writeAuth.ok),
+            canAdmin,
             accessMode: cell.accessMode,
-            allowSandboxOtp: opts.allowSandboxOtp !== false,
+            // Fail-closed: sandbox OTP must be explicitly opted in (never write OTPs to immutable Fact Log!)
+            allowSandboxOtp: opts.allowSandboxOtp === true,
             issueSessionToken: (spec) => mintSessionToken(cell, spec),
-            queueOtpEmail: async ({ toAddress, subject, body: mailBody }) => {
-              const curEngine = createCellEngine(cell.id, cell.store);
-              if (!curEngine.schema.intents["mail.queueMessage"]) return false;
-              await curEngine.dispatchIntent({
-                intentId: "mail.queueMessage",
-                payload: {
-                  targetEntityId: "core.contact",
-                  targetRecordId: "auth-otp",
-                  roomKey: "system:auth-otp",
-                  toAddress,
-                  subject,
-                  body: mailBody,
-                },
-                actor: { id: "system:auth", alias: "@auth", role: "owner" },
-              });
-              return true;
-            },
+            ...(opts.queueOtpEmail ? { queueOtpEmail: opts.queueOtpEmail } : {}),
           }),
         );
         return jsonResponse(result.body, result.status);
@@ -487,22 +637,56 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
         const body = (await request.json().catch(() => ({}))) as { op?: string };
         if (body.op === "scrub") {
           const report = await scrubAndHealArchive({ cellId: cell.id, sinks: archiveSinks });
-          return jsonResponse({ ok: true, report });
+          return jsonResponse({ ok: true, op: "scrub", report });
         }
         const sealed = await sealAndReplicateSegments({
           cellId: cell.id,
           events: cell.store.getAllEvents(),
           sinks: archiveSinks,
         });
-        return jsonResponse({ ok: true, sealed });
+        return jsonResponse({ ok: true, op: "seal", sealed });
+      }
+
+      if (action === "grants" && request.method === "GET") {
+        const auth = await authorizeCell(cell, "read", request.headers, url);
+        if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+        return jsonResponse({ ok: true, revokedGrants: cell.revokedGrants });
+      }
+
+      if (action === "grants" && request.method === "POST") {
+        const auth = await authorizeCell(cell, "admin", request.headers, url);
+        if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+        const body = (await request.json().catch(() => ({}))) as { jti?: string; reason?: string };
+        const jti = String(body.jti ?? "").trim();
+        if (!jti) return jsonResponse({ ok: false, error: "jti is required." }, 400);
+        return runSerializedWrite(cell, async () => {
+          if (!cell.revokedGrants.some((g) => g.jti === jti)) {
+            cell.revokedGrants.push({
+              jti,
+              revokedAt: new Date().toISOString(),
+              revokedBy: auth.principalAlias ?? "@admin",
+              reason: body.reason,
+            });
+            persistCellSecurity(cell);
+          }
+          opts.onEvictSockets?.(cell.id, {
+            revokedGrantJti: jti,
+            code: 4001,
+            reason: "Grant revoked",
+          });
+          return jsonResponse({ ok: true, jti, revokedGrants: cell.revokedGrants });
+        });
       }
 
       if (action === "tokens" && request.method === "GET") {
         const auth = await authorizeCell(cell, "read", request.headers, url);
         if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+        const isAdmin =
+          cell.accessMode === "open" ||
+          Boolean(auth.authenticated && auth.scopes?.includes("admin"));
         return jsonResponse({
           accessMode: cell.accessMode,
-          tokens: cell.tokens.map(toPublicAccessToken),
+          tokens: isAdmin ? cell.tokens.map(toPublicAccessToken) : [],
         });
       }
 
@@ -529,6 +713,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
           };
           cell.tokens.push(rec);
           persistCellSecurity(cell);
+          broadcastCellSync(cell);
           return jsonResponse(
             {
               ok: true,
@@ -565,6 +750,14 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
         return runSerializedWrite(cell, async () => {
           cell.accessMode = nextMode;
           persistCellSecurity(cell);
+          if (nextMode === "token-required") {
+            opts.onEvictSockets?.(cell.id, {
+              requireAuthenticated: true,
+              code: 4001,
+              reason: "Workspace locked",
+            });
+          }
+          broadcastCellSync(cell);
           return jsonResponse({
             ok: true,
             accessMode: cell.accessMode,
@@ -619,7 +812,15 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       if (action === "export" && request.method === "GET") {
         const auth = await authorizeCell(cell, "read", request.headers, url);
         if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
-        return jsonResponse(await engine.exportBundle());
+        if (auth.lens && hasDataRestrictionOnLens(auth.lens)) {
+          return jsonResponse(
+            { ok: false, error: "Lens-restricted credentials cannot export the raw Fact Log." },
+            403,
+          );
+        }
+        return jsonResponse(await engine.exportBundle(), 200, {
+          "Content-Disposition": `attachment; filename="sovereign-cell-${cell.id}.json"`,
+        });
       }
 
       if (action === "import" && request.method === "POST") {
@@ -630,8 +831,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
         return runSerializedWrite(cell, async () => {
           const res = await engine.importBundle(bundle);
           if (!res.ok) return jsonResponse(res, 400);
-          const st = await buildState(cell, auth);
-          broadcast(cell.id, { type: "cell:sync", ...st });
+          broadcastCellSync(cell);
           return jsonResponse(res, 200);
         });
       }
@@ -641,10 +841,18 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
         const intentId = String(body.intentId ?? "");
         const auth = await authorizeCell(cell, "read", request.headers, url, intentId);
         if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
-        const actor = (body.actor as { id: string; alias: string; role: "owner" | "member" | "guest" }) ?? {
-          id: "u:preview",
-          alias: "@preview",
-          role: "member",
+        const callerIsAdmin =
+          cell.accessMode === "open" || Boolean(auth.authenticated && auth.scopes?.includes("admin"));
+        const rawActor = (body.actor as Record<string, unknown>) ?? {};
+        const actor = {
+          id: typeof rawActor.id === "string" && rawActor.id.trim() ? rawActor.id.trim() : "u:preview",
+          alias:
+            auth.authenticated && auth.principalAlias
+              ? auth.principalAlias
+              : typeof rawActor.alias === "string" && rawActor.alias.trim()
+                ? rawActor.alias.trim()
+                : "@preview",
+          role: (callerIsAdmin ? "owner" : "member") as "owner" | "member",
         };
         const result = await engine.simulateIntents({
           intents: [
@@ -654,10 +862,30 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
               effectiveDate: body.effectiveDate ? String(body.effectiveDate) : undefined,
               actor,
               lens: auth.lens,
+              lockedWorkspaceNonAdmin: cell.accessMode !== "open" && !callerIsAdmin,
             },
           ],
         });
-        return jsonResponse(result);
+        const status = result.ok ? 200 : result.conflict ? 409 : 400;
+        if (auth.lens && hasDataRestrictionOnLens(auth.lens) && result.projection) {
+          const lensed = projectCellThroughLens({
+            schema: engine.schema,
+            projection: result.projection,
+            lens: auth.lens,
+            scopes: auth.scopes,
+            allowedIntents: auth.allowedIntents,
+          });
+          const visibleEntities = new Set(Object.keys(lensed.schema.entities));
+          return jsonResponse(
+            {
+              ...result,
+              projection: lensed.projection,
+              entityDiffs: (result.entityDiffs ?? []).filter((d) => visibleEntities.has(d.entityId)),
+            },
+            status,
+          );
+        }
+        return jsonResponse(result, status);
       }
 
       if (action === "intents" && request.method === "POST") {
@@ -679,18 +907,28 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
             const idempotencyKey =
               request.headers.get("Idempotency-Key") ??
               (typeof body.idempotencyKey === "string" ? body.idempotencyKey : undefined);
-            const expectedSeqHeader = request.headers.get("X-Expected-Seq");
+            const expectedSeqHeader = request.headers.get("X-Expected-Seq")?.trim();
+            const parsedHeaderSeq =
+              expectedSeqHeader && /^\d+$/.test(expectedSeqHeader)
+                ? Number(expectedSeqHeader)
+                : undefined;
             const expectedSeq =
-              typeof body.expectedSeq === "number"
+              typeof body.expectedSeq === "number" && Number.isInteger(body.expectedSeq)
                 ? body.expectedSeq
-                : expectedSeqHeader !== null && expectedSeqHeader !== ""
-                  ? Number(expectedSeqHeader)
-                  : undefined;
+                : parsedHeaderSeq;
+            const ifMatchHeader = request.headers.get("If-Match")?.trim().replace(/^"|"$/g, "");
             const expectedHeadHash =
-              request.headers.get("If-Match") ??
-              (typeof body.expectedHeadHash === "string" ? body.expectedHeadHash : undefined);
-            const callerIsAdmin =
-              cell.accessMode === "open" || Boolean(auth.authenticated && auth.scopes?.includes("admin"));
+              ifMatchHeader ||
+              (typeof body.expectedHeadHash === "string" ? body.expectedHeadHash.trim() : undefined);
+            const isAuthenticatedAdmin = Boolean(auth.authenticated && auth.scopes?.includes("admin"));
+            const callerIsAdmin = cell.accessMode === "open" || isAuthenticatedAdmin;
+            const safeActorAlias =
+              auth.authenticated && auth.principalAlias
+                ? auth.principalAlias
+                : typeof rawActor.alias === "string" && rawActor.alias.trim()
+                  ? rawActor.alias.trim()
+                  : "@guest";
+            const safeActorRole: "owner" | "member" = callerIsAdmin ? "owner" : "member";
 
             const res = await engine.dispatchIntent({
               intentId,
@@ -698,8 +936,8 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
               effectiveDate: body.effectiveDate ? String(body.effectiveDate) : undefined,
               actor: {
                 id: String(rawActor.id ?? `peer:${crypto.randomUUID().slice(0, 8)}`),
-                alias: String(rawActor.alias ?? auth.principalAlias ?? "@guest"),
-                role: (rawActor.role as "owner" | "member" | "guest") ?? "member",
+                alias: safeActorAlias,
+                role: safeActorRole,
                 ...(actorPubKey ? { pubKey: actorPubKey } : {}),
               },
               actorPubKey,
@@ -710,31 +948,79 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
               causality: body.causality as EventCausality | undefined,
               lens: auth.lens,
               maxAgentHops: auth.lens?.maxHops,
-              lockedWorkspaceNonAdmin: cell.accessMode !== "open" && !callerIsAdmin,
+              lockedWorkspaceNonAdmin: cell.accessMode !== "open" && !isAuthenticatedAdmin,
               allowExplicitEventId: false,
             });
             const chain = await engine.verifyChain({ fromCheckpoint: true });
             const installedApps = engine.getInstalledApps();
+            const fullSchema = engine.schema;
+
             if (!res.deduplicated) {
-              broadcast(cell.id, {
-                type: "cell:update",
-                event: res.event,
-                deltaEvents: res.events,
-                projection: res.projection,
-                schema: engine.schema,
-                chain,
-                installedAppIds: installedApps.map((a) => a.appId),
-                installedApps,
-                accessMode: cell.accessMode,
+              broadcastPerSocket(cell.id, (peerAuth) => {
+                const peerLens = peerAuth?.lens;
+                const peerRestricted = Boolean(peerLens && hasDataRestrictionOnLens(peerLens));
+                if (peerRestricted && peerLens) {
+                  const projected = projectCellThroughLens({
+                    schema: fullSchema,
+                    projection: res.projection,
+                    lens: peerLens,
+                    scopes: peerAuth?.scopes,
+                    allowedIntents: peerAuth?.allowedIntents,
+                  });
+                  const filteredDeltas = filterEventsThroughLens(res.events, {
+                    fullSchema,
+                    lensedSchema: projected.schema,
+                    lensedProjection: projected.projection,
+                    lens: peerLens,
+                  });
+                  return {
+                    type: "cell:update",
+                    ...(filteredDeltas.length > 0
+                      ? { event: filteredDeltas[filteredDeltas.length - 1] }
+                      : {}),
+                    deltaEvents: filteredDeltas,
+                    projection: projected.projection,
+                    schema: projected.schema,
+                    chain,
+                    installedAppIds: installedApps.map((a) => a.appId),
+                    installedApps,
+                    accessMode: cell.accessMode,
+                  };
+                }
+                return {
+                  type: "cell:update",
+                  event: res.event,
+                  deltaEvents: res.events,
+                  projection: res.projection,
+                  schema: fullSchema,
+                  chain,
+                  installedAppIds: installedApps.map((a) => a.appId),
+                  installedApps,
+                  accessMode: cell.accessMode,
+                };
               });
+            }
+
+            let respSchema = fullSchema;
+            let respProjection = res.projection;
+            if (auth.lens && hasDataRestrictionOnLens(auth.lens)) {
+              const projected = projectCellThroughLens({
+                schema: fullSchema,
+                projection: res.projection,
+                lens: auth.lens,
+                scopes: auth.scopes,
+                allowedIntents: auth.allowedIntents,
+              });
+              respSchema = projected.schema;
+              respProjection = projected.projection;
             }
             return jsonResponse(
               {
                 ok: true,
                 ...(res.deduplicated ? { deduplicated: true } : {}),
                 event: res.event,
-                schema: engine.schema,
-                projection: res.projection,
+                schema: respSchema,
+                projection: respProjection,
                 chain,
                 installedAppIds: installedApps.map((a) => a.appId),
                 installedApps,
@@ -757,30 +1043,46 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       if (action === "envelopes" && request.method === "GET") {
         const auth = await authorizeCell(cell, "read", request.headers, url);
         if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
-        return jsonResponse({ ok: true, envelopes: cell.envelopes });
+        const hidden = Boolean(auth.lens && hasDataRestrictionOnLens(auth.lens));
+        return jsonResponse({ ok: true, envelopes: hidden ? [] : cell.envelopes });
       }
 
       if (action === "envelopes" && request.method === "POST") {
         const body = (await request.json().catch(() => ({}))) as Partial<StoredEnvelope>;
+        if (body.toCell && normalizeCellId(body.toCell) !== cell.id) {
+          return jsonResponse({ ok: false, error: `Envelope toCell does not match "@${cell.id}".` }, 400);
+        }
         const check = await verifyEnvelopeIntegrity(body as StoredEnvelope);
         if (!check.valid) return jsonResponse({ ok: false, error: check.reason ?? "Invalid envelope." }, 400);
         return runSerializedWrite(cell, async () => {
           const stored: StoredEnvelope = {
             ...(body as StoredEnvelope),
             id: body.id || `env_${crypto.randomUUID().slice(0, 12)}`,
+            toCell: cell.id,
             status: "pending",
           };
           cell.envelopes.push(stored);
           persistCellSecurity(cell);
+          broadcastCellSync(cell);
           return jsonResponse({ ok: true, envelope: stored }, 201);
         });
       }
 
       if (action === "replay" && request.method === "POST") {
-        const auth = await authorizeCell(cell, "read", request.headers, url);
+        const auth = await authorizeCell(cell, "write", request.headers, url);
         if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
-        const proj = engine.computeProjection();
-        return jsonResponse({ ok: true, projection: proj });
+        return runSerializedWrite(cell, async () => {
+          cell.store.clearCheckpoint?.();
+          const proj = engine.computeProjection();
+          const chain = await engine.verifyChain({ fromCheckpoint: false });
+          broadcastCellSync(cell);
+          return jsonResponse({
+            ok: true,
+            projection: proj,
+            chain,
+            replayedCount: cell.store.getEventCount(),
+          });
+        });
       }
 
       if (action === "mcp" && request.method === "POST") {
@@ -812,6 +1114,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
                     allowExplicitEventId: false,
                   }),
                 );
+                broadcastCellSync(cell);
                 return { ok: true, ...res };
               } catch (err) {
                 return {
@@ -822,7 +1125,10 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
             },
           },
         );
-        return jsonResponse(mcpRes ?? { jsonrpc: "2.0", result: null });
+        if (mcpRes === null) {
+          return new Response(null, { status: 202, headers: CORS_HEADERS });
+        }
+        return jsonResponse(mcpRes);
       }
 
       if (
@@ -836,26 +1142,28 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
           includeSampleData?: boolean;
           actor?: { id?: string; alias?: string; role?: "owner" | "member" | "guest" };
         };
+        const includeSampleData =
+          typeof body.includeSampleData === "boolean" ? body.includeSampleData : cellId === "demo";
         const actor = {
           id: body.actor?.id || "u-owner",
-          alias: body.actor?.alias || "@owner",
-          role: body.actor?.role || ("owner" as const),
+          alias: auth.principalAlias || body.actor?.alias || "@owner",
+          role: "owner" as const,
         };
         return runSerializedWrite(cell, async () => {
           let result: Record<string, unknown>;
           if (action === "pack") {
             const pack = getAppPack(body.packId ?? "");
             if (!pack) return jsonResponse({ error: `Unknown pack "${body.packId}"` }, 404);
-            result = await installAppPack(engine, pack.id, actor, body.includeSampleData !== false);
+            result = await installAppPack(engine, pack.id, actor, includeSampleData);
           } else if (action === "demo-suite") {
-            result = await installDemoSuite(engine, actor, body.includeSampleData !== false);
+            result = await installDemoSuite(engine, actor, includeSampleData);
           } else if (action === "family-suite") {
-            result = await installFamilySuite(engine, actor, body.includeSampleData !== false);
+            result = await installFamilySuite(engine, actor, includeSampleData);
           } else {
             result = { seeded: await seedInstalledApps(engine, actor) };
           }
           const st = await buildState(cell, auth);
-          broadcast(cell.id, { type: "cell:sync", ...st });
+          broadcastCellSync(cell);
           return jsonResponse({ ...result, state: st });
         });
       }
@@ -876,7 +1184,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       method: request.method,
       url,
       headers: request.headers,
-      trustProxy: opts.trustProxy,
+      trustProxy,
       domainResolver,
       rootCellId: opts.rootCellId ?? null,
       adapters: registeredAdapters,
@@ -909,6 +1217,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
 
   return {
     getCell,
+    getLoadedCell,
     authorizeCell,
     buildState,
     handleRequest,

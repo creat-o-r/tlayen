@@ -9,13 +9,18 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import type { AccessCheckResult } from "../src/kernel/access";
 import { normalizeCellId } from "../src/runtime/routing";
-import { createStandaloneHost } from "../src/runtime/standalone-host";
-import { BunSqliteFactLogStore } from "./bun-sqlite-store";
+import {
+  createStandaloneHost,
+  type SocketEvictionRule,
+  type SocketPayloadBuilder,
+} from "../src/runtime/standalone-host";
+import { BunSqliteFactLogStore, deleteSqliteDatabaseFiles } from "./bun-sqlite-store";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
-const PUBLIC_DIR = path.join(ROOT, "public");
+const PUBLIC_DIR = fs.realpathSync(path.join(ROOT, "public"));
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -37,6 +42,21 @@ interface BunWsData {
   alias: string;
   color: string;
   activeView: string;
+  auth: AccessCheckResult;
+}
+
+function shouldEvictSocket(data: BunWsData, rule: SocketEvictionRule): boolean {
+  if (rule.all) return true;
+  if (rule.requireAuthenticated && !data.auth?.authenticated) return true;
+  if (rule.revokedTokenId && data.auth?.tokenId === rule.revokedTokenId) return true;
+  if (
+    rule.revokedGrantJti &&
+    (data.auth?.grantJti === rule.revokedGrantJti ||
+      data.auth?.grantChainJtis?.includes(rule.revokedGrantJti))
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export function createBunHostServer(opts?: {
@@ -45,6 +65,7 @@ export function createBunHostServer(opts?: {
   dataDir?: string;
   customDomainsJson?: string;
   trustProxy?: boolean;
+  allowSandboxOtp?: boolean;
 }) {
   const port = opts?.port ?? Number(process.env.PORT || 8788);
   const hostname = opts?.host ?? process.env.HOST ?? "127.0.0.1";
@@ -52,43 +73,82 @@ export function createBunHostServer(opts?: {
   fs.mkdirSync(dataDir, { recursive: true });
 
   const socketsByCell = new Map<string, Set<Bun.ServerWebSocket<BunWsData>>>();
-  const broadcastWs = (cellId: string, msg: Record<string, unknown>, excludeSessionId?: string) => {
+  const broadcastWs = (
+    cellId: string,
+    buildPayload: SocketPayloadBuilder,
+    excludeSessionId?: string,
+  ) => {
     const sockets = socketsByCell.get(cellId);
-    if (!sockets) return;
-    const raw = JSON.stringify(msg);
+    if (!sockets || sockets.size === 0) return;
     for (const ws of sockets) {
       if (excludeSessionId && ws.data.sessionId === excludeSessionId) continue;
-      try {
-        ws.send(raw);
-      } catch {
-        // ignore closed socket
-      }
+      Promise.resolve(buildPayload(ws.data.auth))
+        .then((msg) => {
+          if (msg) {
+            try {
+              ws.send(JSON.stringify(msg));
+            } catch {
+              // ignore closed socket
+            }
+          }
+        })
+        .catch(() => {
+          // ignore closed socket
+        });
     }
+  };
+
+  const evictWs = (cellId: string, rule: SocketEvictionRule) => {
+    const sockets = socketsByCell.get(cellId);
+    if (!sockets) return;
+    for (const ws of [...sockets]) {
+      if (!shouldEvictSocket(ws.data, rule)) continue;
+      try {
+        ws.close(rule.code ?? 4001, rule.reason ?? "Session invalidated");
+      } catch {
+        // ignore
+      }
+      sockets.delete(ws);
+    }
+    if (sockets.size === 0) socketsByCell.delete(cellId);
   };
 
   const host = createStandaloneHost({
     createStore: (cellId) => new BunSqliteFactLogStore(path.join(dataDir, `${cellId}.sqlite`)),
+    deleteStore: (cellId) => deleteSqliteDatabaseFiles(path.join(dataDir, `${cellId}.sqlite`)),
     readBaseHtml: async () => fs.readFileSync(path.join(PUBLIC_DIR, "index.html"), "utf8"),
     readStaticAsset: async (pathname) => {
       const relPath = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
       const candidate = path.resolve(PUBLIC_DIR, relPath);
-      if (candidate.startsWith(PUBLIC_DIR) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-        const ext = path.extname(candidate).toLowerCase();
-        return new Response(Bun.file(candidate), {
+      if (!fs.existsSync(candidate)) return null;
+      let realCandidate: string;
+      try {
+        realCandidate = fs.realpathSync(candidate);
+      } catch {
+        return null;
+      }
+      if (
+        (realCandidate === PUBLIC_DIR || realCandidate.startsWith(PUBLIC_DIR + path.sep)) &&
+        fs.statSync(realCandidate).isFile()
+      ) {
+        const ext = path.extname(realCandidate).toLowerCase();
+        return new Response(Bun.file(realCandidate), {
           status: 200,
           headers: {
             "Content-Type": MIME_TYPES[ext] || "application/octet-stream",
             "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
           },
         });
       }
       return null;
     },
     customDomainsJson: opts?.customDomainsJson ?? process.env.CUSTOM_DOMAINS_JSON ?? "",
-    trustProxy: opts?.trustProxy ?? process.env.TRUST_PROXY !== "0",
+    trustProxy: opts?.trustProxy ?? process.env.TRUST_PROXY === "1",
     rootCellId: process.env.ROOT_CELL_ID ?? null,
-    allowSandboxOtp: process.env.MAIL_SANDBOX_RETURN_OTP !== "0",
+    allowSandboxOtp: opts?.allowSandboxOtp ?? process.env.MAIL_SANDBOX_RETURN_OTP === "1",
     onBroadcast: broadcastWs,
+    onEvictSockets: evictWs,
   });
 
   const server = Bun.serve<BunWsData>({
@@ -111,6 +171,7 @@ export function createBunHostServer(opts?: {
             alias: auth.principalAlias || url.searchParams.get("alias") || "@guest",
             color: url.searchParams.get("color") || "#0ea5e9",
             activeView: url.searchParams.get("view") || "overview",
+            auth,
           },
         });
         return upgraded ? undefined : new Response("WebSocket upgrade failed", { status: 500 });
@@ -119,7 +180,7 @@ export function createBunHostServer(opts?: {
     },
     websocket: {
       async open(ws) {
-        const cell = host.getCell(ws.data.cellId);
+        const cell = host.getLoadedCell(ws.data.cellId) ?? host.getCell(ws.data.cellId);
         let set = socketsByCell.get(cell.id);
         if (!set) {
           set = new Set();
@@ -133,21 +194,31 @@ export function createBunHostServer(opts?: {
           activeView: ws.data.activeView,
           connectedAt: new Date().toISOString(),
         });
-        const st = await host.buildState(cell);
-        ws.send(JSON.stringify({ type: "cell:sync", ...st }));
+        const st = await host.buildState(cell, ws.data.auth);
+        ws.send(JSON.stringify({ type: "cell:sync", sessionId: ws.data.sessionId, ...st }));
       },
       message(ws, message) {
+        const text = String(message);
+        if (text === "ping") {
+          ws.send("pong");
+          return;
+        }
         try {
-          const parsed = JSON.parse(String(message));
+          const parsed = JSON.parse(text);
           if (parsed?.type === "ping") ws.send(JSON.stringify({ type: "pong" }));
         } catch {
           // ignore malformed frames
         }
       },
       close(ws) {
-        socketsByCell.get(ws.data.cellId)?.delete(ws);
-        const cell = host.getCell(ws.data.cellId);
-        cell.presence.delete(ws.data.sessionId);
+        const set = socketsByCell.get(ws.data.cellId);
+        if (set) {
+          set.delete(ws);
+          if (set.size === 0) socketsByCell.delete(ws.data.cellId);
+        }
+        // Never call getCell() on close so closed sockets cannot resurrect deleted cells
+        const cell = host.getLoadedCell(ws.data.cellId);
+        cell?.presence.delete(ws.data.sessionId);
       },
     },
   });
@@ -164,5 +235,5 @@ export function createBunHostServer(opts?: {
 
 if (import.meta.main) {
   const srv = createBunHostServer();
-  console.log(`Bun Sovereign Cell host listening at http://127.0.0.1:${srv.port}`);
+  console.log(`Bun Sovereign Cell host listening at http://${process.env.HOST || "127.0.0.1"}:${srv.port}`);
 }

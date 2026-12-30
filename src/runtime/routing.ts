@@ -222,6 +222,14 @@ export function parseRfc7239Forwarded(headerValue: string): { proto?: string; ho
   return { proto, host };
 }
 
+const SAFE_HOST_RE = /^[a-z0-9.-]+(?::\d{1,5})?$/i;
+
+function sanitizeHostHeader(raw: string): string {
+  const clean = String(raw || "").trim();
+  if (!clean || !SAFE_HOST_RE.test(clean) || clean.includes("..")) return "";
+  return clean;
+}
+
 export function resolvePublicOrigin(
   url: URL,
   headers?: { get?(name: string): string | null } | Record<string, string | string[] | undefined>,
@@ -236,15 +244,16 @@ export function resolvePublicOrigin(
     const raw = rec[name] ?? rec[name.toLowerCase()];
     return Array.isArray(raw) ? String(raw[0] ?? "").trim() : String(raw ?? "").trim();
   };
-  const trustProxy = opts?.trustProxy !== false;
+  // Fail-closed: only trust proxy headers when explicitly opted in via trustProxy: true
+  const trustProxy = opts?.trustProxy === true;
   let fwdProto = "";
   let fwdHost = "";
   if (trustProxy) {
     const rfc = parseRfc7239Forwarded(readHeader("forwarded"));
     fwdProto = rfc.proto || readHeader("x-forwarded-proto").split(",")[0]?.trim().toLowerCase() || "";
-    fwdHost = rfc.host || readHeader("x-forwarded-host").split(",")[0]?.trim() || "";
+    fwdHost = sanitizeHostHeader(rfc.host || readHeader("x-forwarded-host").split(",")[0]?.trim() || "");
   }
-  const reqHost = fwdHost || readHeader("host").split(",")[0]?.trim() || url.host;
+  const reqHost = fwdHost || sanitizeHostHeader(readHeader("host").split(",")[0]?.trim() || "") || url.host;
   const proto = fwdProto === "https" || fwdProto === "http" ? `${fwdProto}:` : url.protocol;
   const hostname = reqHost.replace(/:\d+$/, "").toLowerCase();
   return {
@@ -351,7 +360,7 @@ export function injectSiteHtmlMeta(
   const safeUrl = meta.url ? escapeHtmlAttr(meta.url) : "";
   const safeCanonical = meta.canonicalUrl ? escapeHtmlAttr(meta.canonicalUrl) : "";
   if (safeTitle) {
-    out = out.replace(/<title>[\s\S]*?<\/title>/i, `<title>${safeTitle}</title>`);
+    out = out.replace(/<title>[\s\S]*?<\/title>/i, () => `<title>${safeTitle}</title>`);
   }
   const tags: string[] = [];
   if (safeDesc) tags.push(`<meta name="description" content="${safeDesc}">`);
@@ -366,20 +375,20 @@ export function injectSiteHtmlMeta(
     );
   }
   if (tags.length > 0) {
-    out = out.replace(/<\/head>/i, `    ${tags.join("\n    ")}\n  </head>`);
+    const joinedTags = `    ${tags.join("\n    ")}\n  </head>`;
+    out = out.replace(/<\/head>/i, () => joinedTags);
   }
   if (meta.ssrFallbackHtml) {
+    const fallbackBlock = `<div id="view-root" class="view-root">${meta.ssrFallbackHtml}</div>`;
     out = out.replace(
       /<div id="view-root" class="view-root">\s*<div class="empty-state">\s*<p>Opening space…<\/p>\s*<\/div>\s*<\/div>/i,
-      `<div id="view-root" class="view-root">${meta.ssrFallbackHtml}</div>`,
+      () => fallbackBlock,
     );
   }
   if (meta.initialStateJson) {
     const safeScriptJson = escapeJsonForScript(meta.initialStateJson);
-    out = out.replace(
-      /<\/body>/i,
-      `    <script id="sc-initial-state" type="application/json">${safeScriptJson}</script>\n  </body>`,
-    );
+    const scriptTag = `    <script id="sc-initial-state" type="application/json">${safeScriptJson}</script>\n  </body>`;
+    out = out.replace(/<\/body>/i, () => scriptTag);
   }
   return out;
 }

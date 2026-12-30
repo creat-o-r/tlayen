@@ -14,6 +14,7 @@ import {
   resolvePublicOrigin,
 } from "./runtime/routing";
 import { handleSurfaceRequest } from "./runtime/surface-router";
+import { hasDataRestrictionOnLens } from "./kernel/lens";
 import type { CellProjection, CompiledCellSchema } from "./kernel/ir";
 import { APP_STORAGE_LIMITS, parseHttpByteRange } from "./runtime/app-storage";
 
@@ -334,6 +335,7 @@ export default {
             action: input.action,
             isAdmin: Boolean(auth.authenticated && auth.scopes.includes("admin")),
             allowedIntents: auth.allowedIntents,
+            ...(auth.lens ? { lens: auth.lens } : {}),
             actor: {
               id: typeof actorRaw.id === "string" ? actorRaw.id : undefined,
               alias:
@@ -375,7 +377,15 @@ export default {
         );
         const auth = await stub.authorize(cellId, "write", rawToken);
         if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
-        const prepared = await stub.prepareAndStoreOutboundEnvelope(cellId, JSON.stringify(input));
+        const prepared = await stub.prepareAndStoreOutboundEnvelope(
+          cellId,
+          JSON.stringify(input),
+          JSON.stringify({
+            scopes: auth.scopes,
+            allowedIntents: auth.allowedIntents,
+            ...(auth.lens ? { lens: auth.lens } : {}),
+          }),
+        );
         if (!prepared.ok || !prepared.toCell || !prepared.wireJson) {
           return rawJsonResponse(prepared.body, prepared.status);
         }
@@ -413,7 +423,7 @@ export default {
           return rawJsonResponse(result.body, result.status);
         }
         if (blobKey && request.method === "POST") {
-          const auth = await stub.authorize(cellId, "read", rawToken);
+          const auth = await stub.authorize(cellId, "write", rawToken);
           if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
           const contentLen = Number(request.headers.get("Content-Length") ?? "0");
           if (contentLen > APP_STORAGE_LIMITS.MAX_BLOB_BYTES) {
@@ -464,6 +474,8 @@ export default {
                   "Content-Range": `bytes ${range.start}-${range.end}/${total}`,
                   "Content-Length": String(slice.byteLength),
                   "Cache-Control": "private, max-age=3600",
+                  "X-Content-Type-Options": "nosniff",
+                  "Content-Security-Policy": "sandbox",
                 },
               }),
             );
@@ -476,6 +488,8 @@ export default {
                 "Accept-Ranges": "bytes",
                 "Content-Length": String(total),
                 "Cache-Control": "private, max-age=3600",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "sandbox",
               },
             }),
           );
@@ -542,7 +556,7 @@ export default {
           return rawJsonResponse(result.body, result.status);
         }
         if (streamKey && request.method === "POST") {
-          const auth = await stub.authorize(cellId, "read", rawToken);
+          const auth = await stub.authorize(cellId, "write", rawToken);
           if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
           const input = await readJsonBody(request);
           const result = await stub.appendAppStream(cellId, appId, namespace, streamKey, JSON.stringify(input));
@@ -710,7 +724,10 @@ export default {
         if (action === "envelopes" && request.method === "GET") {
           const auth = await stub.authorize(cellId, "read", rawToken);
           if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
-          const body = await stub.listEnvelopes(cellId);
+          const body = await stub.listEnvelopes(
+            cellId,
+            auth.lens ? JSON.stringify(auth.lens) : undefined,
+          );
           return rawJsonResponse(body);
         }
 
@@ -840,6 +857,9 @@ export default {
                 expectedSeq,
                 expectedHeadHash,
                 causality,
+                ...(auth.lens ? { lens: auth.lens } : {}),
+                ...(auth.allowedIntents ? { allowedIntents: auth.allowedIntents } : {}),
+                scopes: auth.scopes,
                 callerIsAdmin: isAuthenticatedAdmin,
                 actor: actorSpec,
               }),
@@ -878,6 +898,9 @@ export default {
             cellId,
             JSON.stringify({
               ...input,
+              ...(auth.lens ? { lens: auth.lens } : {}),
+              ...(auth.allowedIntents ? { allowedIntents: auth.allowedIntents } : {}),
+              scopes: auth.scopes,
               callerIsAdmin: isAuthenticatedAdmin,
             }),
           );
@@ -1020,6 +1043,12 @@ export default {
               auth.status ?? 401,
             );
           }
+          if (auth.lens && hasDataRestrictionOnLens(auth.lens)) {
+            return jsonResponse(
+              { ok: false, error: "Lens-restricted credentials cannot export the raw Fact Log." },
+              403,
+            );
+          }
           const bundleJson = await stub.exportBundle(cellId);
           return rawJsonResponse(bundleJson, 200, {
             "Content-Disposition": `attachment; filename="sovereign-cell-${cellId}.json"`,
@@ -1075,7 +1104,8 @@ export default {
         if (action === "auth" && request.method === "POST") {
           const body = await readJsonBody(request);
           const writeAuth = await stub.authorize(cellId, "write", rawToken);
-          const trustProxy = (env as unknown as { TRUST_PROXY?: string }).TRUST_PROXY !== "0";
+          const canAdmin = Boolean(writeAuth.ok && writeAuth.scopes.includes("admin"));
+          const trustProxy = (env as unknown as { TRUST_PROXY?: string }).TRUST_PROXY === "1";
           const { origin: reqOrigin, hostname: reqHost } = resolvePublicOrigin(url, request.headers, {
             trustProxy,
           });
@@ -1085,6 +1115,7 @@ export default {
             reqHost || url.hostname,
             reqOrigin,
             Boolean(writeAuth.ok),
+            canAdmin,
           );
           return rawJsonResponse(result.body, result.status);
         }
@@ -1112,7 +1143,7 @@ export default {
           method: request.method,
           url,
           headers: request.headers,
-          trustProxy: envVars.TRUST_PROXY !== "0",
+          trustProxy: envVars.TRUST_PROXY === "1",
           domainResolver: createJsonDomainResolver(envVars.CUSTOM_DOMAINS_JSON),
           rootCellId: envVars.ROOT_CELL_ID ?? null,
           adapters: registeredAdapters,

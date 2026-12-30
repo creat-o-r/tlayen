@@ -45,6 +45,15 @@ import {
   type AppStreamRecord,
 } from "./app-storage";
 
+export type SqlParamValue = ArrayBuffer | string | number | null;
+
+export interface SqlExecutor {
+  exec<T extends Record<string, SqlParamValue> = Record<string, SqlParamValue>>(
+    query: string,
+    ...bindings: unknown[]
+  ): { toArray(): T[] };
+}
+
 export interface RevokedCapabilityGrant {
   jti: string;
   reason?: string;
@@ -52,7 +61,7 @@ export interface RevokedCapabilityGrant {
   revokedAt: string;
 }
 
-interface EventRow extends Record<string, SqlStorageValue> {
+interface EventRow extends Record<string, SqlParamValue> {
   seq: number;
   id: string;
   cell_id: string;
@@ -77,7 +86,7 @@ interface EventRow extends Record<string, SqlStorageValue> {
   hash: string;
 }
 
-interface ShredKeyRow extends Record<string, SqlStorageValue> {
+interface ShredKeyRow extends Record<string, SqlParamValue> {
   key_id: string;
   subject_ref: string;
   key_b64url: string | null;
@@ -86,7 +95,7 @@ interface ShredKeyRow extends Record<string, SqlStorageValue> {
   destroyed_by: string | null;
 }
 
-interface EnvelopeRow extends Record<string, SqlStorageValue> {
+interface EnvelopeRow extends Record<string, SqlParamValue> {
   id: string;
   direction: string;
   status: string;
@@ -110,7 +119,7 @@ interface EnvelopeRow extends Record<string, SqlStorageValue> {
   resolved_at: string | null;
 }
 
-interface CheckpointRow extends Record<string, SqlStorageValue> {
+interface CheckpointRow extends Record<string, SqlParamValue> {
   slot: string;
   seq: number;
   head_hash: string;
@@ -118,22 +127,27 @@ interface CheckpointRow extends Record<string, SqlStorageValue> {
   updated_at: string;
 }
 
-interface RevokedGrantRow extends Record<string, SqlStorageValue> {
+interface RevokedGrantRow extends Record<string, SqlParamValue> {
   jti: string;
   reason: string | null;
   revoked_by: string;
   revoked_at: string;
 }
 
-interface CountRow extends Record<string, SqlStorageValue> {
+interface CountRow extends Record<string, SqlParamValue> {
   cnt: number;
 }
 
-interface MetaRow extends Record<string, SqlStorageValue> {
+interface MetaRow extends Record<string, SqlParamValue> {
   value: string;
 }
 
-interface DraftRow extends Record<string, SqlStorageValue> {
+interface MetaKeyValueRow extends Record<string, SqlParamValue> {
+  key: string;
+  value: string;
+}
+
+interface DraftRow extends Record<string, SqlParamValue> {
   note_id: string;
   alias: string;
   content: string;
@@ -143,11 +157,11 @@ interface DraftRow extends Record<string, SqlStorageValue> {
   recent_ops_json: string | null;
 }
 
-interface PragmaColRow extends Record<string, SqlStorageValue> {
+interface PragmaColRow extends Record<string, SqlParamValue> {
   name: string;
 }
 
-interface TokenRow extends Record<string, SqlStorageValue> {
+interface TokenRow extends Record<string, SqlParamValue> {
   id: string;
   label: string;
   token_hash: string;
@@ -156,6 +170,7 @@ interface TokenRow extends Record<string, SqlStorageValue> {
   created_at: string;
   created_by: string;
   revoked_at: string | null;
+  expires_at: string | null;
   policy_json: string | null;
   use_count: number | null;
   bound_device_did: string | null;
@@ -166,7 +181,7 @@ interface TokenRow extends Record<string, SqlStorageValue> {
   last_colo: string | null;
 }
 
-interface AccessLogRow extends Record<string, SqlStorageValue> {
+interface AccessLogRow extends Record<string, SqlParamValue> {
   id: number;
   ts: string;
   kind: string;
@@ -183,7 +198,7 @@ interface AccessLogRow extends Record<string, SqlStorageValue> {
   tier: string;
 }
 
-interface AppStreamRow extends Record<string, SqlStorageValue> {
+interface AppStreamRow extends Record<string, SqlParamValue> {
   app_id: string;
   namespace: string;
   stream_key: string;
@@ -194,7 +209,7 @@ interface AppStreamRow extends Record<string, SqlStorageValue> {
   updated_at: string;
 }
 
-interface AppStreamItemRow extends Record<string, SqlStorageValue> {
+interface AppStreamItemRow extends Record<string, SqlParamValue> {
   id: number;
   app_id: string;
   namespace: string;
@@ -206,7 +221,7 @@ interface AppStreamItemRow extends Record<string, SqlStorageValue> {
   created_at: string;
 }
 
-interface AppBlobRow extends Record<string, SqlStorageValue> {
+interface AppBlobRow extends Record<string, SqlParamValue> {
   app_id: string;
   blob_key: string;
   mime: string;
@@ -215,7 +230,7 @@ interface AppBlobRow extends Record<string, SqlStorageValue> {
   created_at: string;
 }
 
-interface AppBlobChunkRow extends Record<string, SqlStorageValue> {
+interface AppBlobChunkRow extends Record<string, SqlParamValue> {
   id: number;
   app_id: string;
   blob_key: string;
@@ -328,6 +343,7 @@ function mapTokenRow(row: TokenRow): StoredAccessToken {
     createdAt: String(row.created_at),
     createdBy: String(row.created_by),
     revokedAt: row.revoked_at ? String(row.revoked_at) : null,
+    ...(row.expires_at ? { expiresAt: String(row.expires_at) } : {}),
   };
 }
 
@@ -438,7 +454,7 @@ function mapRevokedGrantRow(row: RevokedGrantRow): RevokedCapabilityGrant {
 }
 
 export class SqliteFactLogStore implements FactLogStore, ShredKeyStore {
-  constructor(private readonly sql: SqlStorage) {}
+  constructor(private readonly sql: SqlExecutor) {}
 
   initSchema(): void {
     this.sql.exec(`
@@ -515,6 +531,7 @@ export class SqliteFactLogStore implements FactLogStore, ShredKeyStore {
         created_at TEXT NOT NULL,
         created_by TEXT NOT NULL,
         revoked_at TEXT,
+        expires_at TEXT,
         policy_json TEXT,
         use_count INTEGER NOT NULL DEFAULT 0,
         bound_device_did TEXT,
@@ -548,6 +565,10 @@ export class SqliteFactLogStore implements FactLogStore, ShredKeyStore {
         resolved_at TEXT,
         PRIMARY KEY (id, direction)
       );
+      CREATE INDEX IF NOT EXISTS idx_envelopes_created_at
+        ON cell_envelopes (created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_envelopes_dir_status
+        ON cell_envelopes (direction, status);
       CREATE TABLE IF NOT EXISTS cell_checkpoints (
         slot TEXT PRIMARY KEY,
         seq INTEGER NOT NULL,
@@ -579,6 +600,8 @@ export class SqliteFactLogStore implements FactLogStore, ShredKeyStore {
       );
       CREATE INDEX IF NOT EXISTS idx_access_log_ts
         ON cell_access_log (ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_access_log_coalesce
+        ON cell_access_log (kind, outcome, id DESC);
       CREATE TABLE IF NOT EXISTS cell_app_streams (
         app_id TEXT NOT NULL,
         namespace TEXT NOT NULL,
@@ -607,6 +630,8 @@ export class SqliteFactLogStore implements FactLogStore, ShredKeyStore {
         ON cell_app_stream_items (app_id, namespace, stream_key, seq ASC);
       CREATE INDEX IF NOT EXISTS idx_app_stream_items_ns_kind
         ON cell_app_stream_items (app_id, namespace, kind, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_app_stream_items_ns_id
+        ON cell_app_stream_items (app_id, namespace, id DESC);
       CREATE TABLE IF NOT EXISTS cell_app_blobs (
         app_id TEXT NOT NULL,
         blob_key TEXT NOT NULL,
@@ -616,6 +641,8 @@ export class SqliteFactLogStore implements FactLogStore, ShredKeyStore {
         created_at TEXT NOT NULL,
         PRIMARY KEY (app_id, blob_key)
       );
+      CREATE INDEX IF NOT EXISTS idx_app_blobs_app_created
+        ON cell_app_blobs (app_id, created_at DESC);
       CREATE TABLE IF NOT EXISTS cell_app_blob_chunks (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         app_id TEXT NOT NULL,
@@ -626,6 +653,12 @@ export class SqliteFactLogStore implements FactLogStore, ShredKeyStore {
       CREATE INDEX IF NOT EXISTS idx_app_blob_chunks_key_seq
         ON cell_app_blob_chunks (app_id, blob_key, seq ASC);
     `);
+
+    // Safe additive column migration for pre-existing cell_tokens tables
+    const tokenCols = this.sql.exec<PragmaColRow>("PRAGMA table_info(cell_tokens)").toArray();
+    if (tokenCols.length > 0 && !tokenCols.some((c) => String(c.name) === "expires_at")) {
+      this.sql.exec("ALTER TABLE cell_tokens ADD COLUMN expires_at TEXT");
+    }
   }
 
   ensureKey(subjectRef: string, keyId?: string): ShredKeyRecord {
@@ -726,7 +759,7 @@ export class SqliteFactLogStore implements FactLogStore, ShredKeyStore {
     sinkWatermarks: Record<string, unknown>;
   } | null {
     const rows = this.sql
-      .exec<Record<string, SqlStorageValue>>(
+      .exec<Record<string, SqlParamValue>>(
         "SELECT * FROM cell_archive_state WHERE cell_id = ? LIMIT 1",
         cellId.trim().toLowerCase(),
       )
@@ -975,6 +1008,17 @@ export class SqliteFactLogStore implements FactLogStore, ShredKeyStore {
     );
   }
 
+  deleteMeta(key: string): void {
+    this.sql.exec("DELETE FROM cell_meta WHERE key = ?", key);
+  }
+
+  listMetaByPrefix(prefix: string): Array<{ key: string; value: string }> {
+    const rows = this.sql
+      .exec<MetaKeyValueRow>("SELECT key, value FROM cell_meta WHERE key LIKE ?", `${prefix}%`)
+      .toArray();
+    return rows.map((r) => ({ key: String(r.key), value: String(r.value) }));
+  }
+
   getAccessMode(): CellAccessMode {
     const raw = this.getMeta("accessMode");
     if (raw === "token-required" || raw === "public-read") return raw;
@@ -1000,8 +1044,8 @@ export class SqliteFactLogStore implements FactLogStore, ShredKeyStore {
     this.sql.exec(
       `INSERT INTO cell_tokens (
         id, label, token_hash, scopes_json, allowed_intents_json,
-        created_at, created_by, revoked_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        created_at, created_by, revoked_at, expires_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       token.id,
       token.label,
       token.tokenHash,
@@ -1010,6 +1054,7 @@ export class SqliteFactLogStore implements FactLogStore, ShredKeyStore {
       token.createdAt,
       token.createdBy,
       token.revokedAt,
+      token.expiresAt ?? null,
     );
     return token;
   }
@@ -1634,7 +1679,7 @@ export class SqliteFactLogStore implements FactLogStore, ShredKeyStore {
     const safeLimit = Math.max(1, Math.min(500, Math.floor(Number(opts?.limit) || 100)));
     const totalCount = this.getEventCount();
     const clauses: string[] = [];
-    const params: SqlStorageValue[] = [];
+    const params: SqlParamValue[] = [];
     if (typeof opts?.afterSeq === "number" && Number.isFinite(opts.afterSeq)) {
       clauses.push("seq > ?");
       params.push(Math.floor(opts.afterSeq));

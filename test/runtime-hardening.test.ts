@@ -157,6 +157,35 @@ describe("Slice 1D: Runtime Hardening (Verified importBundle, Persistent node:sq
       expect(p3.events.map((e) => e.seq)).toEqual([7]);
       expect(p3.hasMore).toBe(false);
       expect(p3.nextAfterSeq).toBeNull();
+
+      // Verify full canonical SqliteFactLogStore parity via SqlExecutor:
+      // ShredKeyStore, detachEventPayload(seq), hasEventWithSignature, deleteMeta, listMetaByPrefix
+      const shredRec = (store2 as unknown as {
+        ensureKey(ref: string): { keyId: string; keyB64Url: string | null };
+        getKey(id: string): string | null;
+        destroyKey(id: string, by: string): { destroyedAt: string | null } | null;
+        detachEventPayload(seq: number): boolean;
+        hasEventWithSignature(sig: string): boolean;
+        deleteMeta(k: string): void;
+        listMetaByPrefix(p: string): Array<{ key: string; value: string }>;
+      });
+      const k = shredRec.ensureKey("subject:1");
+      expect(k.keyB64Url).toBeTruthy();
+      expect(shredRec.getKey(k.keyId)).toBe(k.keyB64Url);
+      const destroyed = shredRec.destroyKey(k.keyId, "@steward");
+      expect(destroyed?.destroyedAt).toBeTruthy();
+      expect(shredRec.getKey(k.keyId)).toBeNull();
+
+      expect(shredRec.detachEventPayload(7)).toBe(true);
+      expect(shredRec.detachEventPayload(9999)).toBe(false);
+      expect(store2.getAllEvents().find((e) => e.seq === 7)?.payloadDetached).toBe(true);
+      expect(shredRec.hasEventWithSignature("nonexistent-sig")).toBe(false);
+
+      store2.setMeta("auth_otp:test1", '{"expiresAt":"2099-01-01T00:00:00.000Z"}');
+      expect(shredRec.listMetaByPrefix("auth_otp:").length).toBe(1);
+      shredRec.deleteMeta("auth_otp:test1");
+      expect(store2.getMeta("auth_otp:test1")).toBeNull();
+
       store2.close();
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });

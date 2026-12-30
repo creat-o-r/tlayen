@@ -482,6 +482,87 @@ async function runHostDistributionSuite({ label, prefix, baseUrl, supportsFullSs
     assert.equal(stops[0].data.title, "Kerikeri Orchard");
     assert.equal(stops[0].data.bankAccountNumber, undefined);
     assert.equal(stops[0].data.arrivalSecrets, undefined);
+
+    // Lensed credential MUST be blocked from dumping raw Fact Log via GET /export (403)
+    const lensedExport = await apiJson(baseUrl, `/api/cells/${cellId}/export`, {
+      headers: { Authorization: `Bearer ${redactGrant}` },
+    });
+    assert.equal(lensedExport.status, 403, `Lensed GET /export must be 403, got ${lensedExport.status}`);
+
+    // Live WebSocket ScopeLens isolation + raw "ping" -> "pong" heartbeat on ALL 3 HOSTS!
+    const lensedWsUrl =
+      baseUrl.replace(/^http/, "ws") + `/ws/cells/${cellId}?token=${encodeURIComponent(redactGrant)}`;
+    const lensedWs = new WebSocket(lensedWsUrl);
+    const initialMsg = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Lensed WS init/sync timeout")), 6000);
+      lensedWs.on("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      lensedWs.on("message", (buf) => {
+        const txt = String(buf);
+        if (txt === "pong") return;
+        const msg = JSON.parse(txt);
+        if (msg.type === "cell:sync" || msg.type === "cell:init") {
+          clearTimeout(timer);
+          resolve(msg);
+        }
+      });
+    });
+    const initSerialized = JSON.stringify(initialMsg);
+    assert.ok(!initSerialized.includes("02-9999-9999999-00"), "Lensed WS initial sync leaked bankAccountNumber!");
+    assert.ok(!initSerialized.includes("Gate 4242"), "Lensed WS initial sync leaked arrivalSecrets!");
+
+    // Raw "ping" -> "pong" heartbeat check
+    const pongPromise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("WS raw ping/pong timeout")), 4000);
+      const onMsg = (buf) => {
+        if (String(buf) === "pong") {
+          clearTimeout(timer);
+          lensedWs.off("message", onMsg);
+          resolve();
+        }
+      };
+      lensedWs.on("message", onMsg);
+    });
+    lensedWs.send("ping");
+    await pongPromise;
+
+    // Live WS cell:update broadcast MUST ALSO redact excluded fields!
+    const updatePromise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Lensed WS cell:update timeout")), 6000);
+      const onMsg = (buf) => {
+        const txt = String(buf);
+        if (txt === "pong") return;
+        const msg = JSON.parse(txt);
+        if (msg.type === "cell:update") {
+          clearTimeout(timer);
+          lensedWs.off("message", onMsg);
+          resolve(msg);
+        }
+      };
+      lensedWs.on("message", onMsg);
+    });
+    const liveStop = await dispatchSigned("tour.createStop", "2027-02-12", {
+      legRef: legId,
+      alias: "#raglan-live",
+      title: "Raglan Live Stop",
+      region: "Waikato",
+      town: "Raglan",
+      datesText: "Feb 12-13",
+      startDate: "2027-02-12",
+      endDate: "2027-02-13",
+      stewardAlias: "@steward",
+      bankAccountNumber: "99-9999-9999999-99",
+      arrivalSecrets: "TOP-SECRET-GATE-9999",
+    });
+    assert.equal(liveStop.status, 201, `liveStop failed: ${liveStop.text}`);
+    const wsUpdate = await updatePromise;
+    const updSerialized = JSON.stringify(wsUpdate);
+    assert.ok(updSerialized.includes("Raglan Live Stop"), "Lensed WS update should include non-redacted stop title");
+    assert.ok(!updSerialized.includes("99-9999-9999999-99"), "Lensed WS cell:update leaked bankAccountNumber!");
+    assert.ok(!updSerialized.includes("TOP-SECRET-GATE-9999"), "Lensed WS cell:update leaked arrivalSecrets!");
+    lensedWs.close();
   });
 
   // 4. Multi-Cell MountGraph / ViewKernel Composition (Hub + Host + Offline Degraded + Write Routing)
@@ -988,14 +1069,43 @@ async function main() {
     assert.equal(scrubReport.unrecoverableCount, 0);
     console.log("  ✓ Autonomous cold-archive bit-rot scrubber auto-healed all 3 injected disk faults");
 
-    // 8. Milestone 3 Live Gate: Reverse-Proxy Custom-Domain SSR, RFC 7239 Forwarded, Web Importer & Locked-Space 3-Tier Identity Ladder
-    console.log("\n[Milestone 3 Live Gate] Reverse-Proxy Custom-Domain SSR + Web Importer + Locked-Space 3-Tier Identity Ladder");
+    // 8. Milestone 3 Live Gate: Fail-Closed TRUST_PROXY=0 + Reverse-Proxy Custom-Domain SSR + Locked-Space 3-Tier Identity Ladder
+    console.log("\n[Milestone 3 Live Gate] Fail-Closed Proxy + Reverse-Proxy SSR + Locked-Space 3-Tier Identity Ladder");
+    // 8.0 Verify fail-closed default (TRUST_PROXY=0 on Bun & Cloudflare DO): spoofed X-Forwarded-Host must NOT hijack routing!
+    const spoofRes = await fetch(`${bunUrl}/`, {
+      headers: {
+        "x-forwarded-proto": "https",
+        "x-forwarded-host": "orchard.local",
+        forwarded: "proto=https;host=orchard.local",
+      },
+    });
+    const spoofHtml = await spoofRes.text();
+    assert.ok(!spoofHtml.includes("https://orchard.local"), "Default TRUST_PROXY=0 host MUST ignore spoofed Forwarded/X-Forwarded-Host headers!");
+
+    // 8.0b Verify Cloudflare DO fail-closed sandbox OTP & write-auth on POST /blobs (anonymous on public-read -> 401!)
+    const cfOtpDefault = await apiJson(cfUrl, `/api/cells/cf-web/auth`, {
+      method: "POST",
+      body: { op: "otp.request", email: "failclosed@example.org" },
+    });
+    assert.equal(cfOtpDefault.status, 200);
+    assert.equal(cfOtpDefault.json.sandboxCode, undefined, "Cloudflare DO MUST NOT expose sandboxCode by default!");
+
+    const anonBlobUpload = await fetch(`${cfUrl}/api/cells/cf-web/apps/site/blobs/hack.bin`, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: new Uint8Array([1, 2, 3]),
+    });
+    assert.equal(anonBlobUpload.status, 401, `Anonymous POST /blobs on public-read Cell must be 401, got ${anonBlobUpload.status}`);
+    console.log("  ✓ Fail-closed defaults verified live (TRUST_PROXY=0 anti-spoof, sandboxCode hidden, POST /blobs requires write auth)");
+
     await nodeServer.close();
     nodeServer = await createLocalDevServer({
       port: NODE_PORT,
       host: "127.0.0.1",
       dataDir: nodeDataDir,
       customDomainsJson,
+      trustProxy: true,
+      allowSandboxOtp: true,
     });
     await waitForServer(nodeUrl, 10000);
 
@@ -1272,7 +1382,35 @@ async function main() {
     assert.ok(!authEvents.text.includes("zero-pii@example.org"), "Raw email must NEVER enter Fact Log");
     console.log("  ✓ Node 22 Tier-2 Locked-Space Zero-PII Email OTP blocked stranger, unlocked allowlisted member & kept Fact Log PII-free");
 
-    console.log("\n🎉 ALL 3-HOST DISTRIBUTION MATRIX + MILESTONE 2 CHAOS + MILESTONE 3 PROXY/SSR/IDENTITY TESTS PASSED!");
+    // 8d. Verify DELETE /api/cells/:id requires authenticated admin AND deletes SQLite files from disk (no resurrection!)
+    const delCell = "ephemeral-delete-me";
+    await apiJson(nodeUrl, `/api/cells/${delCell}/intents`, {
+      method: "POST",
+      body: {
+        intentId: "kernel.installApp",
+        payload: { appId: "collab", autoInstallDeps: true },
+        actor: { id: "u-1", alias: "@steward", role: "owner" },
+      },
+    });
+    const anonDel = await apiJson(nodeUrl, `/api/cells/${delCell}`, { method: "DELETE" });
+    assert.equal(anonDel.status, 403, `Anonymous DELETE /api/cells/:id must be 403, got ${anonDel.status}`);
+    const delTok = await apiJson(nodeUrl, `/api/cells/${delCell}/tokens`, {
+      method: "POST",
+      body: { label: "@deleter", scopes: ["read", "write", "admin"] },
+    });
+    assert.equal(delTok.status, 201);
+    const authedDel = await apiJson(nodeUrl, `/api/cells/${delCell}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${delTok.json.secret}` },
+    });
+    assert.equal(authedDel.status, 200, `Authenticated DELETE failed: ${authedDel.text}`);
+    assert.equal(fs.existsSync(path.join(nodeDataDir, `${delCell}.sqlite`)), false, "Deleted Cell .sqlite file must be unlinked from disk!");
+    const afterDelState = await apiJson(nodeUrl, `/api/cells/${delCell}/state`);
+    assert.equal(afterDelState.status, 200);
+    assert.equal(afterDelState.json.events.length, 0, "Deleted Cell must not resurrect old events!");
+    console.log("  ✓ Node 22 DELETE /api/cells/:id enforced admin auth and unlinked SQLite files from disk (zero resurrection)");
+
+    console.log("\n🎉 ALL 3-HOST DISTRIBUTION MATRIX + MILESTONE 2 CHAOS + MILESTONE 3 PROXY/SSR/IDENTITY + PASS 1 SECURITY TESTS PASSED!");
   } catch (err) {
     console.error("\n❌ Distribution Matrix E2E failed:", err);
     if (wranglerProc.logs.length > 0) {

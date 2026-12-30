@@ -352,11 +352,15 @@ export class SovereignCellDO extends DurableObject<Env> {
       tier: input.tier,
     });
     if (entry && isHighSignalAnomaly(entry)) {
-      this.broadcast({
-        type: "access:alert",
-        entry,
-        accessAlerts: this.computeAccessAlerts(),
-      });
+      this.broadcast(
+        {
+          type: "access:alert",
+          entry,
+          accessAlerts: this.computeAccessAlerts(),
+        },
+        undefined,
+        { adminOnly: true },
+      );
     }
     return entry;
   }
@@ -595,7 +599,24 @@ export class SovereignCellDO extends DurableObject<Env> {
           lens,
         });
         socketPayload.deltaEvents = fDelta;
-        if (basePayload.event && !fDelta.some((e) => e.seq === basePayload.event!.seq)) {
+        if (basePayload.event) {
+          const redactedEvent = fDelta.find((e) => e.seq === basePayload.event!.seq);
+          if (redactedEvent) {
+            socketPayload.event = redactedEvent;
+          } else {
+            delete socketPayload.event;
+          }
+        }
+      } else if (basePayload.event) {
+        const fSingle = filterEventsThroughLens([basePayload.event], {
+          fullSchema,
+          lensedSchema: lensed.schema,
+          lensedProjection: lensed.projection,
+          lens,
+        });
+        if (fSingle.length > 0) {
+          socketPayload.event = fSingle[0];
+        } else {
           delete socketPayload.event;
         }
       }
@@ -627,7 +648,7 @@ export class SovereignCellDO extends DurableObject<Env> {
           socketPayload.liveDrafts = filteredDrafts;
         }
       }
-      if (hasDataRestrictionOnLens(lens) && !scopes?.includes("admin")) {
+      if (hasDataRestrictionOnLens(lens) || !scopes?.includes("admin")) {
         socketPayload.tokens = [];
         delete socketPayload.accessAlerts;
       }
@@ -644,10 +665,22 @@ export class SovereignCellDO extends DurableObject<Env> {
     }
   }
 
-  private broadcast(message: unknown, exclude?: WebSocket): void {
+  private broadcast(
+    message: unknown,
+    exclude?: WebSocket,
+    opts?: { adminOnly?: boolean; allowPending?: boolean },
+  ): void {
     const json = JSON.stringify(message);
     for (const ws of this.ctx.getWebSockets()) {
       if (exclude && ws === exclude) continue;
+      const att = ws.deserializeAttachment() as WsAttachment | null;
+      if (att?.pendingApproval && !opts?.allowPending) continue;
+      if (opts?.adminOnly) {
+        const scopes = att?.grantedScopes ?? [];
+        if (!hasRequiredScope(scopes, "admin") || (att?.lens && hasDataRestrictionOnLens(att.lens))) {
+          continue;
+        }
+      }
       try {
         ws.send(json);
       } catch (err) {
@@ -1329,11 +1362,15 @@ export class SovereignCellDO extends DurableObject<Env> {
           detail: "approval_required",
           tier: "pending",
         });
-        this.broadcast({
-          type: "cell:sync",
-          tokens: this.getDecoratedTokens(),
-          accessAlerts: this.computeAccessAlerts(),
-        });
+        this.broadcast(
+          {
+            type: "cell:sync",
+            tokens: this.getDecoratedTokens(),
+            accessAlerts: this.computeAccessAlerts(),
+          },
+          undefined,
+          { adminOnly: true },
+        );
         return {
           ok: true,
           status: 202,
@@ -1397,11 +1434,15 @@ export class SovereignCellDO extends DurableObject<Env> {
     });
 
     const updatedToken = this.store.listAccessTokens().find((t) => t.id === tokenId);
-    this.broadcast({
-      type: "cell:sync",
-      tokens: this.getDecoratedTokens(),
-      accessAlerts: this.computeAccessAlerts(),
-    });
+    this.broadcast(
+      {
+        type: "cell:sync",
+        tokens: this.getDecoratedTokens(),
+        accessAlerts: this.computeAccessAlerts(),
+      },
+      undefined,
+      { adminOnly: true },
+    );
     return {
       ok: true,
       status: 200,
@@ -1495,12 +1536,16 @@ export class SovereignCellDO extends DurableObject<Env> {
 
     const tokens = this.getDecoratedTokens();
     const accessAlerts = this.computeAccessAlerts();
-    this.broadcast({
-      type: "cell:sync",
-      tokens,
-      accessAlerts,
-      ...(parsed.approveDeviceDid ? { approvedDeviceDid: parsed.approveDeviceDid.trim(), approvedTokenId: tokenId } : {}),
-    });
+    this.broadcast(
+      {
+        type: "cell:sync",
+        tokens,
+        accessAlerts,
+        ...(parsed.approveDeviceDid ? { approvedDeviceDid: parsed.approveDeviceDid.trim(), approvedTokenId: tokenId } : {}),
+      },
+      undefined,
+      { adminOnly: true },
+    );
     return {
       ok: true,
       status: 200,
@@ -1637,7 +1682,7 @@ export class SovereignCellDO extends DurableObject<Env> {
     }
 
     const state = JSON.parse(await this.getState(id)) as CellStateResponse;
-    this.broadcast({
+    this.broadcastCellStateMessage(id, state.schema, state.projection, {
       type: "cell:sync",
       schema: state.schema,
       installedAppIds: state.installedAppIds,
@@ -1705,7 +1750,7 @@ export class SovereignCellDO extends DurableObject<Env> {
       tier: "trusted",
     });
     const state = JSON.parse(await this.getState(id)) as CellStateResponse;
-    this.broadcast({
+    this.broadcastCellStateMessage(id, state.schema, state.projection, {
       type: "cell:sync",
       schema: state.schema,
       installedAppIds: state.installedAppIds,
@@ -1765,7 +1810,7 @@ export class SovereignCellDO extends DurableObject<Env> {
       this.evictInvalidatedSockets({ requireAuthenticated: true });
     }
     const state = JSON.parse(await this.getState(id)) as CellStateResponse;
-    this.broadcast({
+    this.broadcastCellStateMessage(id, state.schema, state.projection, {
       type: "cell:sync",
       schema: state.schema,
       installedAppIds: state.installedAppIds,
@@ -2128,6 +2173,9 @@ export class SovereignCellDO extends DurableObject<Env> {
       }>;
       actor?: { id?: string; alias?: string; role?: Principal["role"] };
       callerIsAdmin?: boolean;
+      lens?: ScopeLensSpec;
+      allowedIntents?: string[];
+      scopes?: AccessScope[];
     };
     try {
       parsed = JSON.parse(inputJson) as typeof parsed;
@@ -2163,10 +2211,31 @@ export class SovereignCellDO extends DurableObject<Env> {
       expectedSeq: entry.expectedSeq,
       expectedHeadHash: entry.expectedHeadHash,
       causality: entry.causality,
+      ...(parsed.lens ? { lens: parsed.lens } : {}),
       lockedWorkspaceNonAdmin,
     }));
     const sim = await engine.simulateIntents({ intents: requests });
     const status = sim.ok ? 200 : sim.conflict ? 409 : 400;
+    if (parsed.lens && hasDataRestrictionOnLens(parsed.lens) && sim.projection) {
+      const lensed = projectCellThroughLens({
+        schema: engine.schema,
+        projection: sim.projection,
+        lens: parsed.lens,
+        scopes: parsed.scopes,
+        allowedIntents: parsed.allowedIntents,
+      });
+      const visibleEntities = new Set(Object.keys(lensed.schema.entities));
+      const filteredDiffs = (sim.entityDiffs ?? []).filter((d) => visibleEntities.has(d.entityId));
+      return {
+        ok: sim.ok,
+        status,
+        body: JSON.stringify({
+          ...sim,
+          projection: lensed.projection,
+          entityDiffs: filteredDiffs,
+        }),
+      };
+    }
     return { ok: sim.ok, status, body: JSON.stringify(sim) };
   }
 
@@ -2744,12 +2813,13 @@ export class SovereignCellDO extends DurableObject<Env> {
     rpId: string,
     origin: string,
     canWrite: boolean,
+    canAdmin = false,
   ): Promise<{ status: number; body: string }> {
     return this.runSerializedWrite(async () => {
       const id = this.resolveCellId(cellId);
       const parsed = JSON.parse(bodyJson || "{}") as Record<string, unknown>;
       const envRec = this.env as unknown as Record<string, string | undefined>;
-      const allowSandboxOtp = envRec.MAIL_SANDBOX_RETURN_OTP !== "0";
+      const allowSandboxOtp = envRec.MAIL_SANDBOX_RETURN_OTP === "1";
       const res = await handleCellAuthOperation({
         cellId: id,
         body: parsed,
@@ -2757,9 +2827,10 @@ export class SovereignCellDO extends DurableObject<Env> {
         rpId,
         origin,
         canWrite,
+        canAdmin,
         accessMode: this.store.getAccessMode(),
         allowSandboxOtp,
-        issueSessionToken: async ({ label, handle, scopes }) => {
+        issueSessionToken: async ({ label, handle, scopes, expiresAt }) => {
           const rawSecret = generateRawAccessToken();
           const tokenHash = await hashAccessToken(rawSecret);
           const rec = {
@@ -2770,6 +2841,7 @@ export class SovereignCellDO extends DurableObject<Env> {
             createdAt: new Date().toISOString(),
             createdBy: handle,
             revokedAt: null,
+            expiresAt,
           };
           this.store.createAccessToken(rec);
           return { secret: rawSecret, token: toPublicAccessToken(rec) as unknown as Record<string, unknown> };
@@ -2862,7 +2934,7 @@ export class SovereignCellDO extends DurableObject<Env> {
         manifestCid: lastSeg?.cid ?? null,
       };
     }
-    this.broadcast({ type: "cell:deleted", cellId: id });
+    this.broadcast({ type: "cell:deleted", cellId: id }, undefined, { allowPending: true });
     for (const ws of this.ctx.getWebSockets()) {
       try {
         ws.close(1000, "Workspace deleted");
@@ -3975,6 +4047,7 @@ export class SovereignCellDO extends DurableObject<Env> {
     }
 
     if (msgType === "presence:set") {
+      if (!this.isWsAttachmentAuthorized(ws, att)) return;
       const legacyAtt = att as WsAttachment & { userName?: string };
       const nextDeviceId = sanitizeDeviceId(msg.deviceId) ?? att.deviceId;
       const nextTabId = sanitizeTabId(msg.tabId) ?? att.tabId;
@@ -4007,6 +4080,7 @@ export class SovereignCellDO extends DurableObject<Env> {
     }
 
     if (msgType === "ephemeral:signal") {
+      if (!this.isWsAttachmentAuthorized(ws, att)) return;
       const topic = String(msg.topic ?? "").trim().slice(0, 64);
       if (!topic) return;
       const roomKey = String(msg.roomKey ?? "#general").slice(0, 128);
@@ -4029,6 +4103,7 @@ export class SovereignCellDO extends DurableObject<Env> {
     }
 
     if (msgType === "chat:typing") {
+      if (!this.isWsAttachmentAuthorized(ws, att)) return;
       const roomKey = String(msg.roomKey ?? "#general").slice(0, 128);
       const typing = Boolean(msg.typing);
       const at = new Date().toISOString();
@@ -4061,6 +4136,7 @@ export class SovereignCellDO extends DurableObject<Env> {
     }
 
     if (msgType === "collab:signal") {
+      if (!this.isWsAttachmentAuthorized(ws, att)) return;
       this.broadcast(
         {
           type: "collab:signal",
@@ -4238,7 +4314,7 @@ export class SovereignCellDO extends DurableObject<Env> {
         return;
       }
       const intentId = String(msg.intentId ?? "");
-      const wsScopes = att.grantedScopes ?? ["read", "write", "admin"];
+      const wsScopes = att.grantedScopes ?? [];
       const needed = requiredScopeForIntent(intentId);
       if (!hasRequiredScope(wsScopes, needed)) {
         ws.send(
@@ -4255,7 +4331,7 @@ export class SovereignCellDO extends DurableObject<Env> {
         att.allowedIntents &&
         att.allowedIntents.length > 0 &&
         !wsScopes.includes("admin") &&
-        !att.allowedIntents.includes(intentId)
+        !matchesScopePattern(att.allowedIntents, intentId)
       ) {
         ws.send(
           JSON.stringify({
@@ -4263,6 +4339,21 @@ export class SovereignCellDO extends DurableObject<Env> {
             requestId,
             ok: false,
             error: `Token is not permitted to dispatch intent "${intentId}".`,
+          }),
+        );
+        return;
+      }
+      if (
+        att.lens?.intents &&
+        att.lens.intents.length > 0 &&
+        !matchesScopePattern(att.lens.intents, intentId)
+      ) {
+        ws.send(
+          JSON.stringify({
+            type: "intent:ack",
+            requestId,
+            ok: false,
+            error: `ScopeLens does not permit intent "${intentId}".`,
           }),
         );
         return;
@@ -4282,6 +4373,7 @@ export class SovereignCellDO extends DurableObject<Env> {
           typeof msg.idempotencyKey === "string" && msg.idempotencyKey.trim()
             ? msg.idempotencyKey.trim()
             : undefined,
+        ...(att.lens ? { lens: att.lens } : {}),
         callerIsAdmin: isWsAdmin,
         actor: {
           id: wsActorId,

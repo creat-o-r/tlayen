@@ -277,8 +277,8 @@ export async function verifySignedCapabilityGrant(
     return { ok: false, status: 401, error: "Capability grant has been revoked." };
   }
 
-  const now = opts.nowIso ?? new Date().toISOString();
-  if (claims.exp && now > claims.exp) {
+  const nowIso = opts.nowIso ?? new Date().toISOString();
+  if (claims.exp && isIsoExpired(claims.exp, nowIso)) {
     return { ok: false, status: 401, error: "Capability grant has expired." };
   }
 
@@ -342,7 +342,7 @@ export async function verifySignedCapabilityGrant(
     if (revokedSet.has(hop.jti)) {
       return { ok: false, status: 401, error: `Delegation hop #${i} has been revoked.` };
     }
-    if (hop.exp && now > hop.exp) {
+    if (hop.exp && isIsoExpired(hop.exp, nowIso)) {
       return { ok: false, status: 401, error: `Delegation hop #${i} has expired.` };
     }
     const hopOk = await verifyCanonicalMaterial(
@@ -389,6 +389,26 @@ export async function verifySignedCapabilityGrant(
   };
 }
 
+export function constantTimeEqual(a: string, b: string): boolean {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const maxLen = Math.max(a.length, b.length);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < maxLen; i += 1) {
+    const ca = i < a.length ? a.charCodeAt(i) : 0;
+    const cb = i < b.length ? b.charCodeAt(i) : 0;
+    diff |= ca ^ cb;
+  }
+  return diff === 0;
+}
+
+export function isIsoExpired(expIso: string, nowIso?: string): boolean {
+  const expMs = Date.parse(expIso);
+  if (!Number.isFinite(expMs)) return true; // fail closed on malformed expiry timestamps
+  const nowMs = nowIso ? Date.parse(nowIso) : Date.now();
+  if (!Number.isFinite(nowMs)) return true;
+  return nowMs > expMs;
+}
+
 export interface StoredAccessToken {
   id: string;
   label: string;
@@ -398,6 +418,7 @@ export interface StoredAccessToken {
   createdAt: string;
   createdBy: string;
   revokedAt: string | null;
+  expiresAt?: string | null;
 }
 
 export interface PublicAccessToken {
@@ -408,6 +429,7 @@ export interface PublicAccessToken {
   createdAt: string;
   createdBy: string;
   revokedAt: string | null;
+  expiresAt?: string | null;
 }
 
 /** JSON/RPC-safe metadata map returned by composable AccessConstraintHooks. */
@@ -615,6 +637,7 @@ export function toPublicAccessToken(token: StoredAccessToken): PublicAccessToken
     createdAt: token.createdAt,
     createdBy: token.createdBy,
     revokedAt: token.revokedAt,
+    ...(token.expiresAt ? { expiresAt: token.expiresAt } : {}),
   };
   if (token.allowedIntents && token.allowedIntents.length > 0) {
     pub.allowedIntents = [...token.allowedIntents];
@@ -699,13 +722,22 @@ export async function evaluateAccess(input: {
 
   if (cleanedToken) {
     const hashed = await hashAccessToken(cleanedToken);
-    const match = input.tokens.find((t) => t.revokedAt === null && t.tokenHash === hashed);
+    const match = input.tokens.find((t) => t.revokedAt === null && constantTimeEqual(t.tokenHash, hashed));
     if (!match) {
       return {
         ok: false,
         status: 401,
         code: "invalid_token",
         error: "Invalid or revoked access token.",
+        scopes: [],
+      };
+    }
+    if (match.expiresAt && isIsoExpired(match.expiresAt, nowIso)) {
+      return {
+        ok: false,
+        status: 401,
+        code: "token_expired",
+        error: "Access token has expired.",
         scopes: [],
       };
     }
