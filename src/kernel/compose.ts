@@ -266,6 +266,7 @@ export function composeApps(apps: AppDef[]): CompiledCellSchema {
         ? entity.rowActionIntents.map((a) => ({ ...a }))
         : undefined,
       archive: entity.archive ? { ...entity.archive } : undefined,
+      liveDraft: entity.liveDraft ? { ...entity.liveDraft } : undefined,
       appliedTraits,
       allFields,
       effectiveListColumns: [],

@@ -49,7 +49,7 @@ import {
   type StoredEnvelope,
 } from "../kernel/envelope";
 import { normalizeHandle, type Principal } from "../kernel/identity";
-import type { CellProjection, CompiledCellSchema, InstalledAppPin } from "../kernel/ir";
+import { findLiveDraftEntity, type CellProjection, type CompiledCellSchema, type InstalledAppPin } from "../kernel/ir";
 import {
   checkEnvelopeAgainstLens,
   filterEnvelopesThroughLens,
@@ -79,6 +79,7 @@ import type { EventCausality, StoredEvent } from "../kernel/storage";
 import { R2ArchiveSink } from "./archive-sinks/r2-sink";
 import { S3ArchiveSink, type S3ArchiveSinkConfig } from "./archive-sinks/s3-sink";
 import { getCellAuthStatus, handleCellAuthOperation } from "./auth-routes";
+import { materializeAcceptedEnvelope } from "./envelope-resolver";
 import { SqliteFactLogStore } from "./sqlite-store";
 import {
   classifyAccessTier,
@@ -592,10 +593,11 @@ export class SovereignCellDO extends DurableObject<Env> {
         });
       }
       if (basePayload.liveDrafts && hasDataRestrictionOnLens(lens)) {
-        if (!lensed.schema.entities["collab.note"]) {
+        const draftEntity = findLiveDraftEntity(lensed.schema);
+        if (!draftEntity) {
           socketPayload.liveDrafts = {};
         } else if (lens?.scopeRefs !== undefined || lens?.where !== undefined) {
-          const noteBucket = lensed.projection.entities["collab.note"] ?? {};
+          const noteBucket = lensed.projection.entities[draftEntity.entityId] ?? {};
           const filteredDrafts: Record<string, LiveDraftRecord> = {};
           for (const [nid, draft] of Object.entries(basePayload.liveDrafts)) {
             if (noteBucket[nid]) filteredDrafts[nid] = draft;
@@ -1860,10 +1862,11 @@ export class SovereignCellDO extends DurableObject<Env> {
         lens: parsedLensAuth.lens,
       });
       if (hasDataRestrictionOnLens(parsedLensAuth.lens)) {
-        if (!schema.entities["collab.note"]) {
+        const draftEntity = findLiveDraftEntity(schema);
+        if (!draftEntity) {
           liveDrafts = {};
         } else if (parsedLensAuth.lens?.scopeRefs !== undefined || parsedLensAuth.lens?.where !== undefined) {
-          const noteBucket = projection.entities["collab.note"] ?? {};
+          const noteBucket = projection.entities[draftEntity.entityId] ?? {};
           const filteredDrafts: Record<string, LiveDraftRecord> = {};
           for (const [nid, draft] of Object.entries(liveDrafts)) {
             if (noteBucket[nid]) filteredDrafts[nid] = draft;
@@ -1982,8 +1985,9 @@ export class SovereignCellDO extends DurableObject<Env> {
         maxAgentHops: input.lens?.maxHops,
         allowExplicitEventId: false,
       });
-      if (!deduplicated && input.intentId === "collab.updateNote") {
-        const noteId = String(input.payload?.id ?? "").trim();
+      const draftEntity = findLiveDraftEntity(engine.schema);
+      if (!deduplicated && draftEntity && input.intentId === draftEntity.updateIntentId) {
+        const noteId = String(input.payload?.[draftEntity.idField] ?? "").trim();
         if (noteId) {
           this.store.deleteLiveDraft(noteId);
           this.recentOps.delete(noteId);
@@ -3214,17 +3218,22 @@ export class SovereignCellDO extends DurableObject<Env> {
     }
 
     const engine = createCellEngine(id, this.store);
-    const contacts = Object.values(engine.computeProjection().entities["core.contact"] ?? {});
+    const projEntities = engine.computeProjection().entities;
     const senderCanon = normalizeHandle(wire.fromAlias);
-    const matchingContact = contacts.find(
-      (c) =>
-        (senderCanon && normalizeHandle(c.data?.alias) === senderCanon) ||
-        normalizeTargetCellSlug(c.data?.remoteCell) === wire.fromCell,
-    );
-    const pinnedKey =
-      typeof matchingContact?.data?.signingPubKey === "string"
-        ? matchingContact.data.signingPubKey.trim()
-        : undefined;
+    let pinnedKey: string | undefined;
+    for (const [entityId, entityDef] of Object.entries(engine.schema.entities)) {
+      const fieldNames = new Set((entityDef.allFields ?? entityDef.fields).map((f) => f.name));
+      if (!fieldNames.has("signingPubKey") || !fieldNames.has("remoteCell")) continue;
+      const match = Object.values(projEntities[entityId] ?? {}).find(
+        (c) =>
+          (senderCanon && normalizeHandle(c.data?.alias) === senderCanon) ||
+          normalizeTargetCellSlug(c.data?.remoteCell) === wire.fromCell,
+      );
+      if (match && typeof match.data?.signingPubKey === "string") {
+        pinnedKey = match.data.signingPubKey.trim();
+        break;
+      }
+    }
 
     const integrity = await verifyEnvelopeIntegrity(wire, pinnedKey);
     if (!integrity.valid) {
@@ -3375,252 +3384,32 @@ export class SovereignCellDO extends DurableObject<Env> {
       };
     }
 
-    // Accept inbound Envelope: link sender in Directory (if core is installed) & materialize local Fact
+    // Accept inbound Envelope via app-declared AppPackage.envelope materializers
     const actor: Principal = {
       id: parsed.actor?.id?.trim() || `peer:${crypto.randomUUID()}`,
       alias: sanitizeAlias(parsed.actor?.alias ?? `@${id}`),
       role: parsed.isAdmin ? "owner" : "member",
     };
 
-    const isIntentAllowedForCaller = (intentId: string): boolean => {
-      if (requiredScopeForIntent(intentId) === "admin" && !parsed.isAdmin) return false;
-      if (
-        Array.isArray(parsed.allowedIntents) &&
-        parsed.allowedIntents.length > 0 &&
-        !matchesScopePattern(parsed.allowedIntents, intentId)
-      ) {
-        return false;
-      }
-      if (parsed.lens?.intents !== undefined && !matchesScopePattern(parsed.lens.intents, intentId)) {
-        return false;
-      }
-      return true;
-    };
-
     try {
-      let acceptedEventId: string | null = null;
-      const senderNorm = normalizeHandle(env.fromAlias);
-      const partnerHandle =
-        senderNorm && !["@guest", "@peer", "@bootstrap"].includes(senderNorm)
-          ? senderNorm
-          : `@${env.fromCell}`;
-
-      let partnerContactId = "";
-      if (engine.schema.intents["core.createContact"] && isIntentAllowedForCaller("core.createContact")) {
-        const contacts = Object.values(engine.computeProjection().entities["core.contact"] ?? {});
-        const existingContact =
-          contacts.find((c) => normalizeHandle(c.data?.alias) === partnerHandle) ??
-          contacts.find((c) => normalizeTargetCellSlug(c.data?.remoteCell) === env.fromCell);
-
-        if (!existingContact) {
-          const createdContact = await engine.dispatchIntent({
-            intentId: "core.createContact",
-            actor,
-            payload: {
-              alias: partnerHandle,
-              type: "partner",
-              remoteCell: `@${env.fromCell}`,
-              ...(env.verifiedSignature && env.senderPubKey ? { signingPubKey: env.senderPubKey } : {}),
-              notes: `Connected via Envelope from Space @${env.fromCell}.`,
-            },
-          });
-          partnerContactId = createdContact.event.id;
-          acceptedEventId = createdContact.event.id;
-        } else {
-          partnerContactId = existingContact.id;
-          const needsLink = !existingContact.data?.remoteCell;
-          const existingHasKey = Boolean(existingContact.data?.signingPubKey);
-          const needsKey = Boolean(env.verifiedSignature && env.senderPubKey && !existingHasKey);
-          if (
-            (needsLink || needsKey) &&
-            !existingHasKey &&
-            engine.schema.intents["core.updateContact"] &&
-            isIntentAllowedForCaller("core.updateContact")
-          ) {
-            const updatedContact = await engine.dispatchIntent({
-              intentId: "core.updateContact",
-              actor,
-              payload: {
-                contactId: existingContact.id,
-                alias: String(existingContact.data?.alias || partnerHandle),
-                type: String(existingContact.data?.type || "partner"),
-                ...(existingContact.data?.email ? { email: String(existingContact.data.email) } : {}),
-                ...(existingContact.data?.notes ? { notes: String(existingContact.data.notes) } : {}),
-                remoteCell: String(existingContact.data?.remoteCell || `@${env.fromCell}`),
-                ...(env.verifiedSignature && env.senderPubKey
-                  ? { signingPubKey: String(env.senderPubKey) }
-                  : {}),
-              },
-            });
-            acceptedEventId = updatedContact.event.id;
-          }
-        }
+      const matRes = await materializeAcceptedEnvelope({
+        cellId: id,
+        envelope: env,
+        actor,
+        engine,
+        registry: APP_REGISTRY,
+        isAdmin: Boolean(parsed.isAdmin),
+        allowedIntents: parsed.allowedIntents,
+        lens: parsed.lens,
+      });
+      if (!matRes.ok) {
+        return {
+          ok: false,
+          status: matRes.status,
+          body: JSON.stringify({ ok: false, error: matRes.error }),
+        };
       }
-
-      if (env.kind !== "contact-card") {
-        const targetIntent = env.suggestedIntentId || "";
-        const safeEnvelopeIntents = APP_REGISTRY.getSafeEnvelopeIntents();
-        if (targetIntent && !safeEnvelopeIntents.has(targetIntent)) {
-          return {
-            ok: false,
-            status: 403,
-            body: JSON.stringify({
-              ok: false,
-              error: `Inbound envelope suggestedIntentId "${targetIntent}" is not permitted.`,
-            }),
-          };
-        }
-        if (targetIntent && !isIntentAllowedForCaller(targetIntent)) {
-          return {
-            ok: false,
-            status: 403,
-            body: JSON.stringify({
-              ok: false,
-              error: `Caller token is not permitted to materialize intent "${targetIntent}".`,
-            }),
-          };
-        }
-        let appliedDirect = false;
-        if (targetIntent && engine.schema.intents[targetIntent]) {
-          const projNow = engine.computeProjection();
-          const payload: Record<string, unknown> = { ...(env.suggestedPayload ?? {}) };
-          let canDispatchTarget = true;
-
-          if (targetIntent === "business.createOrder" || targetIntent === "business.recordExpense") {
-            let units = Object.values(projNow.entities["business.unit"] ?? {});
-            if (
-              units.length === 0 &&
-              engine.schema.intents["business.createUnit"] &&
-              isIntentAllowedForCaller("business.createUnit")
-            ) {
-              await engine.dispatchIntent({
-                intentId: "business.createUnit",
-                actor,
-                payload: {
-                  alias: `@${id}-ops`,
-                  unitKind: "warehouse",
-                  unitCurrency: "USD",
-                  stewardAlias: actor.alias,
-                },
-              });
-              units = Object.values(engine.computeProjection().entities["business.unit"] ?? {});
-            }
-            if (!payload.unitRef && units[0]) {
-              payload.unitRef = units[0].id;
-            }
-            if (targetIntent === "business.createOrder") {
-              payload.counterpartyRef = partnerContactId || partnerHandle;
-            } else {
-              payload.vendorRef = partnerContactId || partnerHandle;
-            }
-            payload.__autoCreateHandle = true;
-          } else if (targetIntent === "trade.createListing") {
-            payload.participantRef = partnerContactId || partnerHandle;
-            payload.__autoCreateHandle = true;
-          } else if (targetIntent === "tour.createBooking") {
-            payload.guestRef = partnerContactId || partnerHandle;
-            payload.guestAlias = payload.guestAlias || partnerHandle;
-            payload.guestCell = payload.guestCell || `@${env.fromCell}`;
-            const stops = Object.values(projNow.entities["tour.stop"] ?? {}).filter((s) => s.data?.archived !== true);
-            const rawStopRef = typeof payload.stopRef === "string" ? payload.stopRef : "";
-            const hasMatchingStop =
-              rawStopRef && stops.some((s) => s.id === rawStopRef || normalizeHandle(s.data?.alias, "#") === normalizeHandle(rawStopRef, "#"));
-            if (!hasMatchingStop) {
-              if (stops[0]) payload.stopRef = stops[0].id;
-              else canDispatchTarget = false;
-            }
-          } else if (targetIntent === "tour.createStop") {
-            payload.hostCell = payload.hostCell || `@${env.fromCell}`;
-            payload.stewardAlias = payload.stewardAlias || partnerHandle;
-            const legs = Object.values(projNow.entities["tour.leg"] ?? {}).filter((l) => l.data?.archived !== true);
-            const rawLegRef = typeof payload.legRef === "string" ? payload.legRef : "";
-            const hasMatchingLeg =
-              rawLegRef && legs.some((l) => l.id === rawLegRef || normalizeHandle(l.data?.alias, "#") === normalizeHandle(rawLegRef, "#"));
-            if (!hasMatchingLeg) {
-              if (legs[0]) payload.legRef = legs[0].id;
-              else canDispatchTarget = false;
-            }
-          } else if (targetIntent === "tour.createHostInvite") {
-            payload.inviterAlias = payload.inviterAlias || partnerHandle;
-            payload.targetCell = payload.targetCell || `@${env.fromCell}`;
-          }
-
-          if (canDispatchTarget) {
-            const applied = await engine.dispatchIntent({
-              intentId: targetIntent,
-              payload,
-              actor,
-            });
-            acceptedEventId = applied.event.id;
-            appliedDirect = true;
-          }
-        }
-
-        if (!appliedDirect) {
-          const sp = env.suggestedPayload ?? {};
-          const detailLines = [
-            `[Accepted ${env.kind} Envelope from ${partnerHandle} · @${env.fromCell}] ${env.summary}`,
-            ...(typeof sp.content === "string" && sp.content.trim() ? [``, sp.content.trim()] : []),
-            ...(typeof sp.arrivalSecrets === "string" && sp.arrivalSecrets.trim() ? [`Arrival: ${sp.arrivalSecrets.trim()}`] : []),
-            ...(typeof sp.notes === "string" && sp.notes.trim() ? [sp.notes.trim()] : []),
-            ...(env.sourceEntityId && env.sourceRecordId
-              ? [`[[embed:@${env.fromCell}/${env.sourceEntityId}:${env.sourceRecordId}]]`]
-              : []),
-          ];
-          const fallbackBody = detailLines.join("\n");
-          const preferNote = env.kind !== "message";
-          const canNote = Boolean(engine.schema.intents["collab.createNote"] && isIntentAllowedForCaller("collab.createNote"));
-          const canChat = Boolean(engine.schema.intents["chat.sendMessage"] && isIntentAllowedForCaller("chat.sendMessage"));
-          const canComment = Boolean(partnerContactId && engine.schema.intents["core.addComment"] && isIntentAllowedForCaller("core.addComment"));
-
-          if (preferNote && canNote) {
-            const noteRes = await engine.dispatchIntent({
-              intentId: "collab.createNote",
-              actor,
-              payload: {
-                alias: `#env-${env.kind}-${env.id.slice(-6)}`,
-                content: fallbackBody,
-              },
-            });
-            acceptedEventId = noteRes.event.id;
-          } else if (canChat) {
-            const msgRes = await engine.dispatchIntent({
-              intentId: "chat.sendMessage",
-              actor,
-              payload: {
-                roomKey: partnerContactId ? `record:core.contact:${partnerContactId}` : "#general",
-                roomLabel: partnerHandle,
-                scopeKind: partnerContactId ? "record" : "workspace",
-                ...(partnerContactId ? { targetEntityId: "core.contact", targetRecordId: partnerContactId } : {}),
-                kind: "message",
-                body: fallbackBody,
-              },
-            });
-            acceptedEventId = msgRes.event.id;
-          } else if (canNote) {
-            const noteRes = await engine.dispatchIntent({
-              intentId: "collab.createNote",
-              actor,
-              payload: {
-                alias: `#env-${env.kind}-${env.id.slice(-6)}`,
-                content: fallbackBody,
-              },
-            });
-            acceptedEventId = noteRes.event.id;
-          } else if (canComment) {
-            const cmRes = await engine.dispatchIntent({
-              intentId: "core.addComment",
-              actor,
-              payload: {
-                targetEntityId: "core.contact",
-                targetRecordId: partnerContactId,
-                body: fallbackBody,
-              },
-            });
-            acceptedEventId = cmRes.event.id;
-          }
-        }
-      }
+      const acceptedEventId = matRes.acceptedEventId;
 
       const accepted: StoredEnvelope = {
         ...env,

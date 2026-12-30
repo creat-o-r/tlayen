@@ -1630,6 +1630,57 @@ export const tourPackage = defineAppPackage({
         };
       },
     ],
+    prepareInboundIntent: async (ctx) => {
+      const nextPayload: Record<string, unknown> = { ...ctx.payload };
+      const projNow = ctx.engine.computeProjection();
+      if (ctx.intentId === "tour.createBooking") {
+        nextPayload.guestRef = ctx.partnerContactId || ctx.partnerHandle;
+        nextPayload.guestAlias = nextPayload.guestAlias || ctx.partnerHandle;
+        nextPayload.guestCell = nextPayload.guestCell || `@${ctx.envelope.fromCell}`;
+        const stops = Object.values(projNow.entities["tour.stop"] ?? {}).filter(
+          (s) => s.data?.archived !== true,
+        );
+        const rawStopRef = typeof nextPayload.stopRef === "string" ? nextPayload.stopRef : "";
+        const hasMatchingStop =
+          rawStopRef &&
+          stops.some(
+            (s) =>
+              s.id === rawStopRef ||
+              normalizeHandle(s.data?.alias, "#") === normalizeHandle(rawStopRef, "#"),
+          );
+        if (!hasMatchingStop) {
+          if (stops[0]) nextPayload.stopRef = stops[0].id;
+          else return { skip: true };
+        }
+        return { ok: true, payload: nextPayload };
+      }
+      if (ctx.intentId === "tour.createStop") {
+        nextPayload.hostCell = nextPayload.hostCell || `@${ctx.envelope.fromCell}`;
+        nextPayload.stewardAlias = nextPayload.stewardAlias || ctx.partnerHandle;
+        const legs = Object.values(projNow.entities["tour.leg"] ?? {}).filter(
+          (l) => l.data?.archived !== true,
+        );
+        const rawLegRef = typeof nextPayload.legRef === "string" ? nextPayload.legRef : "";
+        const hasMatchingLeg =
+          rawLegRef &&
+          legs.some(
+            (l) =>
+              l.id === rawLegRef ||
+              normalizeHandle(l.data?.alias, "#") === normalizeHandle(rawLegRef, "#"),
+          );
+        if (!hasMatchingLeg) {
+          if (legs[0]) nextPayload.legRef = legs[0].id;
+          else return { skip: true };
+        }
+        return { ok: true, payload: nextPayload };
+      }
+      if (ctx.intentId === "tour.createHostInvite") {
+        nextPayload.inviterAlias = nextPayload.inviterAlias || ctx.partnerHandle;
+        nextPayload.targetCell = nextPayload.targetCell || `@${ctx.envelope.fromCell}`;
+        return { ok: true, payload: nextPayload };
+      }
+      return null;
+    },
   },
   seedIntents: TOUR_SEED_INTENTS,
 });

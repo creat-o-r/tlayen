@@ -897,6 +897,17 @@ export const tradePackage = defineAppPackage({
         };
       },
     ],
+    prepareInboundIntent: async (ctx) => {
+      if (ctx.intentId !== "trade.createListing") return null;
+      return {
+        ok: true,
+        payload: {
+          ...ctx.payload,
+          participantRef: ctx.partnerContactId || ctx.partnerHandle,
+          __autoCreateHandle: true,
+        },
+      };
+    },
   },
   seedIntents: [
     {

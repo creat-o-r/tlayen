@@ -317,6 +317,17 @@ export interface SandboxViolation {
   reason: string;
 }
 
+export interface LiveDraftConfig {
+  /** Intent ID whose commit clears the live collaborative draft and OT history */
+  updateIntentId: string;
+  /** Field storing the record alias/title (default "alias") */
+  aliasField?: string;
+  /** Field storing the collaborative text body (default "content") */
+  contentField?: string;
+  /** Payload key identifying the record ID on updateIntentId (default "id") */
+  idField?: string;
+}
+
 export interface EntityDef {
   id: string;
   appId?: string;
@@ -336,6 +347,8 @@ export interface EntityDef {
   actionIntentIds?: readonly string[];
   rowActionIntents?: readonly EntityRowActionDef[];
   archive?: EntityArchiveDef;
+  /** Declarative live keystroke draft / OT support (removes hardcoded app names from runtime) */
+  liveDraft?: LiveDraftConfig;
 }
 
 export type FeedVisibility = "card" | "milestone" | "quiet" | "hidden";
@@ -718,6 +731,28 @@ export const KERNEL_INTENTS: CompiledIntent[] = [
     ],
   },
 ];
+
+export interface ResolvedLiveDraftEntity {
+  entityId: string;
+  updateIntentId: string;
+  aliasField: string;
+  contentField: string;
+  idField: string;
+}
+
+export function findLiveDraftEntity(schema: CompiledCellSchema): ResolvedLiveDraftEntity | null {
+  for (const entity of Object.values(schema.entities)) {
+    if (!entity.liveDraft) continue;
+    return {
+      entityId: entity.id,
+      updateIntentId: entity.liveDraft.updateIntentId,
+      aliasField: entity.liveDraft.aliasField ?? "alias",
+      contentField: entity.liveDraft.contentField ?? "content",
+      idField: entity.liveDraft.idField ?? "id",
+    };
+  }
+  return null;
+}
 
 export function defineApp<const T extends AppDef>(def: T): T {
   return def;

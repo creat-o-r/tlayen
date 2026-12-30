@@ -11,6 +11,7 @@ import {
   normalizeHandle,
   parseHandleSet,
 } from "../kernel/identity";
+import { normalizeTargetCellSlug } from "../kernel/envelope";
 import { defineApp, defineEntity, defineIntent, defineTrait, type EntityRecord } from "../kernel/ir";
 import { defineAppPackage } from "../kernel/registry";
 
@@ -621,6 +622,85 @@ export const coreContactsPackage = defineAppPackage({
               : `Federated handle linked to Space @${input.fromCell}.`,
           },
         };
+      },
+    ],
+    linkSender: async (ctx) => {
+      const { engine, envelope, partnerHandle, actor, isIntentAllowed } = ctx;
+      if (!engine.schema.intents["core.createContact"] || !isIntentAllowed("core.createContact")) {
+        return {};
+      }
+      const contacts = Object.values(engine.computeProjection().entities["core.contact"] ?? {});
+      const existingContact =
+        contacts.find((c) => normalizeHandle(c.data?.alias) === partnerHandle) ??
+        contacts.find((c) => normalizeTargetCellSlug(c.data?.remoteCell) === envelope.fromCell);
+
+      if (!existingContact) {
+        const createdContact = await engine.dispatchIntent({
+          intentId: "core.createContact",
+          actor,
+          payload: {
+            alias: partnerHandle,
+            type: "partner",
+            remoteCell: `@${envelope.fromCell}`,
+            ...(envelope.verifiedSignature && envelope.senderPubKey
+              ? { signingPubKey: envelope.senderPubKey }
+              : {}),
+            notes: `Connected via Envelope from Space @${envelope.fromCell}.`,
+          },
+        });
+        return { partnerId: createdContact.event.id, eventId: createdContact.event.id };
+      }
+
+      const needsLink = !existingContact.data?.remoteCell;
+      const existingHasKey = Boolean(existingContact.data?.signingPubKey);
+      const needsKey = Boolean(envelope.verifiedSignature && envelope.senderPubKey && !existingHasKey);
+      if (
+        (needsLink || needsKey) &&
+        !existingHasKey &&
+        engine.schema.intents["core.updateContact"] &&
+        isIntentAllowed("core.updateContact")
+      ) {
+        const updatedContact = await engine.dispatchIntent({
+          intentId: "core.updateContact",
+          actor,
+          payload: {
+            contactId: existingContact.id,
+            alias: String(existingContact.data?.alias || partnerHandle),
+            type: String(existingContact.data?.type || "partner"),
+            ...(existingContact.data?.email ? { email: String(existingContact.data.email) } : {}),
+            ...(existingContact.data?.notes ? { notes: String(existingContact.data.notes) } : {}),
+            remoteCell: String(existingContact.data?.remoteCell || `@${envelope.fromCell}`),
+            ...(envelope.verifiedSignature && envelope.senderPubKey
+              ? { signingPubKey: String(envelope.senderPubKey) }
+              : {}),
+          },
+        });
+        return { partnerId: existingContact.id, eventId: updatedContact.event.id };
+      }
+      return { partnerId: existingContact.id };
+    },
+    fallbackMaterializers: [
+      {
+        priority: 40,
+        materialize: async (ctx) => {
+          if (
+            !ctx.partnerContactId ||
+            !ctx.engine.schema.intents["core.addComment"] ||
+            !ctx.isIntentAllowed("core.addComment")
+          ) {
+            return null;
+          }
+          const cmRes = await ctx.engine.dispatchIntent({
+            intentId: "core.addComment",
+            actor: ctx.actor,
+            payload: {
+              targetEntityId: "core.contact",
+              targetRecordId: ctx.partnerContactId,
+              body: ctx.fallbackBody,
+            },
+          });
+          return cmRes.event.id;
+        },
       },
     ],
   },

@@ -53,6 +53,7 @@ import {
   type EnvelopeKind,
   type StoredEnvelope,
 } from "../kernel/envelope";
+import { findLiveDraftEntity } from "../kernel/ir";
 import {
   checkEnvelopeAgainstLens,
   filterEventsThroughLens,
@@ -82,6 +83,7 @@ import {
   type AppStreamRecord,
 } from "./app-storage";
 import { getCellAuthStatus, handleCellAuthOperation } from "./auth-routes";
+import { materializeAcceptedEnvelope } from "./envelope-resolver";
 import {
   createJsonDomainResolver,
   isProtectedRootCell,
@@ -562,8 +564,9 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
               lockedWorkspaceNonAdmin: cell.accessMode !== "open" && !input.callerIsAdmin,
               allowExplicitEventId: false,
             });
-            if (!res.deduplicated && input.intentId === "collab.updateNote") {
-              const noteId = String(input.payload?.id ?? "").trim();
+            const draftEntity = findLiveDraftEntity(cell.engine.schema);
+            if (!res.deduplicated && draftEntity && input.intentId === draftEntity.updateIntentId) {
+              const noteId = String(input.payload?.[draftEntity.idField] ?? "").trim();
               if (noteId) {
                 cell.liveDrafts.delete(noteId);
                 cell.recentOps.delete(noteId);
@@ -793,13 +796,14 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
         Boolean(auth?.authenticated && auth.scopes?.includes("admin")));
 
     const liveDrafts: Record<string, LiveDraftRecord> = {};
-    if (!hasRestrictedLens || schema.entities["collab.note"]) {
+    const draftEntity = findLiveDraftEntity(schema);
+    if (draftEntity) {
       for (const [noteId, draft] of cell.liveDrafts.entries()) {
         if (
           hasRestrictedLens &&
           activeLens &&
           (activeLens.scopeRefs !== undefined || activeLens.where !== undefined) &&
-          !projection.entities["collab.note"]?.[noteId]
+          !projection.entities[draftEntity.entityId]?.[noteId]
         ) {
           continue;
         }
@@ -1517,16 +1521,87 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       const cell = getCell(cellId);
       const auth = await authorizeCell(cell, "write", request.headers, url);
       if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
-      const body = (await request.json().catch(() => ({}))) as { action?: string; status?: string };
+      const body = (await request.json().catch(() => ({}))) as {
+        action?: string;
+        status?: string;
+        actor?: { id?: string; alias?: string };
+      };
       return runSerializedWrite(cell, async () => {
         const envItem = cell.envelopes.find((e) => e.id === envId);
         if (!envItem) return jsonResponse({ ok: false, error: "Envelope not found." }, 404);
+        if (envItem.direction !== "inbound") {
+          return jsonResponse({ ok: false, error: "Only inbound envelopes can be resolved." }, 400);
+        }
+        if (envItem.status !== "pending") {
+          return jsonResponse({ ok: false, error: `Envelope is already ${envItem.status}.` }, 409);
+        }
+        if (auth.lens) {
+          const envCheck = checkEnvelopeAgainstLens({
+            direction: "resolve",
+            localCellId: cell.id,
+            remoteCellId: envItem.fromCell,
+            sourceEntityId: envItem.sourceEntityId,
+            sourceRecordId: envItem.sourceRecordId,
+            suggestedIntentId: envItem.suggestedIntentId,
+            suggestedPayload: envItem.suggestedPayload,
+            fullSchema: cell.engine.schema,
+            fullProjection: cell.engine.computeProjection(),
+            lens: auth.lens,
+          });
+          if (!envCheck.ok) {
+            return jsonResponse({ ok: false, error: envCheck.message }, 403);
+          }
+        }
+        const resolvedAt = new Date().toISOString();
         const isReject = body.action === "reject" || body.status === "rejected";
-        envItem.status = isReject ? "rejected" : "accepted";
-        envItem.resolvedAt = new Date().toISOString();
-        persistCellSecurity(cell);
-        broadcastCellSync(cell);
-        return jsonResponse({ ok: true, envelope: envItem });
+        if (isReject) {
+          envItem.status = "rejected";
+          envItem.resolvedAt = resolvedAt;
+          persistCellSecurity(cell);
+          broadcastCellSync(cell);
+          const state = await buildState(cell, auth);
+          return jsonResponse({ ok: true, envelope: envItem, state });
+        }
+        const isAdmin =
+          cell.accessMode === "open" || Boolean(auth.authenticated && auth.scopes?.includes("admin"));
+        const safeAlias =
+          auth.authenticated && auth.principalAlias
+            ? auth.principalAlias
+            : sanitizeAlias(body.actor?.alias ?? `@${cell.id}`);
+        try {
+          const matRes = await materializeAcceptedEnvelope({
+            cellId: cell.id,
+            envelope: envItem,
+            actor: {
+              id: body.actor?.id?.trim() || `peer:${crypto.randomUUID()}`,
+              alias: safeAlias,
+              role: isAdmin ? "owner" : "member",
+            },
+            engine: cell.engine,
+            registry: APP_REGISTRY,
+            isAdmin,
+            allowedIntents: auth.allowedIntents,
+            lens: auth.lens,
+          });
+          if (!matRes.ok) {
+            return jsonResponse({ ok: false, error: matRes.error }, matRes.status);
+          }
+          envItem.status = "accepted";
+          envItem.acceptedEventId = matRes.acceptedEventId;
+          envItem.resolvedAt = resolvedAt;
+          persistCellSecurity(cell);
+          broadcastCellSync(cell);
+          const state = await buildState(cell, auth);
+          return jsonResponse({ ok: true, envelope: envItem, state });
+        } catch (err) {
+          return jsonResponse(
+            {
+              ok: false,
+              error: err instanceof Error ? err.message : "Failed to materialize accepted envelope.",
+            },
+            400,
+          );
+        }
       });
     }
 
@@ -2055,8 +2130,11 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
               lockedWorkspaceNonAdmin: cell.accessMode !== "open" && !isAuthenticatedAdmin,
               allowExplicitEventId: false,
             });
-            if (!res.deduplicated && intentId === "collab.updateNote") {
-              const noteId = String((body.payload as Record<string, unknown> | undefined)?.id ?? "").trim();
+            const draftEntity = findLiveDraftEntity(engine.schema);
+            if (!res.deduplicated && draftEntity && intentId === draftEntity.updateIntentId) {
+              const noteId = String(
+                (body.payload as Record<string, unknown> | undefined)?.[draftEntity.idField] ?? "",
+              ).trim();
               if (noteId) {
                 cell.liveDrafts.delete(noteId);
                 cell.recentOps.delete(noteId);

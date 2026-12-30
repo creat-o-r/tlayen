@@ -497,7 +497,24 @@ describe("Slice 1D: Runtime Hardening (Verified importBundle, Persistent node:sq
       );
       expect(sendRes.status).toBe(201);
       const dst = host.getCell("dst-cell");
-      expect(dst.envelopes.filter((e) => e.direction === "inbound")).toHaveLength(1);
+      await installApps(dst.engine, ["core", "collab"], ACTOR);
+      const inboundList = dst.envelopes.filter((e) => e.direction === "inbound");
+      expect(inboundList).toHaveLength(1);
+      const resolveRes = await host.handleRequest(
+        new Request(`http://local/api/cells/dst-cell/envelopes/${inboundList[0].id}/resolve`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "accept" }),
+        }),
+      );
+      expect(resolveRes.status).toBe(200);
+      const resolvedJson = (await resolveRes.json()) as {
+        ok: boolean;
+        envelope: { status: string; acceptedEventId: string | null };
+      };
+      expect(resolvedJson.ok).toBe(true);
+      expect(resolvedJson.envelope.status).toBe("accepted");
+      expect(resolvedJson.envelope.acceptedEventId).toBeTruthy();
 
       host.closeAll();
     } finally {

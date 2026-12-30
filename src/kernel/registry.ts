@@ -3,8 +3,9 @@
  * Pure package catalog + dependency resolution. Zero Cloudflare, HTTP, SQL, or DOM dependencies.
  */
 
-import type { AppRuntimeHandler, TypedAppRuntimeHandler } from "./engine";
+import type { AppRuntimeHandler, CellEngine, TypedAppRuntimeHandler } from "./engine";
 import type { EnvelopeTranslator } from "./envelope";
+import type { Principal } from "./identity";
 import type {
   AppDef,
   CellProjection,
@@ -14,10 +15,50 @@ import type {
 } from "./ir";
 import type { StoredEvent } from "./storage";
 
+export interface EnvelopeMaterializeContext {
+  cellId: string;
+  envelope: {
+    id: string;
+    kind: string;
+    fromCell: string;
+    fromAlias: string;
+    summary: string;
+    suggestedIntentId?: string;
+    suggestedPayload?: Record<string, unknown>;
+    sourceEntityId?: string;
+    sourceRecordId?: string;
+    verifiedSignature?: boolean;
+    senderPubKey?: string;
+  };
+  partnerHandle: string;
+  partnerContactId: string;
+  actor: Principal;
+  engine: CellEngine;
+  isIntentAllowed(intentId: string): boolean;
+}
+
+export interface EnvelopeFallbackSpec {
+  /** Lower numbers run first for matching kinds (default 100) */
+  priority: number;
+  /** Return null/undefined to decline and let the next fallback run */
+  materialize(ctx: EnvelopeMaterializeContext & { fallbackBody: string }): Promise<string | null>;
+}
+
 export interface AppEnvelopeConfig {
   safeIntents?: readonly string[];
   translators?: readonly EnvelopeTranslator[];
   fallbackTranslators?: readonly EnvelopeTranslator[];
+  /** Optional sender-linking hook invoked before materializing inbound envelopes */
+  linkSender?(ctx: Omit<EnvelopeMaterializeContext, "partnerContactId">): Promise<{
+    partnerId?: string;
+    eventId?: string | null;
+  }>;
+  /** Optional payload preparation hook executed before dispatching suggestedIntentId */
+  prepareInboundIntent?(
+    ctx: EnvelopeMaterializeContext & { intentId: string; payload: Record<string, unknown> },
+  ): Promise<{ ok: true; payload: Record<string, unknown> } | { skip: true } | null>;
+  /** Optional fallback materializers when no direct suggestedIntentId applies */
+  fallbackMaterializers?: readonly EnvelopeFallbackSpec[];
 }
 
 export interface SurfacePageMeta {
@@ -167,6 +208,39 @@ export class AppRegistry {
       }
     }
     return [...primary, ...fallback];
+  }
+
+  getEnvelopeSenderLinkers(): Array<NonNullable<AppEnvelopeConfig["linkSender"]>> {
+    const out: Array<NonNullable<AppEnvelopeConfig["linkSender"]>> = [];
+    for (const pkg of this.packages.values()) {
+      if (pkg.envelope?.linkSender) out.push(pkg.envelope.linkSender);
+    }
+    return out;
+  }
+
+  getEnvelopeIntentPreparer(
+    intentId: string,
+  ): NonNullable<AppEnvelopeConfig["prepareInboundIntent"]> | undefined {
+    for (const pkg of this.packages.values()) {
+      if (
+        pkg.envelope?.prepareInboundIntent &&
+        pkg.def.intents?.some((i) => i.id === intentId)
+      ) {
+        return pkg.envelope.prepareInboundIntent;
+      }
+    }
+    return undefined;
+  }
+
+  getEnvelopeFallbackMaterializers(): EnvelopeFallbackSpec[] {
+    const out: EnvelopeFallbackSpec[] = [];
+    for (const pkg of this.packages.values()) {
+      if (pkg.envelope?.fallbackMaterializers?.length) {
+        out.push(...pkg.envelope.fallbackMaterializers);
+      }
+    }
+    out.sort((a, b) => a.priority - b.priority);
+    return out;
   }
 
   listCatalog(): AppCatalogEntry[] {

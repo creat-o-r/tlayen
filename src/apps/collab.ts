@@ -29,6 +29,12 @@ export const collabApp = defineApp({
       traits: ["core.aliased", "core.timestamped", "core.commentable"],
       viewMode: "notes",
       createIntentId: "collab.createNote",
+      liveDraft: {
+        updateIntentId: "collab.updateNote",
+        aliasField: "alias",
+        contentField: "content",
+        idField: "id",
+      },
       fields: [
         {
           name: "tag",
@@ -149,6 +155,46 @@ export const collabPackage = defineAppPackage({
             content: lines.join("\n"),
           },
         };
+      },
+    ],
+    fallbackMaterializers: [
+      {
+        priority: 10,
+        materialize: async (ctx) => {
+          if (ctx.envelope.kind === "message") return null;
+          if (!ctx.engine.schema.intents["collab.createNote"] || !ctx.isIntentAllowed("collab.createNote")) {
+            return null;
+          }
+          const noteRes = await ctx.engine.dispatchIntent({
+            intentId: "collab.createNote",
+            actor: ctx.actor,
+            payload: {
+              alias: `#env-${ctx.envelope.kind}-${ctx.envelope.id.slice(-6)}`,
+              tag: "guide",
+              content: ctx.fallbackBody,
+            },
+          });
+          return noteRes.event.id;
+        },
+      },
+      {
+        priority: 30,
+        materialize: async (ctx) => {
+          if (ctx.envelope.kind !== "message") return null;
+          if (!ctx.engine.schema.intents["collab.createNote"] || !ctx.isIntentAllowed("collab.createNote")) {
+            return null;
+          }
+          const noteRes = await ctx.engine.dispatchIntent({
+            intentId: "collab.createNote",
+            actor: ctx.actor,
+            payload: {
+              alias: `#env-${ctx.envelope.kind}-${ctx.envelope.id.slice(-6)}`,
+              tag: "guide",
+              content: ctx.fallbackBody,
+            },
+          });
+          return noteRes.event.id;
+        },
       },
     ],
   },

@@ -776,6 +776,40 @@ export const businessPackage = defineAppPackage({
         };
       },
     ],
+    prepareInboundIntent: async (ctx) => {
+      if (ctx.intentId !== "business.createOrder" && ctx.intentId !== "business.recordExpense") {
+        return null;
+      }
+      const nextPayload: Record<string, unknown> = { ...ctx.payload };
+      let units = Object.values(ctx.engine.computeProjection().entities["business.unit"] ?? {});
+      if (
+        units.length === 0 &&
+        ctx.engine.schema.intents["business.createUnit"] &&
+        ctx.isIntentAllowed("business.createUnit")
+      ) {
+        await ctx.engine.dispatchIntent({
+          intentId: "business.createUnit",
+          actor: ctx.actor,
+          payload: {
+            alias: `@${ctx.cellId}-ops`,
+            unitKind: "warehouse",
+            unitCurrency: "USD",
+            stewardAlias: ctx.actor.alias,
+          },
+        });
+        units = Object.values(ctx.engine.computeProjection().entities["business.unit"] ?? {});
+      }
+      if (!nextPayload.unitRef && units[0]) {
+        nextPayload.unitRef = units[0].id;
+      }
+      if (ctx.intentId === "business.createOrder") {
+        nextPayload.counterpartyRef = ctx.partnerContactId || ctx.partnerHandle;
+      } else {
+        nextPayload.vendorRef = ctx.partnerContactId || ctx.partnerHandle;
+      }
+      nextPayload.__autoCreateHandle = true;
+      return { ok: true, payload: nextPayload };
+    },
   },
   seedIntents: [
     {

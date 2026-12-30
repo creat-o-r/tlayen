@@ -625,6 +625,31 @@ export const chatPackage = defineAppPackage({
         };
       },
     ],
+    fallbackMaterializers: [
+      {
+        priority: 20,
+        materialize: async (ctx) => {
+          if (!ctx.engine.schema.intents["chat.sendMessage"] || !ctx.isIntentAllowed("chat.sendMessage")) {
+            return null;
+          }
+          const msgRes = await ctx.engine.dispatchIntent({
+            intentId: "chat.sendMessage",
+            actor: ctx.actor,
+            payload: {
+              roomKey: ctx.partnerContactId ? `record:core.contact:${ctx.partnerContactId}` : "#general",
+              roomLabel: ctx.partnerHandle,
+              scopeKind: ctx.partnerContactId ? "record" : "workspace",
+              ...(ctx.partnerContactId
+                ? { targetEntityId: "core.contact", targetRecordId: ctx.partnerContactId }
+                : {}),
+              kind: "message",
+              body: ctx.fallbackBody,
+            },
+          });
+          return msgRes.event.id;
+        },
+      },
+    ],
   },
   seedIntents: [
     {

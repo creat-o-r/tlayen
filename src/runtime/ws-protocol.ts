@@ -20,7 +20,7 @@ import {
   type LiveDraftRecord,
   type TextPatchOp,
 } from "../kernel/collab-text";
-import type { CellProjection, CompiledCellSchema } from "../kernel/ir";
+import { findLiveDraftEntity, type CellProjection, type CompiledCellSchema } from "../kernel/ir";
 import {
   checkIntentAgainstLens,
   hasDataRestrictionOnLens,
@@ -739,7 +739,8 @@ export async function handleWsMessage(
       return;
     }
     const { schema: patchSchema, computeProjection } = deps.getSchemaAndProjection();
-    if (!patchSchema.entities["collab.note"]) return;
+    const draftEntity = findLiveDraftEntity(patchSchema);
+    if (!draftEntity) return;
     let lazyPatchProj: CellProjection | null = null;
     const getPatchProjection = () => {
       if (!lazyPatchProj) lazyPatchProj = computeProjection();
@@ -752,17 +753,17 @@ export async function handleWsMessage(
     if (
       Array.isArray(att.allowedIntents) &&
       att.allowedIntents.length > 0 &&
-      !matchesScopePattern(att.allowedIntents, "collab.updateNote")
+      !matchesScopePattern(att.allowedIntents, draftEntity.updateIntentId)
     ) {
       deps.transport.send(
         sessionId,
-        JSON.stringify({ type: "error", error: "Token is not permitted to edit notes." }),
+        JSON.stringify({ type: "error", error: "Token is not permitted to edit live drafts." }),
       );
       return;
     }
     if (att.lens) {
       const lensCheck = checkIntentAgainstLens(
-        { intentId: "collab.updateNote", payload: { id: noteId } },
+        { intentId: draftEntity.updateIntentId, payload: { [draftEntity.idField]: noteId } },
         patchSchema,
         getPatchProjection().entities,
         att.lens,
@@ -782,11 +783,11 @@ export async function handleWsMessage(
 
     let draft = deps.drafts.get(noteId);
     if (!draft) {
-      const committed = getPatchProjection().entities["collab.note"]?.[noteId];
+      const committed = getPatchProjection().entities[draftEntity.entityId]?.[noteId];
       draft = {
         noteId,
-        alias: String(committed?.data.alias ?? "#note"),
-        content: String(committed?.data.content ?? ""),
+        alias: String(committed?.data[draftEntity.aliasField] ?? "#note"),
+        content: String(committed?.data[draftEntity.contentField] ?? ""),
         rev: 0,
         updatedBy: att.alias,
         updatedAt: new Date().toISOString(),
@@ -858,10 +859,10 @@ export async function handleWsMessage(
           scopes: peerAtt.grantedScopes,
           allowedIntents: peerAtt.allowedIntents,
         });
-        if (!peerLensed.schema.entities["collab.note"]) continue;
+        if (!peerLensed.schema.entities[draftEntity.entityId]) continue;
         if (
           (peerAtt.lens.scopeRefs !== undefined || peerAtt.lens.where !== undefined) &&
-          !peerLensed.projection.entities["collab.note"]?.[noteId]
+          !peerLensed.projection.entities[draftEntity.entityId]?.[noteId]
         ) {
           continue;
         }
