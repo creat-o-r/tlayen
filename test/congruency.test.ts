@@ -797,7 +797,6 @@ describe("Cross-Layer Congruency Guard", () => {
     for (const fileName of fs.readdirSync(kernelDir).filter((f) => f.endsWith(".ts")).sort()) {
       const code = fs.readFileSync(path.join(kernelDir, fileName), "utf8");
       for (const id of appPrefixes) {
-        if (id === "core") continue;
         const re = new RegExp(`["']${id}\\.[a-zA-Z0-9_]+["']`, "g");
         if (re.test(code)) {
           issues.push(`Circle 0 leak: src/kernel/${fileName} references "${id}.*"`);

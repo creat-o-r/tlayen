@@ -91,6 +91,10 @@ function nodeHeadersToWebHeaders(rawHeaders) {
 
 function shouldEvictEntry(entry, rule) {
   if (rule.all) return true;
+  if (rule.sessionId && entry.sessionId === rule.sessionId) return true;
+  if (rule.deviceId && (entry.deviceId === rule.deviceId || entry.auth?.deviceDid === rule.deviceId)) {
+    return true;
+  }
   if (rule.requireAuthenticated && !entry.auth?.authenticated) return true;
   if (rule.revokedTokenId && entry.auth?.tokenId === rule.revokedTokenId) return true;
   if (

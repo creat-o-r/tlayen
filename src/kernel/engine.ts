@@ -11,8 +11,6 @@ import {
   computeEventHash,
   computePayloadDigest,
   createEventId,
-  isValidEncryptionPubKeyFormat,
-  isValidSigningPubKeyFormat,
   normalizeHandle,
   parseHandleSet,
   verifyIntentClaim,
@@ -84,10 +82,18 @@ export interface ProjectionContext {
 export interface HandleKeyContribution {
   /** Signing public keys (p256_...) an app vouches for on behalf of the given handles. */
   trusted: string[];
+  /** Optional subset of `trusted` permitted to mint capability grants (defaults to `trusted` when omitted). */
+  grantIssuers?: string[];
   /** Signing public keys an app has explicitly revoked (blocked for every handle). */
   revoked: string[];
   /** Opaque device identifiers whose live sessions should be severed. */
   revokedDeviceIds?: string[];
+}
+
+export interface AutoCreateHandleSpec {
+  intentId: string;
+  appId: string;
+  payload: Record<string, unknown>;
 }
 
 export interface IntentGuardContext {
@@ -101,6 +107,12 @@ export interface IntentGuardContext {
   /** Canonical handle plus any previousAliases resolved for the acting principal. */
   actorHandles: ReadonlySet<string>;
   entities: Record<string, Record<string, EntityRecord>>;
+  /** Optional explicit event ID (trusted internal/seed callers only). */
+  explicitEventId?: string;
+  /** Optional helper to resolve authorized signing keys for any handle (across all installed apps). */
+  getAuthorizedKeysForHandle?: (handle: string) => ReadonlySet<string>;
+  /** Optional helper to read all capability-grant issuer public keys (across all installed apps). */
+  getGrantIssuers?: () => ReadonlySet<string>;
 }
 
 export interface AppRuntimeHandler {
@@ -120,6 +132,13 @@ export interface AppRuntimeHandler {
     entities: Record<string, Record<string, EntityRecord>>,
   ): HandleKeyContribution;
   /**
+   * Optional: expand a handle into its canonical + prior/alias handles for key-binding resolution.
+   */
+  resolveHandleAliases?(
+    handle: string,
+    entities: Record<string, Record<string, EntityRecord>>,
+  ): string[];
+  /**
    * Optional: let a self-signed bootstrap intent through even when the actor's handle already
    * has bound keys (e.g. a new device asking to be paired). Must only return true for intents
    * that cannot grant trust by themselves.
@@ -127,6 +146,13 @@ export interface AppRuntimeHandler {
   isBootstrapRequest?(ctx: IntentGuardContext): boolean;
   /** Optional: app-level authorization/validation; throw IntentValidationError to reject. */
   guardIntent?(ctx: IntentGuardContext): void;
+  /** Optional: app-level payload normalization/uniqueness checks run before ref resolution and append. */
+  normalizeIntentPayload?(ctx: IntentGuardContext): Record<string, unknown> | void;
+  /** Optional: return an intent spec to auto-create an unknown handle referenced by `type: "ref"`. */
+  autoCreateHandleIntent?(
+    handle: string,
+    targetEntityIds: readonly string[],
+  ): AutoCreateHandleSpec | null;
 }
 
 export const MAX_AGENT_HOP_DEPTH = 8;
@@ -190,8 +216,17 @@ export interface TypedAppRuntimeHandler<TDef extends AppDef> {
     handles: ReadonlySet<string> | null,
     entities: Record<string, Record<string, EntityRecord>>,
   ): HandleKeyContribution;
+  resolveHandleAliases?(
+    handle: string,
+    entities: Record<string, Record<string, EntityRecord>>,
+  ): string[];
   isBootstrapRequest?(ctx: TypedIntentGuardContext<TDef>): boolean;
   guardIntent?(ctx: TypedIntentGuardContext<TDef>): void;
+  normalizeIntentPayload?(ctx: TypedIntentGuardContext<TDef>): Record<string, unknown> | void;
+  autoCreateHandleIntent?(
+    handle: string,
+    targetEntityIds: readonly string[],
+  ): AutoCreateHandleSpec | null;
 }
 
 export function defineAppHandler<const TDef extends AppDef>(
@@ -756,8 +791,8 @@ export class CellEngine {
   }
 
   /**
-   * App-agnostic signing-key posture across all handles: keys pinned on core.contact plus any
-   * trusted/revoked keys contributed by installed apps via `contributeHandleKeys`.
+   * App-agnostic signing-key posture across all handles: merges trusted, grantIssuers,
+   * and revoked keys contributed by installed apps via `contributeHandleKeys`.
    */
   collectSigningKeyPosture(): {
     trusted: string[];
@@ -773,25 +808,11 @@ export class CellEngine {
     for (const h of this.getInstalledHandlers()) {
       const c = h.contributeHandleKeys?.(null, entities);
       if (!c) continue;
-      c.trusted.forEach((k) => {
-        trusted.add(k);
-        grantIssuers.add(k);
-      });
+      for (const k of c.trusted) trusted.add(k);
+      const issuers = c.grantIssuers !== undefined ? c.grantIssuers : c.trusted;
+      for (const k of issuers) grantIssuers.add(k);
       c.revoked.forEach((k) => revoked.add(k));
       (c.revokedDeviceIds ?? []).forEach((d) => revokedDeviceIds.add(d));
-    }
-    const externalTypes = new Set(["customer", "supplier", "partner"]);
-    for (const rec of Object.values(entities["core.contact"] ?? {})) {
-      if (rec.data?.archived === true) continue;
-      const pk = typeof rec.data?.signingPubKey === "string" ? rec.data.signingPubKey.trim() : "";
-      if (!pk) continue;
-      trusted.add(pk);
-      const hasRemoteCell =
-        typeof rec.data?.remoteCell === "string" && rec.data.remoteCell.trim().length > 0;
-      const contactType = String(rec.data?.type ?? "peer").toLowerCase();
-      if (!hasRemoteCell && !externalTypes.has(contactType)) {
-        grantIssuers.add(pk);
-      }
     }
     for (const k of revoked) {
       trusted.delete(k);
@@ -1013,7 +1034,7 @@ export class CellEngine {
     }
 
     const issues: Record<string, string> = {};
-    const normalized: Record<string, unknown> = {};
+    let normalized: Record<string, unknown> = {};
 
     const isUpdateIntent = /\.update[A-Z]/.test(intentId);
     for (const field of intent.fields) {
@@ -1124,7 +1145,7 @@ export class CellEngine {
       }
     }
 
-    const { normalized, effectiveDate: payloadDate } = this.validateIntent(
+    let { normalized, effectiveDate: payloadDate } = this.validateIntent(
       req.intentId,
       req.payload ?? {},
     );
@@ -1150,28 +1171,23 @@ export class CellEngine {
       errors: DISPATCH_ERRORS,
     });
 
-    // Enforce TOFU + app-contributed multi-key pinning, key revocation, and Core intentGuardHooks
+    // Enforce TOFU + app-contributed multi-key pinning, key revocation, app guards, and Core intentGuardHooks
     {
       const projEntities = getEntities();
-      const projContacts = projEntities["core.contact"] ?? {};
       const handlers = this.getInstalledHandlers();
 
-      const collectAuthorizedKeysForContact = (
-        contactRec: EntityRecord | null | undefined,
-        seedHandle?: string,
+      const collectAuthorizedKeysForHandle = (
+        seedHandle: string,
       ): { handleSet: Set<string>; keys: Set<string>; revoked: Set<string> } => {
         const handleSet = new Set<string>();
-        if (seedHandle) {
-          handleSet.add(normalizeHandle(seedHandle, seedHandle.startsWith("#") ? "#" : "@") || seedHandle);
-        }
-        if (contactRec) {
-          const cur = normalizeHandle(
-            contactRec.data?.alias,
-            String(contactRec.data?.alias ?? "").trim().startsWith("#") ? "#" : "@",
-          );
-          if (cur) handleSet.add(cur);
-          for (const prior of parseHandleSet(contactRec.data?.previousAliases)) {
-            handleSet.add(prior);
+        const prefix: "@" | "#" = seedHandle.trim().startsWith("#") ? "#" : "@";
+        const canonical = normalizeHandle(seedHandle, prefix) || seedHandle.trim();
+        if (canonical) handleSet.add(canonical);
+        for (const h of handlers) {
+          const aliases = h.resolveHandleAliases?.(canonical, projEntities);
+          if (!aliases) continue;
+          for (const a of aliases) {
+            if (a) handleSet.add(a);
           }
         }
         const revoked = new Set<string>();
@@ -1183,31 +1199,15 @@ export class CellEngine {
           for (const k of contrib.trusted) trusted.add(k);
         }
         for (const k of revoked) trusted.delete(k);
-        const pinned =
-          typeof contactRec?.data?.signingPubKey === "string"
-            ? contactRec.data.signingPubKey.trim()
-            : "";
-        if (pinned && !revoked.has(pinned)) {
-          trusted.add(pinned);
-        }
         return { handleSet, keys: trusted, revoked };
       };
 
       const actorCanon = normalizeHandle(req.actor.alias, "@") || req.actor.alias;
-      const actorContact = currentSchema.entities["core.contact"]
-        ? resolveEntityRecordByHandle(
-            currentSchema,
-            { "core.contact": projContacts },
-            ["core.contact"],
-            req.actor.alias,
-          )
-        : null;
-
       const {
         handleSet: actorHandleSet,
         keys: authorizedKeys,
         revoked: revokedKeys,
-      } = collectAuthorizedKeysForContact(actorContact, actorCanon);
+      } = collectAuthorizedKeysForHandle(actorCanon);
 
       if (actorPubKey && revokedKeys.has(actorPubKey)) {
         throw new IntentValidationError("This signing key has been revoked.", {
@@ -1215,6 +1215,12 @@ export class CellEngine {
         });
       }
 
+      const explicitEventIdPre =
+        req.allowExplicitEventId !== false &&
+        typeof req.payload?.__eventId === "string" &&
+        req.payload.__eventId
+          ? req.payload.__eventId
+          : undefined;
       const guardCtx: IntentGuardContext = {
         intentId: req.intentId,
         payload: normalized,
@@ -1224,6 +1230,9 @@ export class CellEngine {
         lockedWorkspaceNonAdmin: req.lockedWorkspaceNonAdmin === true,
         actorHandles: actorHandleSet,
         entities: projEntities,
+        explicitEventId: explicitEventIdPre,
+        getAuthorizedKeysForHandle: (h) => collectAuthorizedKeysForHandle(h).keys,
+        getGrantIssuers: () => new Set(this.collectSigningKeyPosture().grantIssuers),
       };
 
       if (authorizedKeys.size > 0) {
@@ -1237,101 +1246,6 @@ export class CellEngine {
               actorSig: `Handle "${req.actor.alias}" requires a valid signature from a trusted key.`,
             },
           );
-        }
-      }
-
-      // Protect cryptographically bound core.contact records & require proof-of-possession on local signingPubKey writes
-      if (
-        req.intentId === "core.createContact" ||
-        req.intentId === "core.updateContact" ||
-        req.intentId === "core.archiveContact" ||
-        req.intentId === "core.restoreContact"
-      ) {
-        let targetContact: EntityRecord | undefined;
-        if (req.intentId !== "core.createContact") {
-          const rawCid = String(normalized.contactId ?? "").trim();
-          targetContact =
-            projContacts[rawCid] ??
-            (rawCid.startsWith("@") || rawCid.startsWith("#")
-              ? resolveEntityRecordByHandle(
-                  currentSchema,
-                  { "core.contact": projContacts },
-                  ["core.contact"],
-                  rawCid,
-                )
-              : undefined);
-        }
-
-        if (targetContact) {
-          const targetAuth = collectAuthorizedKeysForContact(targetContact);
-          if (targetAuth.keys.size > 0) {
-            if (!actorPubKey || !actorSig || !targetAuth.keys.has(actorPubKey)) {
-              throw new IntentValidationError(
-                `Contact "${String(targetContact.data?.alias ?? targetContact.id)}" is cryptographically bound; valid signature from an authorized key for that handle is required.`,
-                {
-                  contactId: "Authorized cryptographic signature required to modify a key-bound handle.",
-                },
-              );
-            }
-          }
-        }
-
-        if (req.intentId === "core.createContact" || req.intentId === "core.updateContact") {
-          const incomingSpk =
-            typeof normalized.signingPubKey === "string" ? normalized.signingPubKey.trim() : "";
-          const existingSpk =
-            typeof targetContact?.data?.signingPubKey === "string"
-              ? targetContact.data.signingPubKey.trim()
-              : "";
-          if (incomingSpk && incomingSpk !== existingSpk) {
-            const effectiveRemote =
-              typeof normalized.remoteCell === "string" && normalized.remoteCell.trim()
-                ? normalized.remoteCell.trim()
-                : typeof targetContact?.data?.remoteCell === "string"
-                  ? targetContact.data.remoteCell.trim()
-                  : "";
-            const effectiveType = String(
-              normalized.type ?? targetContact?.data?.type ?? "peer",
-            ).toLowerCase();
-            const isExternalFederationPin =
-              Boolean(effectiveRemote) &&
-              ["partner", "supplier", "customer"].includes(effectiveType);
-
-            if (!isExternalFederationPin) {
-              const rawTargetAlias = String(
-                normalized.alias ?? targetContact?.data?.alias ?? "",
-              ).trim();
-              const targetPrefix: "@" | "#" = rawTargetAlias.startsWith("#") ? "#" : "@";
-              const targetCanon = normalizeHandle(rawTargetAlias, targetPrefix);
-              if (!targetCanon || !actorHandleSet.has(targetCanon)) {
-                throw new IntentValidationError(
-                  `Only "${targetCanon || rawTargetAlias}" can bind a local signing key to that handle.`,
-                  { signingPubKey: "Sign in under this handle to bind its signing key." },
-                );
-              }
-              const targetAuth = collectAuthorizedKeysForContact(targetContact, targetCanon);
-              const signedWithNewOrExistingKey = Boolean(
-                actorPubKey &&
-                  actorSig &&
-                  (actorPubKey === incomingSpk || targetAuth.keys.has(actorPubKey)),
-              );
-              if (!signedWithNewOrExistingKey) {
-                throw new IntentValidationError(
-                  "Binding a signing key requires a valid ECDSA proof-of-possession signature.",
-                  { signingPubKey: "Sign the intent with the signing key being bound." },
-                );
-              }
-              if (req.lockedWorkspaceNonAdmin) {
-                const currentGranters = new Set(this.collectSigningKeyPosture().grantIssuers);
-                if (!actorPubKey || !currentGranters.has(actorPubKey)) {
-                  throw new IntentValidationError(
-                    "Admin scope required to register a new signing key in a locked workspace.",
-                    { signingPubKey: "Admin scope required in locked workspaces." },
-                  );
-                }
-              }
-            }
-          }
         }
       }
 
@@ -1458,61 +1372,22 @@ export class CellEngine {
       delete normalized.__eventId;
     }
 
-    // Canonical handle uniqueness & normalization for core.contact
-    if (req.intentId === "core.createContact" || req.intentId === "core.updateContact") {
-      const rawAlias = String(normalized.alias ?? "");
-      const prefix: "@" | "#" = rawAlias.trim().startsWith("#") ? "#" : "@";
-      const canon = normalizeHandle(rawAlias, prefix);
-      if (!canon) {
-        throw new IntentValidationError("Enter a valid @handle using letters or numbers.", {
-          alias: "Enter a valid @handle using letters or numbers.",
-        });
-      }
-      normalized.alias = canon;
-
-      if (normalized.signingPubKey !== undefined && String(normalized.signingPubKey).trim() !== "") {
-        const pk = String(normalized.signingPubKey).trim();
-        if (!isValidSigningPubKeyFormat(pk)) {
-          throw new IntentValidationError("Signing key must be a valid p256_... public key token.", {
-            signingPubKey: "Invalid ECDSA P-256 public key format.",
-          });
-        }
-        normalized.signingPubKey = pk;
-      }
-      if (normalized.encryptionPubKey !== undefined && String(normalized.encryptionPubKey).trim() !== "") {
-        const epk = String(normalized.encryptionPubKey).trim();
-        if (!isValidEncryptionPubKeyFormat(epk)) {
-          throw new IntentValidationError("Encryption key must be a valid ep256_... public key token.", {
-            encryptionPubKey: "Invalid ECDH P-256 encryption key format.",
-          });
-        }
-        normalized.encryptionPubKey = epk;
-      }
-      if (normalized.remoteCell !== undefined && String(normalized.remoteCell).trim() !== "") {
-        const rawRemote = String(normalized.remoteCell).trim().replace(/^@+/, "").toLowerCase();
-        if (!/^[a-z0-9][a-z0-9_-]{0,47}$/.test(rawRemote)) {
-          throw new IntentValidationError("Linked Space handle must use lowercase letters, numbers, '-' or '_'.", {
-            remoteCell: "Enter a valid Space handle like @northwind-hq.",
-          });
-        }
-        normalized.remoteCell = `@${rawRemote}`;
-      }
-
-      if (req.intentId === "core.createContact") {
-        const existing = resolveEntityRecordByHandle(currentSchema, getEntities(), ["core.contact"], canon);
-        if (existing && existing.id !== explicitEventId) {
-          const samePrimary = normalizeHandle(existing.data.alias, prefix) === canon;
-          const matchesPrior = parseHandleSet(existing.data.previousAliases, prefix).includes(canon);
-          if (samePrimary || matchesPrior) {
-            const msg =
-              existing.data.archived === true
-                ? `Handle "${canon}" belongs to an archived account. Restore it instead of re-adding.`
-                : matchesPrior
-                  ? `Handle "${canon}" is reserved as a previous alias of "${String(existing.data.alias)}".`
-                  : `Handle "${canon}" already exists in Directory.`;
-            throw new IntentValidationError(msg, { alias: msg });
-          }
-        }
+    const installedHandlers = this.getInstalledHandlers();
+    const owningAppHandler = installedHandlers.find((h) => h.appId === intent.appId);
+    if (owningAppHandler?.normalizeIntentPayload) {
+      const updated = owningAppHandler.normalizeIntentPayload({
+        intentId: req.intentId,
+        payload: normalized,
+        actor: req.actor,
+        actorPubKey,
+        actorSig,
+        lockedWorkspaceNonAdmin: req.lockedWorkspaceNonAdmin === true,
+        actorHandles: new Set([normalizeHandle(req.actor.alias, "@") || req.actor.alias]),
+        entities: getEntities(),
+        explicitEventId,
+      });
+      if (updated && typeof updated === "object") {
+        normalized = updated;
       }
     }
 
@@ -1548,22 +1423,22 @@ export class CellEngine {
         continue;
       }
 
-      if (
-        autoCreateHandle &&
-        candidateEntityIds.includes("core.contact") &&
-        currentSchema.intents["core.createContact"]
-      ) {
-        const newHandle = normalizeHandle(trimmedRef, trimmedRef.startsWith("#") ? "#" : "@");
-        if (newHandle) {
+      if (autoCreateHandle) {
+        let autoSpec: AutoCreateHandleSpec | null = null;
+        for (const h of installedHandlers) {
+          const candidate = h.autoCreateHandleIntent?.(trimmedRef, candidateEntityIds) ?? null;
+          if (candidate && currentSchema.intents[candidate.intentId]) {
+            autoSpec = candidate;
+            break;
+          }
+        }
+        if (autoSpec) {
           const autoEv = await this.appendChainedEvent({
-            intentId: "core.createContact",
-            appId: "core",
+            intentId: autoSpec.intentId,
+            appId: autoSpec.appId,
             effectiveDate,
             actor: req.actor,
-            payload: {
-              alias: newHandle,
-              type: newHandle.startsWith("#") ? "group" : "peer",
-            },
+            payload: autoSpec.payload,
           });
           autoCreatedEvents.push(autoEv);
           currentEntities = null;
@@ -1575,30 +1450,6 @@ export class CellEngine {
       throw new IntentValidationError(`Handle "${trimmedRef}" was not found for ${field.label}.`, {
         [field.name]: `Unknown handle "${trimmedRef}". Add it to Directory first or pass an existing handle.`,
       });
-    }
-
-    if (req.intentId === "core.updateContact") {
-      const targetId = String(normalized.contactId ?? "");
-      const canon = String(normalized.alias ?? "");
-      const prefix: "@" | "#" = canon.startsWith("#") ? "#" : "@";
-      const contacts = getEntities()["core.contact"] ?? {};
-      const resolvedTarget =
-        contacts[targetId] ??
-        (targetId.startsWith("@") || targetId.startsWith("#")
-          ? resolveEntityRecordByHandle(currentSchema, { "core.contact": contacts }, ["core.contact"], targetId)
-          : undefined);
-      const effectiveTargetId = resolvedTarget?.id ?? targetId;
-      for (const other of Object.values(contacts)) {
-        if (other.id === effectiveTargetId) continue;
-        const collidesPrimary = normalizeHandle(other.data.alias, prefix) === canon;
-        const collidesPrior = parseHandleSet(other.data.previousAliases, prefix).includes(canon);
-        if (collidesPrimary || collidesPrior) {
-          throw new IntentValidationError(
-            `Handle "${canon}" is already claimed by another Directory account.`,
-            { alias: `Handle "${canon}" is already claimed by another Directory account.` },
-          );
-        }
-      }
     }
 
     const signedPayloadDiffers =

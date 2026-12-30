@@ -47,6 +47,10 @@ interface BunWsData {
 
 function shouldEvictSocket(data: BunWsData, rule: SocketEvictionRule): boolean {
   if (rule.all) return true;
+  if (rule.sessionId && data.sessionId === rule.sessionId) return true;
+  if (rule.deviceId && (data as unknown as { deviceId?: string }).deviceId === rule.deviceId) {
+    return true;
+  }
   if (rule.requireAuthenticated && !data.auth?.authenticated) return true;
   if (rule.revokedTokenId && data.auth?.tokenId === rule.revokedTokenId) return true;
   if (

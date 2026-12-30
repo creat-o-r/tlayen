@@ -39,16 +39,21 @@ import {
   sealAndReplicateSegments,
   type ArchiveSink,
 } from "../kernel/archive";
+import { composeApps } from "../kernel/compose";
 import {
   CausalConflictError,
   IntentValidationError,
   type CellExportBundle,
 } from "../kernel/engine";
 import {
+  buildCrossSpacePayloadSpec,
+  createSignedEnvelope,
   verifyEnvelopeIntegrity,
+  type EnvelopeKind,
   type StoredEnvelope,
 } from "../kernel/envelope";
 import {
+  checkEnvelopeAgainstLens,
   filterEventsThroughLens,
   hasDataRestrictionOnLens,
   projectCellThroughLens,
@@ -56,6 +61,24 @@ import {
 } from "../kernel/lens";
 import { handleCellMcpJsonRpc, type McpJsonRpcRequest } from "../kernel/mcp";
 import type { EventCausality, FactLogStore, StoredEvent } from "../kernel/storage";
+import {
+  emptyTokenPolicyMeta,
+  sanitizeCredentialPolicy,
+  summarizeAccessAlerts,
+  type AccessLogEntry,
+  type CredentialPolicy,
+  type TokenPolicyMeta,
+} from "./access-policy";
+import {
+  APP_STORAGE_LIMITS,
+  parseHttpByteRange,
+  sanitizeMetaObject,
+  sanitizeSafeBlobMime,
+  sanitizeStorageSegment,
+  type AppBlobRecord,
+  type AppStreamItemRecord,
+  type AppStreamRecord,
+} from "./app-storage";
 import { getCellAuthStatus, handleCellAuthOperation } from "./auth-routes";
 import {
   createJsonDomainResolver,
@@ -71,6 +94,40 @@ interface RevokedGrantEntry {
   revokedAt: string;
   revokedBy: string;
   reason?: string;
+}
+
+class RequestBodyError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+  }
+}
+
+const MAX_BODY_BYTES = 256 * 1024;
+const textEncoder = new TextEncoder();
+
+async function readJsonBody(request: Request): Promise<Record<string, unknown>> {
+  const contentLen = Number(request.headers.get("Content-Length") ?? "0");
+  if (contentLen > MAX_BODY_BYTES) {
+    throw new RequestBodyError("Request body exceeds 256 KB limit.", 413);
+  }
+  const text = await request.text();
+  if (textEncoder.encode(text).byteLength > MAX_BODY_BYTES) {
+    throw new RequestBodyError("Request body exceeds 256 KB limit.", 413);
+  }
+  if (!text.trim()) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new RequestBodyError("Invalid JSON request body.", 400);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new RequestBodyError("Expected a JSON object body.", 400);
+  }
+  return parsed as Record<string, unknown>;
 }
 
 const CORS_HEADERS: Record<string, string> = {
@@ -108,11 +165,46 @@ export interface StandaloneCellStore extends FactLogStore {
     nextAfterSeq: number | null;
     totalCount: number;
   };
+  listAccessLog?(limit?: number): AccessLogEntry[];
+  appendAccessLog?(entry: Omit<AccessLogEntry, "id">): AccessLogEntry | null;
+  appendAppStream?(input: {
+    appId: string;
+    namespace: string;
+    streamKey: string;
+    metaPatch?: Record<string, unknown>;
+    items?: Array<{ kind?: string; payload: unknown }>;
+    maxStreams?: number;
+  }): { stream: AppStreamRecord; itemsStored: number; capped: boolean };
+  listAppStreams?(appId: string, namespace: string, limit?: number): AppStreamRecord[];
+  getAppStream?(
+    appId: string,
+    namespace: string,
+    streamKey: string,
+    kind?: string,
+  ): { stream: AppStreamRecord; items: AppStreamItemRecord[] } | null;
+  listAppStreamItems?(
+    appId: string,
+    namespace: string,
+    opts?: { kind?: string; limit?: number },
+  ): AppStreamItemRecord[];
+  deleteAppStream?(appId: string, namespace: string, streamKey: string): boolean;
+  clearAppNamespace?(appId: string, namespace: string): { streamsDeleted: number };
+  saveAppBlob?(
+    appId: string,
+    blobKey: string,
+    bytes: Uint8Array,
+    opts?: { mime?: string; meta?: Record<string, unknown> },
+  ): Omit<AppBlobRecord, "bytes">;
+  getAppBlob?(appId: string, blobKey: string): AppBlobRecord | null;
+  deleteAppBlob?(appId: string, blobKey: string): boolean;
+  clearAppBlobs?(appId: string): { blobsDeleted: number };
   close?(): void;
 }
 
 export interface SocketEvictionRule {
   all?: boolean;
+  sessionId?: string;
+  deviceId?: string;
   requireAuthenticated?: boolean;
   revokedTokenId?: string;
   revokedGrantJti?: string;
@@ -442,6 +534,473 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       });
     }
 
+    if (pathname === "/api/schema" && request.method === "GET") {
+      const requestedCell = url.searchParams.get("cell");
+      if (requestedCell) {
+        const cellId = normalizeCellId(requestedCell);
+        if (!cellId) {
+          return jsonResponse(
+            { error: "Invalid cellId. Use lowercase letters, numbers, '-' or '_' (max 48 chars)." },
+            400,
+          );
+        }
+        if (!cellExistsOnHost(cellId)) return jsonResponse({ ok: false, error: "Space not found." }, 404);
+        const cell = getCell(cellId);
+        const auth = await authorizeCell(cell, "read", request.headers, url);
+        if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+        const st = await buildState(cell, auth);
+        return jsonResponse({
+          ...st.schema,
+          installedAppIds: st.installedAppIds,
+          installedApps: st.installedApps,
+          catalog: st.catalog,
+        });
+      }
+      return jsonResponse({
+        ...composeApps([]),
+        installedAppIds: [],
+        catalog: APP_REGISTRY.listCatalog(),
+      });
+    }
+
+    const tokenPolicyMatch = /^\/api\/cells\/([^/]+)\/tokens\/([^/]+)\/policy$/.exec(pathname);
+    if (tokenPolicyMatch) {
+      if (request.method !== "POST") return jsonResponse({ error: "Method not allowed." }, 405);
+      const cellId = normalizeCellId(decodeURIComponent(tokenPolicyMatch[1]));
+      const tokenId = decodeURIComponent(tokenPolicyMatch[2]);
+      if (!cellId) return jsonResponse({ error: "Invalid cellId." }, 400);
+      if (!cellExistsOnHost(cellId)) return jsonResponse({ ok: false, error: "Space not found." }, 404);
+      const cell = getCell(cellId);
+      const auth = await authorizeCell(cell, "admin", request.headers, url);
+      if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+      let body: Record<string, unknown>;
+      try {
+        body = await readJsonBody(request);
+      } catch (err) {
+        return jsonResponse(
+          { ok: false, error: err instanceof Error ? err.message : "Invalid body." },
+          err instanceof RequestBodyError ? err.status : 400,
+        );
+      }
+      return runSerializedWrite(cell, async () => {
+        const target = cell.tokens.find((t) => t.id === tokenId);
+        if (!target) return jsonResponse({ ok: false, error: "Token not found." }, 404);
+        const loadPolicies = (): Record<string, TokenPolicyMeta> => {
+          try {
+            const raw = cell.store.getMeta("token_policies_json");
+            const parsed = raw ? JSON.parse(raw) : {};
+            return parsed && typeof parsed === "object" ? (parsed as Record<string, TokenPolicyMeta>) : {};
+          } catch {
+            return {};
+          }
+        };
+        const allPolicies = loadPolicies();
+        const meta: TokenPolicyMeta = allPolicies[tokenId]
+          ? { ...allPolicies[tokenId] }
+          : emptyTokenPolicyMeta();
+        if (body.policy && typeof body.policy === "object") {
+          const rawPol = body.policy as Record<string, unknown>;
+          const nextPol: CredentialPolicy = {
+            ...meta.policy,
+            ...sanitizeCredentialPolicy(rawPol),
+          };
+          for (const flag of ["paused", "requireApproval", "bindFirstDevice", "isAutomation"] as const) {
+            if (rawPol[flag] === false) delete nextPol[flag];
+          }
+          meta.policy = nextPol;
+        }
+        if (typeof body.paused === "boolean") {
+          if (body.paused) {
+            meta.policy = { ...meta.policy, paused: true };
+            opts.onEvictSockets?.(cell.id, {
+              revokedTokenId: tokenId,
+              code: 4001,
+              reason: "Access token paused",
+            });
+          } else {
+            const nextPol = { ...meta.policy };
+            delete nextPol.paused;
+            meta.policy = nextPol;
+          }
+        }
+        const nowIso = new Date().toISOString();
+        if (typeof body.approveDeviceDid === "string" && body.approveDeviceDid.trim()) {
+          const did = body.approveDeviceDid.trim();
+          meta.pendingDevices = meta.pendingDevices.filter((d: { deviceDid: string }) => d.deviceDid !== did);
+          if (!meta.approvedDevices.includes(did)) meta.approvedDevices.push(did);
+          if (!meta.seenDevices.includes(did)) meta.seenDevices.push(did);
+          meta.useCount += 1;
+          if (meta.policy.bindFirstDevice && !meta.boundDeviceDid) meta.boundDeviceDid = did;
+        }
+        if (typeof body.denyDeviceDid === "string" && body.denyDeviceDid.trim()) {
+          const did = body.denyDeviceDid.trim();
+          meta.pendingDevices = meta.pendingDevices.filter((d: { deviceDid: string }) => d.deviceDid !== did);
+          meta.approvedDevices = meta.approvedDevices.filter((d: string) => d !== did);
+          opts.onEvictSockets?.(cell.id, {
+            deviceId: did,
+            code: 4001,
+            reason: "Device denied",
+          });
+        }
+        allPolicies[tokenId] = meta;
+        cell.store.setMeta("token_policies_json", JSON.stringify(allPolicies));
+        cell.store.appendAccessLog?.({
+          ts: nowIso,
+          kind: "token_updated",
+          authKind: "token",
+          credId: tokenId,
+          claimedAlias: auth.principalAlias ?? "@admin",
+          verifiedDid: null,
+          deviceVerified: false,
+          clientKind: "browser",
+          platformLabel: null,
+          colo: null,
+          outcome: "ok",
+          detail:
+            typeof body.approveDeviceDid === "string" && body.approveDeviceDid.trim()
+              ? "device_approved"
+              : typeof body.denyDeviceDid === "string" && body.denyDeviceDid.trim()
+                ? "device_denied"
+                : body.paused === true
+                  ? "paused"
+                  : "updated",
+          tier: "trusted",
+        });
+        const decorated = cell.tokens.map((t) => {
+          const m = allPolicies[t.id] ?? emptyTokenPolicyMeta();
+          return {
+            ...toPublicAccessToken(t),
+            policy: m.policy,
+            useCount: m.useCount,
+            boundDeviceDid: m.boundDeviceDid,
+            distinctDeviceCount: m.seenDevices.length,
+            approvedDevices: m.approvedDevices,
+            pendingDevices: m.pendingDevices,
+            lastUsedAt: m.lastUsedAt,
+            lastColo: m.lastColo,
+          };
+        });
+        const targetDecorated = decorated.find((t) => t.id === tokenId);
+        const pendingApprovalsCount = Object.values(allPolicies).reduce(
+          (sum, m) => sum + m.pendingDevices.length,
+          0,
+        );
+        const accessAlerts = summarizeAccessAlerts({
+          entries: cell.store.listAccessLog?.(200) ?? [],
+          liveSessions: Array.from(cell.presence.values()) as Array<{ tier?: "trusted" | "automation" | "pending" | "unknown"; pendingApproval?: boolean }>,
+          pendingApprovalsCount,
+        });
+        return jsonResponse({ ok: true, token: targetDecorated, tokens: decorated, accessAlerts });
+      });
+    }
+
+    const appBlobMatch = /^\/api\/cells\/([^/]+)\/apps\/([^/]+)\/blobs(?:\/([^/]+))?$/.exec(pathname);
+    if (appBlobMatch) {
+      const cellId = normalizeCellId(decodeURIComponent(appBlobMatch[1]));
+      if (!cellId) return jsonResponse({ error: "Invalid cellId." }, 400);
+      if (!cellExistsOnHost(cellId)) return jsonResponse({ ok: false, error: "Space not found." }, 404);
+      const cell = getCell(cellId);
+      const appId = sanitizeStorageSegment(decodeURIComponent(appBlobMatch[2]));
+      const rawBlobKey = appBlobMatch[3] ? decodeURIComponent(appBlobMatch[3]) : "";
+      const blobKey = rawBlobKey ? sanitizeStorageSegment(rawBlobKey) : "";
+      if (!appId || (rawBlobKey && !blobKey)) {
+        return jsonResponse({ ok: false, error: "Invalid appId or blobKey segment." }, 400);
+      }
+      if (!cell.engine.getInstalledAppIds().includes(appId)) {
+        return jsonResponse({ ok: false, error: `App "${appId}" is not installed in this space.` }, 404);
+      }
+      if (!blobKey && request.method === "DELETE") {
+        const auth = await authorizeCell(cell, "admin", request.headers, url);
+        if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+        const res = cell.store.clearAppBlobs?.(appId) ?? { blobsDeleted: 0 };
+        return jsonResponse({ ok: true, cellId: cell.id, ...res });
+      }
+      if (blobKey && request.method === "POST") {
+        const auth = await authorizeCell(cell, "write", request.headers, url);
+        if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+        if (!cell.store.saveAppBlob) {
+          return jsonResponse({ ok: false, error: "Blob storage not supported on this store." }, 501);
+        }
+        const contentLen = Number(request.headers.get("Content-Length") ?? "0");
+        if (contentLen > APP_STORAGE_LIMITS.MAX_BLOB_BYTES) {
+          return jsonResponse({ ok: false, error: "Blob exceeds 4 MB limit." }, 413);
+        }
+        const buf = await request.arrayBuffer();
+        if (buf.byteLength > APP_STORAGE_LIMITS.MAX_BLOB_BYTES) {
+          return jsonResponse({ ok: false, error: "Blob exceeds 4 MB limit." }, 413);
+        }
+        if (buf.byteLength === 0) {
+          return jsonResponse({ ok: false, error: "Empty binary payload." }, 400);
+        }
+        let parsedMeta: Record<string, unknown> = {};
+        const metaHdr = request.headers.get("X-Blob-Meta");
+        if (metaHdr) {
+          try {
+            parsedMeta = sanitizeMetaObject(JSON.parse(metaHdr));
+          } catch {
+            parsedMeta = {};
+          }
+        }
+        const mime = sanitizeSafeBlobMime(
+          request.headers.get("X-Blob-Mime") || request.headers.get("Content-Type") || "application/octet-stream",
+        );
+        const saved = cell.store.saveAppBlob(appId, blobKey, new Uint8Array(buf), { mime, meta: parsedMeta });
+        return jsonResponse({ ok: true, cellId: cell.id, blob: saved }, 201);
+      }
+      if (blobKey && request.method === "GET") {
+        const auth = await authorizeCell(cell, "read", request.headers, url);
+        if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+        const blob = cell.store.getAppBlob?.(appId, blobKey) ?? null;
+        if (!blob) return jsonResponse({ ok: false, error: "Blob not found." }, 404);
+        const total = blob.bytes.byteLength;
+        const rangeHeader = request.headers.get("Range");
+        const baseHeaders: Record<string, string> = {
+          "Content-Type": blob.mime || "application/octet-stream",
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "private, max-age=3600",
+          "X-Content-Type-Options": "nosniff",
+          "Content-Security-Policy": "sandbox",
+          ...CORS_HEADERS,
+        };
+        if (rangeHeader) {
+          const parsedRange = parseHttpByteRange(rangeHeader, total);
+          if (parsedRange) {
+            const slice = blob.bytes.subarray(parsedRange.start, parsedRange.end + 1);
+            return new Response(new Uint8Array(slice), {
+              status: 206,
+              headers: {
+                ...baseHeaders,
+                "Content-Range": `bytes ${parsedRange.start}-${parsedRange.end}/${total}`,
+                "Content-Length": String(slice.byteLength),
+              },
+            });
+          }
+        }
+        return new Response(new Uint8Array(blob.bytes), {
+          status: 200,
+          headers: { ...baseHeaders, "Content-Length": String(total) },
+        });
+      }
+      if (blobKey && request.method === "DELETE") {
+        const auth = await authorizeCell(cell, "admin", request.headers, url);
+        if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+        const deleted = cell.store.deleteAppBlob?.(appId, blobKey) ?? false;
+        if (!deleted) return jsonResponse({ ok: false, error: "Blob not found." }, 404);
+        return jsonResponse({ ok: true, cellId: cell.id, blobKey, deleted: true });
+      }
+      return jsonResponse({ error: "Method not allowed." }, 405);
+    }
+
+    const appStreamMatch = /^\/api\/cells\/([^/]+)\/apps\/([^/]+)\/streams\/([^/]+)(?:\/([^/]+))?$/.exec(pathname);
+    if (appStreamMatch) {
+      const cellId = normalizeCellId(decodeURIComponent(appStreamMatch[1]));
+      if (!cellId) return jsonResponse({ error: "Invalid cellId." }, 400);
+      if (!cellExistsOnHost(cellId)) return jsonResponse({ ok: false, error: "Space not found." }, 404);
+      const cell = getCell(cellId);
+      const appId = sanitizeStorageSegment(decodeURIComponent(appStreamMatch[2]));
+      const namespace = sanitizeStorageSegment(decodeURIComponent(appStreamMatch[3]));
+      const rawKey = appStreamMatch[4] ? decodeURIComponent(appStreamMatch[4]) : "";
+      const streamKey = rawKey && rawKey !== "_items" ? sanitizeStorageSegment(rawKey) : rawKey;
+      if (!appId || !namespace || (rawKey && rawKey !== "_items" && !streamKey)) {
+        return jsonResponse({ ok: false, error: "Invalid app storage segment." }, 400);
+      }
+      if (!cell.engine.getInstalledAppIds().includes(appId)) {
+        return jsonResponse({ ok: false, error: `App "${appId}" is not installed in this space.` }, 404);
+      }
+      if (!streamKey && request.method === "GET") {
+        const auth = await authorizeCell(cell, "read", request.headers, url);
+        if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+        const limit = Number(url.searchParams.get("limit") ?? "80");
+        const streams = cell.store.listAppStreams?.(appId, namespace, Number.isFinite(limit) ? limit : 80) ?? [];
+        return jsonResponse({ ok: true, cellId: cell.id, appId, namespace, streams });
+      }
+      if (!streamKey && request.method === "DELETE") {
+        const auth = await authorizeCell(cell, "admin", request.headers, url);
+        if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+        const res = cell.store.clearAppNamespace?.(appId, namespace) ?? { streamsDeleted: 0 };
+        return jsonResponse({ ok: true, cellId: cell.id, ...res });
+      }
+      if (streamKey === "_items" && request.method === "GET") {
+        const auth = await authorizeCell(cell, "read", request.headers, url);
+        if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+        const kind = url.searchParams.get("kind") || undefined;
+        const limit = Number(url.searchParams.get("limit") ?? "2000");
+        const items =
+          cell.store.listAppStreamItems?.(appId, namespace, {
+            kind,
+            limit: Number.isFinite(limit) ? limit : 2000,
+          }) ?? [];
+        return jsonResponse({ ok: true, cellId: cell.id, appId, namespace, items });
+      }
+      if (streamKey && request.method === "POST") {
+        const auth = await authorizeCell(cell, "write", request.headers, url);
+        if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+        if (!cell.store.appendAppStream) {
+          return jsonResponse({ ok: false, error: "Stream storage not supported on this store." }, 501);
+        }
+        let input: Record<string, unknown>;
+        try {
+          input = await readJsonBody(request);
+        } catch (err) {
+          return jsonResponse(
+            { ok: false, error: err instanceof Error ? err.message : "Invalid body." },
+            err instanceof RequestBodyError ? err.status : 400,
+          );
+        }
+        const safeKey = sanitizeStorageSegment(streamKey);
+        if (!safeKey) return jsonResponse({ ok: false, error: "Invalid streamKey segment." }, 400);
+        const res = cell.store.appendAppStream({
+          appId,
+          namespace,
+          streamKey: safeKey,
+          metaPatch:
+            input.metaPatch && typeof input.metaPatch === "object"
+              ? (input.metaPatch as Record<string, unknown>)
+              : undefined,
+          items: Array.isArray(input.items)
+            ? (input.items as Array<{ kind?: string; payload: unknown }>)
+            : undefined,
+          maxStreams: typeof input.maxStreams === "number" ? input.maxStreams : undefined,
+        });
+        return jsonResponse({ ok: true, cellId: cell.id, ...res }, 201);
+      }
+      if (streamKey && request.method === "GET") {
+        const auth = await authorizeCell(cell, "read", request.headers, url);
+        if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+        const kind = url.searchParams.get("kind") || undefined;
+        const found = cell.store.getAppStream?.(appId, namespace, streamKey, kind) ?? null;
+        if (!found) return jsonResponse({ ok: false, error: "Stream not found." }, 404);
+        return jsonResponse({ ok: true, cellId: cell.id, ...found });
+      }
+      if (streamKey && request.method === "DELETE") {
+        const auth = await authorizeCell(cell, "admin", request.headers, url);
+        if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+        const deleted = cell.store.deleteAppStream?.(appId, namespace, streamKey) ?? false;
+        if (!deleted) return jsonResponse({ ok: false, error: "Stream not found." }, 404);
+        return jsonResponse({ ok: true, cellId: cell.id, streamKey, deleted: true });
+      }
+      return jsonResponse({ error: "Method not allowed." }, 405);
+    }
+
+    const envSendMatch = /^\/api\/cells\/([^/]+)\/envelopes\/send$/.exec(pathname);
+    if (envSendMatch && request.method === "POST") {
+      const cellId = normalizeCellId(decodeURIComponent(envSendMatch[1]));
+      if (!cellId) return jsonResponse({ error: "Invalid cellId." }, 400);
+      if (!cellExistsOnHost(cellId)) return jsonResponse({ ok: false, error: "Space not found." }, 404);
+      const cell = getCell(cellId);
+      const auth = await authorizeCell(cell, "write", request.headers, url);
+      if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+      let input: Record<string, unknown>;
+      try {
+        input = await readJsonBody(request);
+      } catch (err) {
+        return jsonResponse(
+          { ok: false, error: err instanceof Error ? err.message : "Invalid body." },
+          err instanceof RequestBodyError ? err.status : 400,
+        );
+      }
+      const rawProj = cell.engine.computeProjection();
+      let wire = input.wire as StoredEnvelope | undefined;
+      if (!wire) {
+        const toCell = normalizeCellId(String(input.toCell ?? ""));
+        if (!toCell || toCell === cell.id) {
+          return jsonResponse({ ok: false, error: "Valid target toCell different from source is required." }, 400);
+        }
+        const srcEntity = typeof input.sourceEntityId === "string" ? input.sourceEntityId : undefined;
+        const srcRecord = typeof input.sourceRecordId === "string" ? input.sourceRecordId : undefined;
+        const recData = srcEntity && srcRecord ? rawProj.entities[srcEntity]?.[srcRecord]?.data : undefined;
+        const fromAlias = typeof input.fromAlias === "string" ? input.fromAlias : auth.principalAlias ?? "@member";
+        const spec = buildCrossSpacePayloadSpec(
+          {
+            fromCell: cell.id,
+            fromAlias,
+            senderPubKey: typeof input.senderPubKey === "string" ? input.senderPubKey : undefined,
+            kind: typeof input.kind === "string" ? (input.kind as EnvelopeKind) : "message",
+            message: typeof input.message === "string" ? input.message : undefined,
+            sourceEntityId: srcEntity,
+            sourceRecordId: srcRecord,
+            recordData: recData,
+          },
+          APP_REGISTRY.getEnvelopeTranslators(),
+        );
+        wire = (await createSignedEnvelope({
+          fromCell: cell.id,
+          toCell,
+          fromAlias,
+          fromActorId: typeof input.fromActorId === "string" ? input.fromActorId : `cell:${cell.id}`,
+          toAlias: typeof input.toAlias === "string" ? input.toAlias : undefined,
+          kind: spec.kind,
+          summary: spec.summary,
+          suggestedIntentId: spec.suggestedIntentId,
+          suggestedPayload: spec.suggestedPayload,
+          ...(srcEntity ? { sourceEntityId: srcEntity } : {}),
+          ...(srcRecord ? { sourceRecordId: srcRecord } : {}),
+          senderPubKey: typeof input.senderPubKey === "string" ? input.senderPubKey : undefined,
+        })) as StoredEnvelope;
+      }
+      if (auth.lens) {
+        const lensCheck = checkEnvelopeAgainstLens({
+          direction: "send",
+          localCellId: cell.id,
+          remoteCellId: wire.toCell,
+          sourceEntityId: wire.sourceEntityId,
+          sourceRecordId: wire.sourceRecordId,
+          fullSchema: cell.engine.schema,
+          fullProjection: rawProj,
+          lens: auth.lens,
+        });
+        if (!lensCheck.ok) {
+          return jsonResponse({ ok: false, error: lensCheck.message ?? "Envelope blocked by lens." }, 403);
+        }
+      }
+      const check = await verifyEnvelopeIntegrity(wire);
+      if (!check.valid) return jsonResponse({ ok: false, error: check.reason ?? "Invalid envelope." }, 400);
+      const targetId = normalizeCellId(wire.toCell);
+      if (!targetId || targetId === cell.id) {
+        return jsonResponse({ ok: false, error: "Invalid destination cell." }, 400);
+      }
+      const targetCell = getCell(targetId);
+      const pendingInbound = targetCell.envelopes.filter(
+        (e) => e.direction === "inbound" && e.status === "pending",
+      );
+      if (pendingInbound.length >= MAX_PENDING_INBOUND_ENVELOPES) {
+        return jsonResponse({ ok: false, error: "Target inbound envelope queue is full." }, 429);
+      }
+      if (!check.verifiedSignature) {
+        const pendingUnsigned = pendingInbound.filter((e) => !e.verifiedSignature).length;
+        if (pendingUnsigned >= MAX_PENDING_UNSIGNED_INBOUND_ENVELOPES) {
+          return jsonResponse({ ok: false, error: "Target unsigned inbound envelope queue is full." }, 429);
+        }
+      }
+      const outbound: StoredEnvelope = {
+        ...wire,
+        direction: "outbound",
+        status: "pending",
+        verifiedSignature: check.verifiedSignature,
+        acceptedEventId: null,
+        resolvedAt: null,
+      };
+      const inbound: StoredEnvelope = {
+        ...wire,
+        direction: "inbound",
+        status: "pending",
+        verifiedSignature: check.verifiedSignature,
+        acceptedEventId: null,
+        resolvedAt: null,
+      };
+      await runSerializedWrite(cell, async () => {
+        cell.envelopes.push(outbound);
+        persistCellSecurity(cell);
+        broadcastCellSync(cell);
+      });
+      await runSerializedWrite(targetCell, async () => {
+        targetCell.envelopes.push(inbound);
+        persistCellSecurity(targetCell);
+        broadcastCellSync(targetCell);
+      });
+      return jsonResponse({ ok: true, envelope: outbound, envelopes: cell.envelopes }, 201);
+    }
+
     const deleteMatch = /^\/api\/cells\/([^/]+)$/.exec(pathname);
     if (deleteMatch && request.method === "DELETE") {
       const cellId = normalizeCellId(decodeURIComponent(deleteMatch[1]));
@@ -658,7 +1217,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
 
     // Cell REST API: /api/cells/:cellId/:action
     const cellMatch =
-      /^\/api\/cells\/([^/]+)\/(state|intents|dry-run|events|export|import|archive|auth|tokens|access|grants|envelopes|mcp|replay|seed|demo-suite|family-suite|pack)$/.exec(
+      /^\/api\/cells\/([^/]+)\/(state|intents|dry-run|events|export|import|archive|auth|tokens|access|access-log|sessions|grants|envelopes|mcp|replay|seed|demo-suite|family-suite|pack)$/.exec(
         pathname,
       );
     if (cellMatch) {
@@ -675,6 +1234,110 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
         const auth = await authorizeCell(cell, "read", request.headers, url);
         if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
         return jsonResponse(await buildState(cell, auth));
+      }
+
+      if (action === "access-log" && request.method === "GET") {
+        const auth = await authorizeCell(cell, "admin", request.headers, url);
+        if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+        const rawLimit = Number(url.searchParams.get("limit") ?? "200");
+        const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(500, Math.floor(rawLimit))) : 200;
+        const entries = cell.store.listAccessLog?.(limit) ?? [];
+        let allPolicies: Record<string, TokenPolicyMeta> = {};
+        try {
+          const raw = cell.store.getMeta("token_policies_json");
+          allPolicies = raw ? (JSON.parse(raw) as Record<string, TokenPolicyMeta>) : {};
+        } catch {
+          allPolicies = {};
+        }
+        const pendingApprovalsCount = Object.values(allPolicies).reduce(
+          (sum, m) => sum + (m.pendingDevices?.length ?? 0),
+          0,
+        );
+        const summary = summarizeAccessAlerts({
+          entries,
+          liveSessions: Array.from(cell.presence.values()) as Array<{ tier?: "trusted" | "automation" | "pending" | "unknown"; pendingApproval?: boolean }>,
+          pendingApprovalsCount,
+        });
+        const tokens = cell.tokens.map((t) => {
+          const m = allPolicies[t.id] ?? emptyTokenPolicyMeta();
+          return {
+            ...toPublicAccessToken(t),
+            policy: m.policy,
+            useCount: m.useCount,
+            boundDeviceDid: m.boundDeviceDid,
+            distinctDeviceCount: m.seenDevices.length,
+            approvedDevices: m.approvedDevices,
+            pendingDevices: m.pendingDevices,
+            lastUsedAt: m.lastUsedAt,
+            lastColo: m.lastColo,
+          };
+        });
+        return jsonResponse({ ok: true, accessMode: cell.accessMode, entries, summary, tokens });
+      }
+
+      if (action === "sessions" && request.method === "GET") {
+        const auth = await authorizeCell(cell, "admin", request.headers, url);
+        if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+        return jsonResponse({ ok: true, presence: Array.from(cell.presence.values()) });
+      }
+
+      if (action === "sessions" && request.method === "POST") {
+        const auth = await authorizeCell(cell, "write", request.headers, url);
+        if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+        let body: Record<string, unknown>;
+        try {
+          body = await readJsonBody(request);
+        } catch (err) {
+          return jsonResponse(
+            { ok: false, error: err instanceof Error ? err.message : "Invalid body." },
+            err instanceof RequestBodyError ? err.status : 400,
+          );
+        }
+        const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
+        const deviceId = typeof body.deviceId === "string" ? body.deviceId.trim() : "";
+        if (!sessionId && (!deviceId || !/^[A-Za-z0-9:._-]{4,96}$/.test(deviceId))) {
+          return jsonResponse({ ok: false, error: "Provide sessionId or deviceId to disconnect." }, 400);
+        }
+        const isAdmin = auth.scopes.includes("admin");
+        const callerDeviceId = typeof body.callerDeviceId === "string" ? body.callerDeviceId.trim() : "";
+        let disconnected = 0;
+        for (const [sid, entry] of Array.from(cell.presence.entries())) {
+          const entryDevice = String(entry.deviceId ?? "");
+          const entryAlias = String(entry.alias ?? "");
+          const matches = (sessionId && sid === sessionId) || (deviceId && entryDevice === deviceId);
+          if (!matches) continue;
+          const allowed =
+            isAdmin ||
+            (Boolean(auth.principalAlias) && entryAlias === auth.principalAlias) ||
+            (cell.accessMode !== "token-required" && Boolean(callerDeviceId && callerDeviceId === entryDevice));
+          if (!allowed) {
+            return jsonResponse(
+              { ok: false, error: "Admin scope required to disconnect another peer's session." },
+              403,
+            );
+          }
+          cell.presence.delete(sid);
+          disconnected += 1;
+        }
+        if (sessionId) {
+          opts.onEvictSockets?.(cell.id, {
+            sessionId,
+            code: 4001,
+            reason: "Session disconnected via Device Manager",
+          });
+        }
+        if (deviceId) {
+          opts.onEvictSockets?.(cell.id, {
+            deviceId,
+            code: 4001,
+            reason: "Session disconnected via Device Manager",
+          });
+        }
+        return jsonResponse({
+          ok: true,
+          disconnected,
+          presence: Array.from(cell.presence.values()),
+        });
       }
 
       if (action === "auth" && request.method === "GET") {

@@ -368,4 +368,140 @@ describe("Slice 1D: Runtime Hardening (Verified importBundle, Persistent node:sq
     const anonGrants = await host.handleRequest(new Request("http://local/api/cells/big-cell/grants"));
     expect(anonGrants.status).toBe(401);
   });
+
+  it("verifies Wave C StandaloneHost Layer-6 route parity (schema, blobs/Range, streams, token policy, access-log, sessions, envelopes/send, body cap)", async () => {
+    const { fs, os, path, NodeSqliteFactLogStore } = await loadNodeModules();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sc-wave-c-"));
+    const evicted: Array<{ cellId: string; rule: Record<string, unknown> }> = [];
+    try {
+      const host = createStandaloneHost({
+        createStore: (cellId) => new NodeSqliteFactLogStore(path.join(tmpDir, `${cellId}.sqlite`)) as unknown as StandaloneCellStore,
+        onEvictSockets: (cellId, rule) => { evicted.push({ cellId, rule: rule as unknown as Record<string, unknown> }); },
+        readBaseHtml: async () => "<html></html>",
+      });
+
+      // GET /api/schema
+      const schemaRes = await host.handleRequest(new Request("http://local/api/schema"));
+      expect(schemaRes.status).toBe(200);
+      const schemaJson = (await schemaRes.json()) as { catalog: unknown[] };
+      expect(Array.isArray(schemaJson.catalog) && schemaJson.catalog.length > 0).toBe(true);
+
+      // Install collab on src-cell so app-scoped storage routes accept it
+      const src = host.getCell("src-cell");
+      await installApps(src.engine, ["core", "collab"], ACTOR);
+
+      // Blobs: POST -> GET 200 (nosniff + CSP sandbox) -> GET 206 Range -> DELETE
+      const blobPost = await host.handleRequest(
+        new Request("http://local/api/cells/src-cell/apps/collab/blobs/hello-bin", {
+          method: "POST",
+          headers: { "X-Blob-Mime": "text/plain" },
+          body: "hello world",
+        }),
+      );
+      expect(blobPost.status).toBe(201);
+      const blobGet = await host.handleRequest(new Request("http://local/api/cells/src-cell/apps/collab/blobs/hello-bin"));
+      expect(blobGet.status).toBe(200);
+      expect(blobGet.headers.get("X-Content-Type-Options")).toBe("nosniff");
+      expect(blobGet.headers.get("Content-Security-Policy")).toBe("sandbox");
+      expect(await blobGet.text()).toBe("hello world");
+      const blobRange = await host.handleRequest(
+        new Request("http://local/api/cells/src-cell/apps/collab/blobs/hello-bin", {
+          headers: { Range: "bytes=0-4" },
+        }),
+      );
+      expect(blobRange.status).toBe(206);
+      expect(await blobRange.text()).toBe("hello");
+      const blobDel = await host.handleRequest(
+        new Request("http://local/api/cells/src-cell/apps/collab/blobs/hello-bin", { method: "DELETE" }),
+      );
+      expect(blobDel.status).toBe(200);
+
+      // Streams: POST -> GET -> GET _items -> DELETE
+      const streamPost = await host.handleRequest(
+        new Request("http://local/api/cells/src-cell/apps/collab/streams/notes/s1", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ items: [{ kind: "msg", payload: { text: "hi" } }] }),
+        }),
+      );
+      expect(streamPost.status).toBe(201);
+      const streamItems = await host.handleRequest(
+        new Request("http://local/api/cells/src-cell/apps/collab/streams/notes/_items"),
+      );
+      expect(streamItems.status).toBe(200);
+      const itemsJson = (await streamItems.json()) as { items: unknown[] };
+      expect(itemsJson.items).toHaveLength(1);
+      const streamDel = await host.handleRequest(
+        new Request("http://local/api/cells/src-cell/apps/collab/streams/notes/s1", { method: "DELETE" }),
+      );
+      expect(streamDel.status).toBe(200);
+
+      // Token policy + access-log + 256 KB body cap
+      const tokRes = await host.handleRequest(
+        new Request("http://local/api/cells/src-cell/tokens", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ label: "ops", scopes: ["read", "write", "admin"] }),
+        }),
+      );
+      expect(tokRes.status).toBe(201);
+      const tokId = ((await tokRes.json()) as { token: { id: string } }).token.id;
+      const polRes = await host.handleRequest(
+        new Request(`http://local/api/cells/src-cell/tokens/${tokId}/policy`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ paused: true }),
+        }),
+      );
+      expect(polRes.status).toBe(200);
+      expect(evicted.some((e) => e.rule.revokedTokenId === tokId)).toBe(true);
+      const logRes = await host.handleRequest(new Request("http://local/api/cells/src-cell/access-log"));
+      expect(logRes.status).toBe(200);
+      const logJson = (await logRes.json()) as { ok: boolean; entries: unknown[] };
+      expect(logJson.ok).toBe(true);
+      expect(logJson.entries.length).toBeGreaterThanOrEqual(1);
+
+      const bigBody = JSON.stringify({ pad: "x".repeat(300 * 1024) });
+      const tooBig = await host.handleRequest(
+        new Request(`http://local/api/cells/src-cell/tokens/${tokId}/policy`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: bigBody,
+        }),
+      );
+      expect(tooBig.status).toBe(413);
+
+      // Sessions GET + POST disconnect
+      src.presence.set("sess-1", { sessionId: "sess-1", deviceId: "dev-1234", alias: "@steward" });
+      const sessGet = await host.handleRequest(new Request("http://local/api/cells/src-cell/sessions"));
+      expect(sessGet.status).toBe(200);
+      expect(((await sessGet.json()) as { presence: unknown[] }).presence).toHaveLength(1);
+      const sessPost = await host.handleRequest(
+        new Request("http://local/api/cells/src-cell/sessions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sessionId: "sess-1" }),
+        }),
+      );
+      expect(sessPost.status).toBe(200);
+      expect(((await sessPost.json()) as { disconnected: number }).disconnected).toBe(1);
+      expect(evicted.some((e) => e.rule.sessionId === "sess-1")).toBe(true);
+
+      // POST /envelopes/send in-process delivery
+      const sendRes = await host.handleRequest(
+        new Request("http://local/api/cells/src-cell/envelopes/send", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ toCell: "dst-cell", kind: "message", message: "ping from src" }),
+        }),
+      );
+      expect(sendRes.status).toBe(201);
+      const dst = host.getCell("dst-cell");
+      expect(dst.envelopes.filter((e) => e.direction === "inbound")).toHaveLength(1);
+
+      host.closeAll();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

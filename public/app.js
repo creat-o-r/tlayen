@@ -1521,25 +1521,38 @@ const siteCardDecoratorRegistry = new Map();
 const siteArticleSourceRegistry = new Map();
 const siteActionDefaultRegistry = new Map();
 
+function makeMapDisposer(map, key, entry) {
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    if (map.get(key) === entry) map.delete(key);
+  };
+}
+
 function registerStageSlot(id, spec) {
   const key = String(id || "").trim();
-  if (!key || !spec || typeof spec.render !== "function") return;
-  stageSlotRegistry.set(key, {
+  if (!key || !spec || typeof spec.render !== "function") return () => {};
+  const entry = {
     id: key,
     render: spec.render,
     mount: typeof spec.mount === "function" ? spec.mount : null,
-  });
+  };
+  stageSlotRegistry.set(key, entry);
+  return makeMapDisposer(stageSlotRegistry, key, entry);
 }
 
 function registerSiteSection(id, spec) {
   const key = String(id || "").trim();
-  if (!key || !spec || typeof spec.render !== "function") return;
-  siteSectionRegistry.set(key, {
+  if (!key || !spec || typeof spec.render !== "function") return () => {};
+  const entry = {
     id: key,
     fullBleed: Boolean(spec.fullBleed),
     render: spec.render,
     mount: typeof spec.mount === "function" ? spec.mount : null,
-  });
+  };
+  siteSectionRegistry.set(key, entry);
+  return makeMapDisposer(siteSectionRegistry, key, entry);
 }
 
 function getSiteSection(id) {
@@ -1549,8 +1562,8 @@ function getSiteSection(id) {
 
 function registerShell(id, spec) {
   const key = String(id || "").trim().toLowerCase();
-  if (!/^[a-z0-9_-]{1,32}$/.test(key) || !spec || typeof spec.render !== "function") return;
-  shellRegistry.set(key, {
+  if (!/^[a-z0-9_-]{1,32}$/.test(key) || !spec || typeof spec.render !== "function") return () => {};
+  const entry = {
     id: key,
     appId: String(spec.appId || key),
     label: String(spec.label || key),
@@ -1564,7 +1577,9 @@ function registerShell(id, spec) {
     renderTopbarNav: typeof spec.renderTopbarNav === "function" ? spec.renderTopbarNav : null,
     render: spec.render,
     mount: typeof spec.mount === "function" ? spec.mount : null,
-  });
+  };
+  shellRegistry.set(key, entry);
+  return makeMapDisposer(shellRegistry, key, entry);
 }
 
 function computeDeclarativeMetric(st, ctx, spec) {
@@ -2814,9 +2829,10 @@ function mountSurface(paneEl, viewId) {
 }
 
 function registerCanvasWidget(id, spec) {
-  if (!id || !spec || typeof spec.render !== "function") return;
-  canvasWidgetRegistry.set(String(id), {
-    id: String(id),
+  if (!id || !spec || typeof spec.render !== "function") return () => {};
+  const key = String(id);
+  const entry = {
+    id: key,
     title: String(spec.title || id),
     accent: String(spec.accent || ""),
     span: spec.span || "normal",
@@ -2825,7 +2841,9 @@ function registerCanvasWidget(id, spec) {
     appliesTo: typeof spec.appliesTo === "function" ? spec.appliesTo : () => true,
     render: spec.render,
     mount: typeof spec.mount === "function" ? spec.mount : null,
-  });
+  };
+  canvasWidgetRegistry.set(key, entry);
+  return makeMapDisposer(canvasWidgetRegistry, key, entry);
 }
 
 function syncUrlViewAndSplit(replace = true) {
@@ -2921,7 +2939,7 @@ function toggleSplitView(targetView) {
 }
 
 function injectStyle(id, cssText) {
-  if (!id || typeof document === "undefined") return;
+  if (!id || typeof document === "undefined") return () => {};
   const safeId = String(id).replace(/[^a-zA-Z0-9_-]/g, "");
   let styleEl = document.head.querySelector(`style[data-app-style="${safeId}"]`);
   if (!styleEl) {
@@ -2929,37 +2947,69 @@ function injectStyle(id, cssText) {
     styleEl.dataset.appStyle = safeId;
     document.head.appendChild(styleEl);
   }
-  styleEl.textContent = String(cssText || "");
+  const text = String(cssText || "");
+  styleEl.textContent = text;
+  const ref = styleEl;
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    if (ref.isConnected && ref.textContent === text) ref.remove();
+  };
 }
 
 function registerAppSurface(appId, spec) {
-  if (!appId || !spec || typeof spec !== "object") return;
-  appSurfaceRegistry.set(String(appId), spec);
+  if (!appId || !spec || typeof spec !== "object") return () => {};
+  const key = String(appId);
+  appSurfaceRegistry.set(key, spec);
+  return makeMapDisposer(appSurfaceRegistry, key, spec);
 }
 
 function registerInspectorRenderer(entityId, fn) {
-  if (!entityId || typeof fn !== "function") return;
-  inspectorRendererRegistry.set(String(entityId), fn);
+  if (!entityId || typeof fn !== "function") return () => {};
+  const key = String(entityId);
+  inspectorRendererRegistry.set(key, fn);
+  return makeMapDisposer(inspectorRendererRegistry, key, fn);
 }
 
 function registerEntityColumns(entityId, providerId, fn) {
-  if (!entityId || !providerId || typeof fn !== "function") return;
+  if (!entityId || !providerId || typeof fn !== "function") return () => {};
   let byProvider = entityColumnRegistry.get(entityId);
   if (!byProvider) {
     byProvider = new Map();
     entityColumnRegistry.set(entityId, byProvider);
   }
   byProvider.set(providerId, fn);
+  const mapRef = byProvider;
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    if (mapRef.get(providerId) === fn) mapRef.delete(providerId);
+    if (mapRef.size === 0 && entityColumnRegistry.get(entityId) === mapRef) {
+      entityColumnRegistry.delete(entityId);
+    }
+  };
 }
 
 function registerRecordActions(entityId, providerId, fn) {
-  if (!entityId || !providerId || typeof fn !== "function") return;
+  if (!entityId || !providerId || typeof fn !== "function") return () => {};
   let byProvider = recordActionRegistry.get(entityId);
   if (!byProvider) {
     byProvider = new Map();
     recordActionRegistry.set(entityId, byProvider);
   }
   byProvider.set(providerId, fn);
+  const mapRef = byProvider;
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    if (mapRef.get(providerId) === fn) mapRef.delete(providerId);
+    if (mapRef.size === 0 && recordActionRegistry.get(entityId) === mapRef) {
+      recordActionRegistry.delete(entityId);
+    }
+  };
 }
 
 function getEntityExtraColumns(entityId) {
@@ -3093,16 +3143,22 @@ const loadedUiModuleExports = new Map();
 const loadingUiModules = new Set();
 
 function registerFormHelper(intentId, spec) {
-  if (!intentId || !spec || typeof spec.render !== "function") return;
-  formHelperRegistry.set(String(intentId), {
+  if (!intentId || !spec || typeof spec.render !== "function") return () => {};
+  const key = String(intentId);
+  const entry = {
     render: spec.render,
     mount: typeof spec.mount === "function" ? spec.mount : null,
-  });
+  };
+  formHelperRegistry.set(key, entry);
+  return makeMapDisposer(formHelperRegistry, key, entry);
 }
 
 function registerViewOverride(entityId, slotName) {
-  if (!entityId || !slotName) return;
-  viewOverrideRegistry.set(String(entityId), String(slotName));
+  if (!entityId || !slotName) return () => {};
+  const key = String(entityId);
+  const val = String(slotName);
+  viewOverrideRegistry.set(key, val);
+  return makeMapDisposer(viewOverrideRegistry, key, val);
 }
 
 const activeUiScopes = new Map();
@@ -3263,9 +3319,9 @@ function createUiScope(lensSpec = {}, parentScope = null) {
       }
       return dispatchIntent(intentId, payload);
     },
-    onSignal: (handler) => {
+    onSignal: (topic, handler) => {
       if (disposed || typeof onSignal !== "function") return () => {};
-      const off = onSignal((ev) => {
+      const off = onSignal(topic, (ev) => {
         if (!disposed) handler(ev);
       });
       ac.signal.addEventListener("abort", () => {
@@ -3273,8 +3329,43 @@ function createUiScope(lensSpec = {}, parentScope = null) {
       }, { once: true });
       return off;
     },
+    trackDisposer: (fn) => {
+      if (typeof fn !== "function") return () => {};
+      if (disposed) {
+        try { fn(); } catch { /* ignore */ }
+        return () => {};
+      }
+      let done = false;
+      const run = () => {
+        if (done) return;
+        done = true;
+        ac.signal.removeEventListener("abort", run);
+        try { fn(); } catch { /* ignore */ }
+      };
+      ac.signal.addEventListener("abort", run, { once: true });
+      return run;
+    },
   };
   return scopeObj;
+}
+
+function createScopedHostApi(scope) {
+  const base = window.SovereignCellUI || {};
+  const wrapped = Object.create(base);
+  for (const key of Object.keys(base)) {
+    if (
+      typeof base[key] === "function" &&
+      (key.startsWith("register") || key === "injectStyle" || key === "onSignal") &&
+      key !== "registerPasskey"
+    ) {
+      wrapped[key] = (...args) => {
+        if (scope.disposed) return () => {};
+        const ret = base[key](...args);
+        return typeof ret === "function" ? scope.trackDisposer(ret) : ret;
+      };
+    }
+  }
+  return wrapped;
 }
 
 function mountLoadedAppUiModule(url, app, mod) {
@@ -3290,8 +3381,10 @@ function mountLoadedAppUiModule(url, app, mod) {
     intents: allowedPrefixes,
   });
   activeUiScopes.set(url, scope);
+  const scopedUi = createScopedHostApi(scope);
   try {
-    mod.mountUi(scope);
+    const maybeCleanup = mod.mountUi(scope, scopedUi);
+    if (typeof maybeCleanup === "function") scope.trackDisposer(maybeCleanup);
   } catch (err) {
     console.error("Failed to mount app UI module:", url, err);
   }
@@ -4084,13 +4177,15 @@ function registerSlot(name, spec) {
   if (!spec || typeof spec.render !== "function") {
     throw new Error(`Slot "${name}" must provide a render(entityId, ctx) function.`);
   }
-  customSlotRegistry.set(key, {
+  const entry = {
     name: key,
     label: String(spec.label || key),
     appliesTo: typeof spec.appliesTo === "function" ? spec.appliesTo : null,
     render: spec.render,
     mount: typeof spec.mount === "function" ? spec.mount : null,
-  });
+  };
+  customSlotRegistry.set(key, entry);
+  return makeMapDisposer(customSlotRegistry, key, entry);
 }
 
 function listSlots() {
@@ -4102,7 +4197,7 @@ function listSlots() {
 }
 
 function registerTraitWidget(traitId, spec) {
-  if (!traitId || !spec || typeof spec.render !== "function") return;
+  if (!traitId || !spec || typeof spec.render !== "function") return () => {};
   const list = traitWidgetRegistry.get(traitId) || [];
   const next = {
     id: String(spec.id || `${traitId}:${list.length}`),
@@ -4114,18 +4209,31 @@ function registerTraitWidget(traitId, spec) {
   if (existingIdx >= 0) list[existingIdx] = next;
   else list.push(next);
   traitWidgetRegistry.set(traitId, list);
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    const cur = traitWidgetRegistry.get(traitId);
+    if (!cur) return;
+    const idx = cur.indexOf(next);
+    if (idx >= 0) cur.splice(idx, 1);
+    if (cur.length === 0) traitWidgetRegistry.delete(traitId);
+  };
 }
 
 function registerWorkspaceDock(id, spec) {
-  if (!id || !spec || typeof spec.render !== "function") return;
-  dockRegistry.set(String(id), {
-    id: String(id),
+  if (!id || !spec || typeof spec.render !== "function") return () => {};
+  const key = String(id);
+  const entry = {
+    id: key,
     label: String(spec.label || id),
     badge: typeof spec.badge === "function" ? spec.badge : null,
     shouldShow: typeof spec.shouldShow === "function" ? spec.shouldShow : () => true,
     onOpenParams: typeof spec.onOpenParams === "function" ? spec.onOpenParams : null,
     render: spec.render,
-  });
+  };
+  dockRegistry.set(key, entry);
+  return makeMapDisposer(dockRegistry, key, entry);
 }
 
 function hasDock(id) {
@@ -4147,13 +4255,16 @@ function closeDock() {
 }
 
 function registerFormPane(id, spec) {
-  if (!id || !spec || typeof spec.render !== "function") return;
-  formPaneRegistry.set(String(id), {
-    id: String(id),
+  if (!id || !spec || typeof spec.render !== "function") return () => {};
+  const key = String(id);
+  const entry = {
+    id: key,
     label: String(spec.label || id),
     shouldShow: typeof spec.shouldShow === "function" ? spec.shouldShow : () => true,
     render: spec.render,
-  });
+  };
+  formPaneRegistry.set(key, entry);
+  return makeMapDisposer(formPaneRegistry, key, entry);
 }
 
 function registerInboxProvider(id, fn) {
@@ -4226,37 +4337,44 @@ function registerSiteArticleSource(id, fn) {
 function registerSiteActionDefault(id, spec) {
   if (!id || !spec) return () => {};
   const key = String(id);
-  siteActionDefaultRegistry.set(key, { id: key, ...spec });
-  return () => {
-    siteActionDefaultRegistry.delete(key);
-  };
+  const entry = { id: key, ...spec };
+  siteActionDefaultRegistry.set(key, entry);
+  return makeMapDisposer(siteActionDefaultRegistry, key, entry);
 }
 
 function registerBlockRenderer(kind, spec) {
-  if (!kind || !spec || typeof spec.render !== "function") return;
-  blockRendererRegistry.set(String(kind), {
-    kind: String(kind),
+  if (!kind || !spec || typeof spec.render !== "function") return () => {};
+  const key = String(kind);
+  const entry = {
+    kind: key,
     label: String(spec.label || kind),
     appliesTo: typeof spec.appliesTo === "function" ? spec.appliesTo : () => true,
     render: spec.render,
     mount: typeof spec.mount === "function" ? spec.mount : null,
-  });
+  };
+  blockRendererRegistry.set(key, entry);
+  return makeMapDisposer(blockRendererRegistry, key, entry);
 }
 
 function registerViewWrapper(id, fn) {
-  if (!id || typeof fn !== "function") return;
-  viewWrapperRegistry.set(String(id), fn);
+  if (!id || typeof fn !== "function") return () => {};
+  const key = String(id);
+  viewWrapperRegistry.set(key, fn);
+  return makeMapDisposer(viewWrapperRegistry, key, fn);
 }
 
 function registerTopbarWidget(id, spec) {
-  if (!id || !spec || typeof spec.render !== "function") return;
-  topbarWidgetRegistry.set(String(id), {
-    id: String(id),
+  if (!id || !spec || typeof spec.render !== "function") return () => {};
+  const key = String(id);
+  const entry = {
+    id: key,
     order: Number(spec.order ?? 50),
     shouldShow: typeof spec.shouldShow === "function" ? spec.shouldShow : () => true,
     render: spec.render,
     mount: typeof spec.mount === "function" ? spec.mount : null,
-  });
+  };
+  topbarWidgetRegistry.set(key, entry);
+  return makeMapDisposer(topbarWidgetRegistry, key, entry);
 }
 
 function renderTopbarWidgets() {
@@ -4293,59 +4411,86 @@ function renderTopbarWidgets() {
 }
 
 function registerRecordSection(id, spec) {
-  if (!id || !spec || typeof spec.render !== "function") return;
-  recordSectionRegistry.set(String(id), {
-    id: String(id),
+  if (!id || !spec || typeof spec.render !== "function") return () => {};
+  const key = String(id);
+  const entry = {
+    id: key,
     order: Number(spec.order ?? 50),
     shouldShow: typeof spec.shouldShow === "function" ? spec.shouldShow : () => true,
     render: spec.render,
     mount: typeof spec.mount === "function" ? spec.mount : null,
-  });
+  };
+  recordSectionRegistry.set(key, entry);
+  return makeMapDisposer(recordSectionRegistry, key, entry);
 }
 
 function registerShellTopicBridge(topic, spec) {
-  if (!topic || !spec || !spec.shellId) return;
-  shellTopicRegistry.set(String(topic), {
+  if (!topic || !spec || !spec.shellId) return () => {};
+  const key = String(topic);
+  const entry = {
     shellId: String(spec.shellId),
     tabNames: Array.isArray(spec.tabNames) ? spec.tabNames.map(String) : [],
     externalTabs: spec.externalTabs && typeof spec.externalTabs === "object" ? { ...spec.externalTabs } : {},
-  });
+  };
+  shellTopicRegistry.set(key, entry);
+  return makeMapDisposer(shellTopicRegistry, key, entry);
 }
 
 function registerBoardLaneHandler(entityId, spec) {
-  if (!entityId || !spec) return;
-  boardLaneHandlerRegistry.set(String(entityId), {
+  if (!entityId || !spec) return () => {};
+  const key = String(entityId);
+  const entry = {
     canMove: typeof spec.canMove === "function" ? spec.canMove : null,
     transition: typeof spec.transition === "function" ? spec.transition : null,
-  });
+  };
+  boardLaneHandlerRegistry.set(key, entry);
+  return makeMapDisposer(boardLaneHandlerRegistry, key, entry);
 }
 
 function registerOverviewQuickBar(id, spec) {
-  if (!id || !spec || typeof spec.render !== "function") return;
-  overviewQuickBarRegistry.set(String(id), {
-    id: String(id),
+  if (!id || !spec || typeof spec.render !== "function") return () => {};
+  const key = String(id);
+  const entry = {
+    id: key,
     order: Number(spec.order ?? 50),
     shouldShow: typeof spec.shouldShow === "function" ? spec.shouldShow : () => true,
     render: spec.render,
     mount: typeof spec.mount === "function" ? spec.mount : null,
-  });
+  };
+  overviewQuickBarRegistry.set(key, entry);
+  return makeMapDisposer(overviewQuickBarRegistry, key, entry);
 }
 
 function registerEntityUpdateSpec(entityId, spec) {
-  if (!entityId || !spec?.intentId || !spec?.idField) return;
-  ENTITY_UPDATE_INTENT_MAP[String(entityId)] = {
+  if (!entityId || !spec?.intentId || !spec?.idField) return () => {};
+  const key = String(entityId);
+  const prev = ENTITY_UPDATE_INTENT_MAP[key];
+  const hadPrev = Object.prototype.hasOwnProperty.call(ENTITY_UPDATE_INTENT_MAP, key);
+  const entry = {
     intentId: String(spec.intentId),
     idField: String(spec.idField),
+  };
+  ENTITY_UPDATE_INTENT_MAP[key] = entry;
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    if (ENTITY_UPDATE_INTENT_MAP[key] !== entry) return;
+    if (hadPrev) ENTITY_UPDATE_INTENT_MAP[key] = prev;
+    else delete ENTITY_UPDATE_INTENT_MAP[key];
   };
 }
 
 function registerShareEnvelopeBuilder(id, spec) {
-  if (!id || !spec || typeof spec.build !== "function") return;
-  shareEnvelopeRegistry.set(String(id), {
-    id: String(id),
+  if (!id || !spec || typeof spec.build !== "function") return () => {};
+  const key = String(id);
+  const entry = {
+    id: key,
     order: Number(spec.order ?? 50),
     build: spec.build,
-  });
+  };
+  shareEnvelopeRegistry.set(key, entry);
+  return makeMapDisposer(shareEnvelopeRegistry, key, entry);
 }
 
 function sendSignal(topic, roomKey, payload = {}) {
@@ -4700,21 +4845,24 @@ const lifecycleHookRegistry = new Map();
 const siteActionRegistry = new Map();
 
 function registerLifecycleHook(id, spec) {
-  if (!id || !spec || typeof spec !== "object") return;
-  lifecycleHookRegistry.set(String(id), {
-    id: String(id),
+  if (!id || !spec || typeof spec !== "object") return () => {};
+  const key = String(id);
+  const entry = {
+    id: key,
     appId: String(spec.appId || ""),
     onStateUpdate: typeof spec.onStateUpdate === "function" ? spec.onStateUpdate : null,
     onNavigate: typeof spec.onNavigate === "function" ? spec.onNavigate : null,
     onWorkspaceChange: typeof spec.onWorkspaceChange === "function" ? spec.onWorkspaceChange : null,
     onDispose: typeof spec.onDispose === "function" ? spec.onDispose : null,
-  });
+  };
+  lifecycleHookRegistry.set(key, entry);
   notifyLifecycleHooks("state");
+  return makeMapDisposer(lifecycleHookRegistry, key, entry);
 }
 
 function notifyLifecycleHooks(eventKind) {
   const installed = new Set(state.installedAppIds || []);
-  for (const hook of lifecycleHookRegistry.values()) {
+  for (const [key, hook] of Array.from(lifecycleHookRegistry.entries())) {
     if (hook.appId && !installed.has(hook.appId)) {
       if (hook.onDispose) {
         try {
@@ -4723,6 +4871,7 @@ function notifyLifecycleHooks(eventKind) {
           // ignore
         }
       }
+      lifecycleHookRegistry.delete(key);
       continue;
     }
     const fn =
@@ -4742,9 +4891,10 @@ function notifyLifecycleHooks(eventKind) {
 }
 
 function registerSiteAction(id, spec) {
-  if (!id || !spec || typeof spec.onClick !== "function") return;
-  siteActionRegistry.set(String(id), {
-    id: String(id),
+  if (!id || !spec || typeof spec.onClick !== "function") return () => {};
+  const key = String(id);
+  const entry = {
+    id: key,
     appId: String(spec.appId || ""),
     label: String(spec.label || id),
     title: String(spec.title || ""),
@@ -4752,7 +4902,9 @@ function registerSiteAction(id, spec) {
     order: Number(spec.order ?? 50),
     shouldShow: typeof spec.shouldShow === "function" ? spec.shouldShow : () => true,
     onClick: spec.onClick,
-  });
+  };
+  siteActionRegistry.set(key, entry);
+  return makeMapDisposer(siteActionRegistry, key, entry);
 }
 
 function listSiteActions(visitorMode = false) {
