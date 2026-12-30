@@ -1450,7 +1450,40 @@ async function main() {
     }
     console.log("  ✓ 3-Host federation outbox parity & fail-closed SSRF rejection verified (Cloudflare DO + Node 22 + Bun 1.2)");
 
-    console.log("\n🎉 ALL 3-HOST DISTRIBUTION MATRIX + MILESTONE 2 CHAOS + MILESTONE 3 PROXY/SSR/IDENTITY + MILESTONE 4 FEDERATION TESTS PASSED!");
+    // 8g. M5 Interop & E2EE Epoch 3-Host Parity (CDC NDJSON, JSON-LD, CSV, Parquet-schema, e2ee/epochs)
+    for (const [label, baseUrl] of [
+      ["Cloudflare DO", cfUrl],
+      ["Node 22", nodeUrl],
+      ["Bun 1.2", bunUrl],
+    ]) {
+      const cdcRes = await fetch(`${baseUrl}/api/cells/${fedCellId}/events/stream?format=ndjson&afterSeq=0&limit=10`);
+      assert.equal(cdcRes.status, 200, `[${label}] CDC /events/stream failed: ${cdcRes.status}`);
+      assert.ok((cdcRes.headers.get("content-type") || "").includes("application/x-ndjson"), `[${label}] CDC missing ndjson content-type`);
+      const cdcBody = await cdcRes.text();
+      assert.ok(cdcBody.includes('"type":"cursor"'), `[${label}] CDC missing cursor frame`);
+
+      const ldRes = await fetch(`${baseUrl}/api/cells/${fedCellId}/export?format=jsonld`);
+      assert.equal(ldRes.status, 200, `[${label}] JSON-LD export failed: ${ldRes.status}`);
+      assert.ok((ldRes.headers.get("content-type") || "").includes("application/ld+json"), `[${label}] JSON-LD wrong content-type`);
+      const ldJson = await ldRes.json();
+      assert.ok(ldJson["@context"] && Array.isArray(ldJson["@graph"]), `[${label}] JSON-LD missing @context/@graph`);
+
+      const csvRes = await fetch(`${baseUrl}/api/cells/${fedCellId}/export?format=csv`);
+      assert.equal(csvRes.status, 200, `[${label}] CSV export failed: ${csvRes.status}`);
+      assert.ok((csvRes.headers.get("content-type") || "").includes("text/csv"), `[${label}] CSV wrong content-type`);
+
+      const pqRes = await fetch(`${baseUrl}/api/cells/${fedCellId}/export?format=parquet-schema`);
+      assert.equal(pqRes.status, 200, `[${label}] parquet-schema export failed: ${pqRes.status}`);
+      const pqJson = await pqRes.json();
+      assert.equal(pqJson.format, "sovereign-cell-parquet-schema/v1", `[${label}] wrong parquet-schema format`);
+
+      const epRes = await apiJson(baseUrl, `/api/cells/${fedCellId}/e2ee/epochs`);
+      assert.equal(epRes.status, 200, `[${label}] GET /e2ee/epochs failed: ${epRes.status}`);
+      assert.equal(epRes.json?.ok, true, `[${label}] /e2ee/epochs ok !== true`);
+    }
+    console.log("  ✓ 3-Host CDC stream, JSON-LD, CSV, Parquet-schema & E2EE epochs parity verified (Cloudflare DO + Node 22 + Bun 1.2)");
+
+    console.log("\n🎉 ALL 3-HOST DISTRIBUTION MATRIX + MILESTONE 2 CHAOS + MILESTONE 3 PROXY/SSR/IDENTITY + MILESTONE 4 FEDERATION + M5 PARITY TESTS PASSED!");
   } catch (err) {
     console.error("\n❌ Distribution Matrix E2E failed:", err);
     if (wranglerProc.logs.length > 0) {

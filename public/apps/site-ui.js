@@ -847,18 +847,6 @@ function renderRecordCard(ui, state, entityDef, rec, actionIntentId, ctaLabel) {
   if (d.dueDate || d.scheduledFor) metaBits.push(String(d.dueDate || d.scheduledFor));
   if (stockBadge) metaBits.push(stockBadge);
 
-  let meterHtml = "";
-  if (entityDef.id === "tribal.proposal") {
-    const rows = state.projection?.registers?.["tribal.governanceLedger"] || [];
-    const gov = rows.find((r) => r.groupKey === rec.id);
-    if (gov) {
-      const app = Number(gov.values?.approvals || 0);
-      const abs = Number(gov.values?.abstentions || 0);
-      const blk = Number(gov.values?.blocks || 0);
-      meterHtml = `<div class="sc-site-meta-list"><span class="badge badge-ok">${esc(String(app))} approve</span><span class="badge">${esc(String(abs))} abstain</span><span class="badge badge-danger">${esc(String(blk))} block</span></div>`;
-    }
-  }
-
   const decorators = ui?.listSiteCardDecorators?.() || [];
   let decoratedBadgesHtml = "";
   let decoratedFooterHtml = "";
@@ -899,7 +887,6 @@ function renderRecordCard(ui, state, entityDef, rec, actionIntentId, ctaLabel) {
           </div>
         </div>
         ${caption ? `<p style="margin:0;font-size:0.88rem;line-height:1.5;color:var(--site-muted)">${esc(String(caption).slice(0, 220))}</p>` : ""}
-        ${meterHtml}
         ${metaBits.length > 0 ? `<div class="sc-site-meta-list">${metaBits.map((b) => `<span>${esc(b)}</span>`).join("<span>·</span>")}</div>` : ""}
       </div>
       ${decoratedFooterHtml}

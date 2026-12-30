@@ -861,5 +861,18 @@ export function mountUi(scope, scopedUi) {
   scope?.trackDisposer?.(() => {
     if (_scopedUi === scopedUi) _scopedUi = null;
   });
+  scopedUi.registerSiteCardDecorator?.("tribal.governance", (entityDef, rec, state) => {
+    if (entityDef?.id !== "tribal.proposal") return null;
+    const rows = state?.projection?.registers?.["tribal.governanceLedger"] || [];
+    const gov = rows.find((r) => r.groupKey === rec?.id);
+    if (!gov) return null;
+    const esc = scopedUi.escapeHtml || ((s) => String(s));
+    const app = Number(gov.values?.approvals || 0);
+    const abs = Number(gov.values?.abstentions || 0);
+    const blk = Number(gov.values?.blocks || 0);
+    return {
+      footerHtml: `<div class="sc-site-meta-list"><span class="badge badge-ok">${esc(String(app))} approve</span><span class="badge">${esc(String(abs))} abstain</span><span class="badge badge-danger">${esc(String(blk))} block</span></div>`,
+    };
+  });
   registerTribalUI(scope);
 }
