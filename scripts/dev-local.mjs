@@ -675,7 +675,7 @@ export async function createLocalDevServer({
       }
 
       const cellMatch =
-        /^\/api\/cells\/([^/]+)\/(state|intents|dry-run|mcp|seed|demo-suite|family-suite|replay|export|tokens|access|envelopes|grants|sessions)$/.exec(
+        /^\/api\/cells\/([^/]+)\/(state|intents|dry-run|mcp|seed|demo-suite|family-suite|replay|events|export|import|tokens|access|envelopes|grants|sessions)$/.exec(
           pathname,
         );
       if (cellMatch) {
@@ -719,8 +719,9 @@ export async function createLocalDevServer({
           cell.tokens.push(stored);
           return sendJson(res, 201, {
             ok: true,
-            token: rawToken,
-            record: proto.toPublicAccessToken(stored),
+            token: proto.toPublicAccessToken(stored),
+            secret: rawToken,
+            accessMode: cell.accessMode,
             tokens: cell.tokens.map(proto.toPublicAccessToken),
           });
         }
@@ -971,6 +972,8 @@ export async function createLocalDevServer({
                 payload: input.payload ?? {},
                 actor,
                 effectiveDate: input.effectiveDate,
+                actorPubKey: input.actorPubKey ?? input.actor?.pubKey,
+                actorSig: input.actorSig,
                 idempotencyKey,
                 expectedSeq,
                 expectedHeadHash,
@@ -1261,8 +1264,10 @@ export async function createLocalDevServer({
       for (const cell of cells.values()) {
         for (const sseRes of cell.sseResponses) sseRes.end();
         for (const ws of cell.sockets) ws.close();
+        cell.store?.close?.();
       }
       await new Promise((resolve) => wss.close(() => resolve()));
+      server.closeAllConnections?.();
       await new Promise((resolve) => server.close(() => resolve()));
     },
   };

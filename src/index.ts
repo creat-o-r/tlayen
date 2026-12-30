@@ -601,7 +601,7 @@ export default {
       }
 
       // Cell REST endpoints: /api/cells/:cellId/:action
-      const cellMatch = /^\/api\/cells\/([^/]+)\/(state|intents|dry-run|mcp|seed|demo-suite|family-suite|replay|export|tokens|access|access-log|invites\/redeem|envelopes|grants|sessions)$/.exec(pathname);
+      const cellMatch = /^\/api\/cells\/([^/]+)\/(state|intents|dry-run|mcp|seed|demo-suite|family-suite|replay|events|export|import|tokens|access|access-log|invites\/redeem|envelopes|grants|sessions)$/.exec(pathname);
       if (cellMatch) {
         const cellId = normalizeCellId(decodeURIComponent(cellMatch[1]));
         if (!cellId) {
