@@ -19,7 +19,7 @@ import { parseFederationConfigFromEnv } from "./runtime/federation";
 import { handleSurfaceRequest } from "./runtime/surface-router";
 import { hasDataRestrictionOnLens } from "./kernel/lens";
 import type { CellProjection, CompiledCellSchema } from "./kernel/ir";
-import { formatCdcStreamResponse } from "./runtime/cell-coordinator";
+import { formatCdcStreamResponse, formatCellExportResponse } from "./runtime/cell-coordinator";
 import { APP_STORAGE_LIMITS, parseHttpByteRange } from "./runtime/app-storage";
 
 export { SovereignCellDO, normalizeCellId };
@@ -1162,9 +1162,38 @@ async function handleWorkerFetch(request: Request, env: Env): Promise<Response> 
             );
           }
           const bundleJson = await stub.exportBundle(cellId);
-          return rawJsonResponse(bundleJson, 200, {
-            "Content-Disposition": `attachment; filename="sovereign-cell-${cellId}.json"`,
-          });
+          const accept = request.headers.get("Accept") || "";
+          const formatParam = (url.searchParams.get("format") || "").toLowerCase();
+          const format =
+            formatParam === "ndjson" || accept.includes("application/x-ndjson")
+              ? "ndjson"
+              : formatParam === "jsonld" || accept.includes("application/ld+json")
+                ? "jsonld"
+                : "json";
+          if (format === "json") {
+            return rawJsonResponse(bundleJson, 200, {
+              "Content-Disposition": `attachment; filename="sovereign-cell-${cellId}.json"`,
+            });
+          }
+          const bundle = JSON.parse(bundleJson) as Parameters<typeof formatCellExportResponse>[0]["bundle"];
+          if (format === "jsonld") {
+            const stateJson = await stub.getState(cellId);
+            const state = JSON.parse(stateJson) as {
+              projection?: Parameters<typeof formatCellExportResponse>[0]["projection"];
+              schema?: Parameters<typeof formatCellExportResponse>[0]["schema"];
+            };
+            return formatCellExportResponse({
+              cellId,
+              bundle,
+              projection: state.projection,
+              schema: state.schema,
+              baseUrl: resolvePublicOrigin(url, request.headers, {
+                trustProxy: (env as unknown as { TRUST_PROXY?: string }).TRUST_PROXY === "1",
+              }).origin,
+              format: "jsonld",
+            });
+          }
+          return formatCellExportResponse({ cellId, bundle, format: "ndjson" });
         }
 
         if (action === "import" && request.method === "POST") {

@@ -13,6 +13,7 @@ import type { LiveDraftRecord } from "../kernel/collab-text";
 import type { CellEngine } from "../kernel/engine";
 import type { StoredEnvelope } from "../kernel/envelope";
 import { findLiveDraftEntity } from "../kernel/ir";
+import { buildJsonLdExport } from "../kernel/indexer";
 import {
   filterEnvelopesThroughLens,
   filterEventsThroughLens,
@@ -400,5 +401,59 @@ export function getSocketEvictionReason(
     return "Capability grant revoked";
   }
   return null;
+}
+
+/**
+ * Shared exporter returning raw JSON bundles, streamable NDJSON event logs,
+ * or semantic JSON-LD (`@context` / `@graph`) for interoperable consumers.
+ */
+export function formatCellExportResponse(input: {
+  cellId: string;
+  bundle: { events?: StoredEvent[] } & Record<string, unknown>;
+  projection?: Parameters<typeof buildJsonLdExport>[1];
+  schema?: Parameters<typeof buildJsonLdExport>[2];
+  baseUrl?: string;
+  format?: string;
+  corsHeaders?: Record<string, string>;
+}): Response {
+  const format = (input.format || "json").toLowerCase();
+  const baseHeaders: Record<string, string> = {
+    "Cache-Control": "no-store",
+    ...(input.corsHeaders ?? {}),
+  };
+
+  if (format === "ndjson") {
+    const events = Array.isArray(input.bundle.events) ? input.bundle.events : [];
+    const body = events.map((ev) => JSON.stringify(ev)).join("\n") + (events.length ? "\n" : "");
+    return new Response(body, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/x-ndjson; charset=utf-8",
+        "Content-Disposition": `attachment; filename="sovereign-cell-${input.cellId}.ndjson"`,
+        ...baseHeaders,
+      },
+    });
+  }
+
+  if (format === "jsonld" && input.projection && input.schema) {
+    const ld = buildJsonLdExport(input.cellId, input.projection, input.schema, input.baseUrl ?? "");
+    return new Response(JSON.stringify(ld, null, 2), {
+      status: 200,
+      headers: {
+        "Content-Type": "application/ld+json; charset=utf-8",
+        "Content-Disposition": `attachment; filename="sovereign-cell-${input.cellId}.jsonld"`,
+        ...baseHeaders,
+      },
+    });
+  }
+
+  return new Response(JSON.stringify(input.bundle, null, 2), {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Disposition": `attachment; filename="sovereign-cell-${input.cellId}.json"`,
+      ...baseHeaders,
+    },
+  });
 }
 

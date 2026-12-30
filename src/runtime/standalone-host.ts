@@ -15,6 +15,7 @@
 import {
   buildCellEventsPage,
   formatCdcStreamResponse,
+  formatCellExportResponse,
   buildCellStateSnapshot,
   resolveTrustedIssuerPubKeys,
 } from "./cell-coordinator";
@@ -2059,8 +2060,26 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
             403,
           );
         }
-        return jsonResponse(await engine.exportBundle(), 200, {
-          "Content-Disposition": `attachment; filename="sovereign-cell-${cell.id}.json"`,
+        const accept = request.headers.get("Accept") || "";
+        const formatParam = (url.searchParams.get("format") || "").toLowerCase();
+        const format =
+          formatParam === "ndjson" || accept.includes("application/x-ndjson")
+            ? "ndjson"
+            : formatParam === "jsonld" || accept.includes("application/ld+json")
+              ? "jsonld"
+              : "json";
+        const bundle = await engine.exportBundle();
+        return formatCellExportResponse({
+          cellId: cell.id,
+          bundle: bundle as unknown as Parameters<typeof formatCellExportResponse>[0]["bundle"],
+          ...(format === "jsonld"
+            ? {
+                projection: engine.computeProjection(),
+                schema: engine.schema,
+                baseUrl: resolvePublicOrigin(url, request.headers, { trustProxy }).origin,
+              }
+            : {}),
+          format,
         });
       }
 

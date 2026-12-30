@@ -444,7 +444,7 @@ Reconciled against **all 19 historical sessions in [CHATS_CONTEXT.md](../CHATS_C
 
 ### B. End-to-End Wiring of Milestone 4 Libraries
 - **CRDT convergence (`src/kernel/crdt.ts`):** *Partially wired (`v0.3.22`).* `kernel.mergeBranch` intent and `CellEngine.reconcileAndMergeBranch()` are now live (auto-anchoring 2-parent DAG merge frames for `consistency: "crdt"` while quarantining `causal` conflicts). Reconnect-time transport auto-trigger remains open.
-- **Blind-relay E2EE (`src/kernel/e2ee.ts`):** Wire `createRelayEpoch`, `rotateRelayEpoch`, `sealRelayPayload`, `openRelayPayload`, and `buildBlindRelayEventFrame` into Cell epoch storage, HTTP/WS relay endpoints, and key-rotation UX on revocation.
+- **Blind-relay E2EE (`src/kernel/e2ee.ts` + `src/runtime/e2ee-relay.ts`):** *Core runtime layer shipped (`v0.3.24`).* `src/runtime/e2ee-relay.ts` adds epoch persistence (`e2ee_relay_epochs_json`), `revokeAndRotateRelayEpoch()`, and ciphertext-only DAG integrity verification. HTTP/WS relay endpoints & revocation UI remain open.
 - **Local-first replica & offline queue (`src/kernel/replica.ts` + `public/core/replica-worker.js`):**
   - **Done (`v0.3.22`):** `payloadDigest` + Merkle-DAG hash + parent-linkage verification before append inside `replica-worker.js`.
   - **Done (`v0.3.22`):** Paginated `replica:sync` across `hasMore` / `nextAfterSeq` (100-page safety cap).
@@ -452,7 +452,7 @@ Reconciled against **all 19 historical sessions in [CHATS_CONTEXT.md](../CHATS_C
   - **Open:** Bind automatic optimistic offline UI triggers (chat messages, activity toggles — Session 10) and optional `@sqlite.org/sqlite-wasm` adapter binary.
 
 ### C. Remaining Runtime & Frontend De-Monolithing (Measured at `a571488`)
-- **Continue `CellCoordinator` extraction:** `cell-coordinator.ts` now includes `formatCdcStreamResponse()`, while `cell-do.ts` (`3,735` LOC) and `standalone-host.ts` (`2,660+` LOC) still share auth/token/state/archive orchestration; `engine.ts` is `2,500+` LOC (target `~700` LOC).
+- **Continue `CellCoordinator` extraction:** `cell-coordinator.ts` now includes `formatCdcStreamResponse()` & `formatCellExportResponse()`, while `cell-do.ts` (`3,735` LOC) and `standalone-host.ts` (`2,680+` LOC) still share auth/token/state/archive orchestration; `engine.ts` is `2,500+` LOC (target `~700` LOC).
 - **Continue `public/app.js` modularization & coupling drain:** `15,333+` LOC (`~647 KB` raw unminified), `277` cross-app references, `ENTITY_PRIMARY_SHELL_MAP`, `deriveContextTopic`. *(Done `v0.3.22`: `eventsTruncated`/`eventsBeforeSeq` tracking + `loadOlderEvents()` exposed on `SovereignCellUI`.)*
 - **Decouple `public/apps/site-ui.js` (`2,384+` LOC):** Clear remaining non-`site` lines. *(Done `v0.3.22`: `site-ui.js` now invokes `listSiteCardDecorators()`, `listSiteArticleSources()`, and `listSiteActionDefaults()`; `collab-ui.js` registers its article source via `registerSiteArticleSource`.)*
 - **Trim host CSS (`public/styles.css`, `7,860` LOC):** Move remaining `67` unique app-specific selectors into `public/apps/<id>-ui.js` via `injectStyle(...)`.
@@ -478,8 +478,9 @@ Reconciled against **all 19 historical sessions in [CHATS_CONTEXT.md](../CHATS_C
 - **Verify `scripts/dev-deno.ts` live**: Requires a CI/host environment with Deno 2 installed (absent in current VM).
 - **CI/CD & Browser E2E:** *CI shipped (`v0.3.23`).* `.github/workflows/ci.yml` runs `npm run check`, `npm run test:conformance`, and `npm run test:distributions` on every push/PR to `main`. Expand CDP/Playwright coverage (`test:ui`) across SSR hydration, offline queue, real WebAuthn/OTP UI, custom-domain routing, and all `17` app UIs.
 - **Standalone conformance runner:** *Baseline shipped (`v0.3.22`).* `npm run test:conformance` (`scripts/conformance.mjs`) verifies 6 protocol invariants + optional `--url <origin>` live probe; expand with fuzz/property tests as M5 lands.
-- **Milestone 5 Foundation (*Started `v0.3.23`*):**
-  - **Done (`v0.3.23`):** Pure `ProjectionIndexer` port + `extractIndexDocuments` + `buildJsonLdExport` (`src/kernel/indexer.ts`), disposable `SqliteProjectionIndexer` (`cell_idx_entities`, `cell_idx_fts` FTS5 w/ LIKE fallback in `src/runtime/sqlite-indexer.ts`), and cursor-resumable SSE/NDJSON CDC stream (`GET /api/cells/:id/events/stream?afterSeq=...` across CF Workers & StandaloneHost via `formatCdcStreamResponse`).
-  - **Open:** Parquet/Arrow/NDJSON exporters, downloadable read-only SQLite snapshots, Disposable Network `AppView` firehose aggregator, HTTP `?format=jsonld` content negotiation route, Stigmergic AI reactor subscriptions (`maxAgentHops`), dynamic WASM app runtime, and Go/Rust standalone verifier CLI.
+- **Milestone 5 Foundation (*Active `v0.3.23–v0.3.24`*):**
+  - **Done (`v0.3.23`):** Pure `ProjectionIndexer` port + `extractIndexDocuments` + `buildJsonLdExport` (`src/kernel/indexer.ts`), disposable `SqliteProjectionIndexer` (`cell_idx_entities`, `cell_idx_fts` FTS5 w/ LIKE fallback in `src/runtime/sqlite-indexer.ts`), and cursor-resumable SSE/NDJSON CDC stream (`GET /api/cells/:id/events/stream?afterSeq=...`).
+  - **Done (`v0.3.24`):** HTTP `?format=ndjson` & `?format=jsonld` / `Accept: application/ld+json` exports on `GET /api/cells/:id/export` (CF Workers + StandaloneHost via `formatCellExportResponse()`), reference disposable **`AppView` firehose aggregator** (`scripts/appview-indexer.mjs` / `npm run appview:sync`), and `src/runtime/e2ee-relay.ts`.
+  - **Open:** Parquet/Arrow exporters, downloadable read-only SQLite snapshots, Stigmergic AI reactor subscriptions (`maxAgentHops`), dynamic WASM app runtime, and Go/Rust standalone verifier CLI.
 
 
