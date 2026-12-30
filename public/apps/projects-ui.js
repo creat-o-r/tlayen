@@ -769,6 +769,12 @@ const PROJECTS_CSS = `
   border: 1px solid var(--site-border, var(--border));
   scrollbar-width: none;
 }
+@media (max-width: 640px) {
+  .proj-angle-pill-group {
+    flex-wrap: wrap;
+    border-radius: 16px;
+  }
+}
 .proj-angle-pill-btn {
   flex: none;
   border: 0;
@@ -858,7 +864,8 @@ const PROJECTS_CSS = `
   color: var(--site-text, var(--text));
   font: inherit;
   font-family: var(--font-mono, monospace);
-  inline-size: 9.8rem;
+  inline-size: min(13.5rem, 100%);
+  min-inline-size: 11.5rem;
 }
 .proj-goal-pill-strip {
   display: flex;
@@ -867,6 +874,11 @@ const PROJECTS_CSS = `
   gap: 0.42rem;
   padding-block: 0.1rem;
   scrollbar-width: thin;
+}
+@media (max-width: 640px) {
+  .proj-goal-pill-strip {
+    flex-wrap: wrap;
+  }
 }
 .proj-goal-pill {
   flex: none;
@@ -4010,7 +4022,7 @@ function renderProjectExperienceChooserHtml(ui, state, _sec, opts = {}) {
                 : `<span>Every Space starts calm and private — invite friends anytime with a link.</span>`
             }
           </div>
-          <button type="button" class="link-btn" style="font-size:0.8rem" data-proj-angle="business">Running a shop, studio, or co-op? Explore For Business →</button>
+          <button type="button" class="link-btn" style="font-size:0.8rem" data-proj-angle="business">Running a shop, studio, or co-op? Explore For <span style="white-space:nowrap">Business&nbsp;→</span></button>
         </div>
       </div>`;
   }

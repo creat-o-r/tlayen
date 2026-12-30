@@ -460,6 +460,8 @@ li {
 .workspace-dropdown-list {
   max-block-size: 16rem;
   overflow-y: auto;
+  overflow-x: hidden;
+  min-inline-size: 0;
 }
 
 .workspace-popover-sep {
@@ -6685,37 +6687,73 @@ body {
 }
 @media (max-width: 640px) {
   .topbar {
-    gap: 0.35rem;
-    padding-inline: 0.4rem 0.5rem;
+    flex-wrap: wrap;
+    inline-size: calc(100% - 0.5rem);
+    max-inline-size: 100%;
+    border-radius: 16px;
+    row-gap: 0.28rem;
+    column-gap: 0.3rem;
+    padding: 0.32rem 0.45rem;
+    min-block-size: auto;
+  }
+  .topbar,
+  .topbar.is-hidden:not(:focus-within) {
+    transform: none;
   }
   .topbar-left {
     flex: 1 1 auto;
     min-inline-size: 0;
-    gap: 0.3rem;
-    overflow: hidden;
+    flex-wrap: wrap;
+    gap: 0.28rem;
   }
   .topbar-right {
-    flex: 0 0 auto;
-    gap: 0.28rem;
+    flex: 0 1 auto;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    flex-wrap: wrap;
+    margin-inline-start: auto;
+    gap: 0.25rem;
   }
   .workspace-pill,
   .shell-switcher-pill {
-    max-inline-size: 6.6rem;
+    max-inline-size: 9.5rem;
     padding-inline: 0.45rem;
-    font-size: 0.75rem;
+    font-size: 0.76rem;
     flex-shrink: 1;
     min-inline-size: 0;
   }
+  .cell-alert-pill {
+    max-inline-size: 7rem;
+    padding-inline: 0.45rem;
+    font-size: 0.72rem;
+    flex-shrink: 0;
+  }
+  .account-pill {
+    max-inline-size: 7.5rem;
+    padding-inline: 0.5rem;
+    font-size: 0.76rem;
+    min-inline-size: 0;
+    flex-shrink: 0;
+  }
+  #topbar-account-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  #conn-badge {
+    padding-inline: 0.38rem;
+  }
+  #conn-label,
   #command-shortcut-kbd,
   #dock-trigger-label {
     display: none;
   }
   .offline-queue-pill {
-    max-inline-size: 5.8rem;
+    max-inline-size: 5.5rem;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    padding-inline: 0.42rem;
+    padding-inline: 0.38rem;
     font-size: 0.72rem;
   }
 }
@@ -6886,6 +6924,7 @@ button.peer-avatar-only:focus-visible {
   font-weight: 650;
   cursor: pointer;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 .workspace-mount-btn:hover {
   background: var(--surface-alt);
@@ -7759,7 +7798,12 @@ button.ops-kpi-card:hover {
   max-block-size: min(90dvh, 740px);
   overflow-y: auto;
 }
-@media (max-width: 680px) {
+#alias-dialog #alias-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+@media (min-width: 421px) and (max-width: 680px) {
   .workspace-pill,
   .shell-switcher-pill {
     min-inline-size: 3.4rem;

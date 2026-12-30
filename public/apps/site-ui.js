@@ -450,12 +450,22 @@ html[data-site-visitor="1"] .sc-site-root {
   inset-inline-end: 1rem;
   z-index: 40;
   display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  max-inline-size: calc(100dvw - 1.5rem);
   gap: 0.4rem;
   padding: 0.35rem 0.55rem;
   border-radius: 999px;
   background: var(--site-surface);
   border: 1px solid var(--site-border);
   box-shadow: var(--shadow-md, 0 8px 24px rgba(0, 0, 0, 0.14));
+}
+@media (max-width: 820px) {
+  .sc-site-visitor-float {
+    inset-block-end: calc(4.75rem + env(safe-area-inset-bottom, 0px));
+    inset-inline: 0.75rem;
+    border-radius: 16px;
+  }
 }
 @media (max-width: 640px) {
   .sc-site-hero {

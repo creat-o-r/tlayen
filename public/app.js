@@ -135,20 +135,22 @@ function randomColor() {
 }
 
 function defaultAlias() {
-  const saved = localStorage.getItem("sc_user_alias");
+  let saved = "";
+  try { saved = localStorage.getItem("sc_user_alias") || ""; } catch { /* ignore */ }
   if (saved) return normalizeAlias(saved);
   const arr = new Uint16Array(1);
   crypto.getRandomValues(arr);
   const alias = `@peer-${String((arr[0] % 90) + 10)}`;
-  localStorage.setItem("sc_user_alias", alias);
+  try { localStorage.setItem("sc_user_alias", alias); } catch { /* ignore */ }
   return alias;
 }
 
 function getUserColor() {
-  let color = localStorage.getItem("sc_user_color");
+  let color = "";
+  try { color = localStorage.getItem("sc_user_color") || ""; } catch { /* ignore */ }
   if (!color || !/^#[0-9a-fA-F]{6}$/.test(color)) {
     color = randomColor();
-    localStorage.setItem("sc_user_color", color);
+    try { localStorage.setItem("sc_user_color", color); } catch { /* ignore */ }
   }
   return color;
 }
@@ -415,10 +417,12 @@ const initialUrlRoom = (initialSearchParams.get("room") || "").trim();
 const initialUrlHasView = initialSearchParams.has("view");
 
 if (initialUrlPeer) {
-  const savedHandle = localStorage.getItem("sc_user_alias") || "";
-  if (!savedHandle || /^@(peer-\d+|guest)$/i.test(savedHandle)) {
-    localStorage.setItem("sc_user_alias", normalizeAlias(initialUrlPeer));
-  }
+  try {
+    const savedHandle = localStorage.getItem("sc_user_alias") || "";
+    if (!savedHandle || /^@(peer-\d+|guest)$/i.test(savedHandle)) {
+      localStorage.setItem("sc_user_alias", normalizeAlias(initialUrlPeer));
+    }
+  } catch { /* ignore */ }
 }
 
 const state = {
@@ -470,7 +474,7 @@ const state = {
   omnibarMode: "act",
   omnibarDueOffset: 0,
   omnibarRoom: "#general",
-  inspectorDock: localStorage.getItem("sc_inspector_dock") || "right",
+  inspectorDock: (() => { try { return localStorage.getItem("sc_inspector_dock") || "right"; } catch { return "right"; } })(),
   widgetSpans: loadWidgetSpans(),
   widgetOrder: Array.isArray(loadJsonStorage("sc_widget_order", null)) ? loadJsonStorage("sc_widget_order", []) : [],
   widgetCollapsed: loadJsonStorage("sc_widget_collapsed", {}),
@@ -494,7 +498,7 @@ const state = {
     projectId: "",
   },
   // Generic composable shell state (zero app names)
-  workspaceMode: localStorage.getItem("sc_workspace_mode") || "standard",
+  workspaceMode: (() => { try { return localStorage.getItem("sc_workspace_mode") || "standard"; } catch { return "standard"; } })(),
   dockOpen: false,
   activeDockId: "",
   formSidePaneOpen: false,
@@ -12826,7 +12830,7 @@ document.getElementById("alias-open-crm-btn")?.addEventListener("click", async (
   const cleaned = normalizeAlias(draftVal);
   if (cleaned && cleaned !== state.alias) {
     state.alias = cleaned;
-    localStorage.setItem("sc_user_alias", cleaned);
+    try { localStorage.setItem("sc_user_alias", cleaned); } catch { /* ignore */ }
     sendWs({ type: "presence:set", alias: cleaned });
     updateChrome();
   }
@@ -13017,7 +13021,7 @@ aliasForm.addEventListener("submit", async (e) => {
   const prevAlias = normalizeAlias(state.alias, "");
   const cleaned = normalizeAlias(document.getElementById("alias-input").value);
   state.alias = cleaned;
-  localStorage.setItem("sc_user_alias", cleaned);
+  try { localStorage.setItem("sc_user_alias", cleaned); } catch { /* ignore */ }
   if (!isGuestAlias(cleaned)) rememberSavedHandle(cleaned);
   sendWs({ type: "presence:set", alias: cleaned });
 
