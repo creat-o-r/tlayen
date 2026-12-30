@@ -12,6 +12,7 @@ import {
   createJsonDomainResolver,
   isProtectedRootCell,
   normalizeCellId,
+  resolveCorsHeaders,
   resolvePublicOrigin,
 } from "./runtime/routing";
 import { parseFederationConfigFromEnv } from "./runtime/federation";
@@ -32,6 +33,26 @@ const CORS_HEADERS: Record<string, string> = {
 function withCors(response: Response): Response {
   const headers = new Headers(response.headers);
   for (const [k, v] of Object.entries(CORS_HEADERS)) {
+    headers.set(k, v);
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+function applyConfiguredCors(
+  response: Response,
+  requestOrigin: string | null,
+  allowedOriginsRaw: string | undefined,
+): Response {
+  if (!allowedOriginsRaw || !allowedOriginsRaw.trim()) return response;
+  if (!response.headers.has("Access-Control-Allow-Origin")) return response;
+  const headers = new Headers(response.headers);
+  headers.delete("Access-Control-Allow-Origin");
+  const resolved = resolveCorsHeaders(requestOrigin, allowedOriginsRaw, CORS_HEADERS);
+  for (const [k, v] of Object.entries(resolved)) {
     headers.set(k, v);
   }
   return new Response(response.body, {
@@ -102,6 +123,13 @@ async function readJsonBody(request: Request): Promise<Record<string, unknown>> 
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
+    const allowedOrigins = (env as unknown as { ALLOWED_ORIGINS?: string }).ALLOWED_ORIGINS;
+    const response = await handleWorkerFetch(request, env);
+    return applyConfiguredCors(response, request.headers.get("Origin"), allowedOrigins);
+  },
+} satisfies ExportedHandler<Env>;
+
+async function handleWorkerFetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     const { pathname } = url;
 
@@ -1266,5 +1294,4 @@ export default {
         500,
       );
     }
-  },
-} satisfies ExportedHandler<Env>;
+}

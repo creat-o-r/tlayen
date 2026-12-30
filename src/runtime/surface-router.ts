@@ -367,6 +367,17 @@ export async function handleSurfaceRequest(input: SurfaceRouterRequest): Promise
     const baseSafeState = { ...(rawState as Record<string, unknown>) };
     delete baseSafeState.catalog;
     delete baseSafeState.packs;
+    const rawEvents = Array.isArray(baseSafeState.events) ? baseSafeState.events : [];
+    if (rawEvents.length > 0 || baseSafeState.eventsTruncated) {
+      baseSafeState.eventsTruncated = true;
+      baseSafeState.events = [];
+    }
+    if (baseSafeState.projection && typeof baseSafeState.projection === "object") {
+      baseSafeState.projection = {
+        ...(baseSafeState.projection as Record<string, unknown>),
+        registerHistory: {},
+      };
+    }
     const safeState = loaded.authenticated
       ? { ...baseSafeState, ...(slimMountedView ? { mountedView: slimMountedView } : {}) }
       : {

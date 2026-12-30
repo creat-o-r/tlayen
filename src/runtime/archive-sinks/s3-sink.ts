@@ -278,17 +278,14 @@ export class S3ArchiveSink implements ArchiveSink {
     return text ? (JSON.parse(text) as ErasureShard) : null;
   }
 
-  async listShards(cellId: string, segmentCid: string): Promise<ErasureShard[]> {
-    // Probe up to 16 shard slots (covers standard 4-of-6, 6-of-10, 8-of-12 configs without S3 XML ListObjectsV2 parsing)
+  async listShards(cellId: string, segmentCid: string, maxShards = 32): Promise<ErasureShard[]> {
+    // Scan full slot range without early exit so losing shards 0..3 never hides higher-index parity shards
     const out: ErasureShard[] = [];
-    let consecutiveMisses = 0;
-    for (let idx = 0; idx < 32 && consecutiveMisses < 4; idx += 1) {
+    const limit = Math.max(1, Math.min(256, Math.trunc(maxShards)));
+    for (let idx = 0; idx < limit; idx += 1) {
       const shard = await this.getShard(cellId, segmentCid, idx);
       if (shard) {
         out.push(shard);
-        consecutiveMisses = 0;
-      } else {
-        consecutiveMisses += 1;
       }
     }
     return out;

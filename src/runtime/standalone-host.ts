@@ -100,6 +100,7 @@ import {
   createJsonDomainResolver,
   isProtectedRootCell,
   normalizeCellId,
+  resolveCorsHeaders,
   resolvePublicOrigin,
   type DomainResolver,
 } from "./routing";
@@ -268,6 +269,7 @@ export interface StandaloneHostOptions {
   domainResolver?: DomainResolver;
   customDomainsJson?: string | null;
   trustProxy?: boolean;
+  allowedOrigins?: string | null;
   rootCellId?: string | null;
   federationConfig?: FederationConfig;
   archiveSinks?: readonly ArchiveSink[];
@@ -2668,12 +2670,37 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
     },
   };
 
+  const allowedOriginsRaw =
+    opts.allowedOrigins ??
+    ((globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env
+      ?.ALLOWED_ORIGINS ??
+      null);
+
   return {
     getCell,
     getLoadedCell,
     authorizeCell,
     buildState,
-    handleRequest,
+    async handleRequest(request: Request): Promise<Response> {
+      const response = await handleRequest(request);
+      if (!allowedOriginsRaw || !allowedOriginsRaw.trim()) return response;
+      if (!response.headers.has("Access-Control-Allow-Origin")) return response;
+      const headers = new Headers(response.headers);
+      headers.delete("Access-Control-Allow-Origin");
+      const resolved = resolveCorsHeaders(
+        request.headers.get("Origin"),
+        allowedOriginsRaw,
+        CORS_HEADERS,
+      );
+      for (const [k, v] of Object.entries(resolved)) {
+        headers.set(k, v);
+      }
+      return new Response(response.body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers,
+      });
+    },
     ws: wsHub,
     closeAll() {
       for (const cell of cells.values()) {

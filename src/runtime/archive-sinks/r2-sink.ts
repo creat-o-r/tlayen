@@ -93,16 +93,21 @@ export class R2ArchiveSink implements ArchiveSink {
 
   async listShards(cellId: string, segmentCid: string): Promise<ErasureShard[]> {
     const prefix = `${this.base(cellId)}/shards/${segmentCid}/`;
-    const listed = await this.bucket.list({ prefix });
     const out: ErasureShard[] = [];
-    for (const item of listed.objects) {
-      const obj = await this.bucket.get(item.key);
-      if (!obj) continue;
-      try {
-        out.push(JSON.parse(await obj.text()) as ErasureShard);
-      } catch {
-        // Ignore malformed shard
+    let cursor: string | undefined;
+    for (let page = 0; page < 100; page += 1) {
+      const listed = await this.bucket.list(cursor ? { prefix, cursor } : { prefix });
+      for (const item of listed.objects) {
+        const obj = await this.bucket.get(item.key);
+        if (!obj) continue;
+        try {
+          out.push(JSON.parse(await obj.text()) as ErasureShard);
+        } catch {
+          // Ignore malformed shard
+        }
       }
+      if (!listed.truncated || !listed.cursor) break;
+      cursor = listed.cursor;
     }
     return out.sort((a, b) => a.index - b.index);
   }

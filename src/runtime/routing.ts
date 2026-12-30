@@ -392,3 +392,27 @@ export function injectSiteHtmlMeta(
   }
   return out;
 }
+
+export function resolveCorsHeaders(
+  requestOrigin: string | null | undefined,
+  allowedOriginsRaw: string | null | undefined,
+  baseHeaders: Record<string, string>,
+): Record<string, string> {
+  const allowlist = String(allowedOriginsRaw ?? "")
+    .split(",")
+    .map((entry) => entry.trim().replace(/\/+$/, ""))
+    .filter(Boolean);
+  if (allowlist.length === 0 || allowlist.includes("*")) {
+    return { ...baseHeaders, "Access-Control-Allow-Origin": "*" };
+  }
+  const normalizedOrigin = String(requestOrigin ?? "").trim().replace(/\/+$/, "");
+  const out: Record<string, string> = { ...baseHeaders, Vary: "Origin" };
+  delete out["Access-Control-Allow-Origin"];
+  if (
+    normalizedOrigin &&
+    allowlist.some((allowed) => allowed.toLowerCase() === normalizedOrigin.toLowerCase())
+  ) {
+    out["Access-Control-Allow-Origin"] = normalizedOrigin;
+  }
+  return out;
+}
