@@ -16,4 +16,4 @@ jobs:
           node-version: '22'
       - run: npm ci
       - run: npx tsc --noEmit
-      - run: npx vitest run test/experience-native.test.ts
+      - run: npx vitest run test/experience-native.test.ts test/experience-session.test.ts
