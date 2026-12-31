@@ -31,3 +31,5 @@ jobs:
           path: native-site
       - uses: actions/deploy-pages@v4
         id: deployment
+
+# Fresh deployment attempt after Pages configuration.
