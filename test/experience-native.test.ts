@@ -23,11 +23,17 @@ it("binds across real disposable Cells and rejects changed scope and revision",a
  expect(checkInteraction(spec,writable,actions[0].proposal).status).toBe("proposal-only");
  expect(discover(spec,snapshots,"all")).toHaveLength(0);
  expect(()=>checkInteraction(spec,writable,{...actions[0].proposal,revision:-1})).toThrow("stale");
+ const target=engines[0].engine;
+ const plan=checkInteraction(spec,writable,actions[0].proposal).plan;
+ if(!plan.ok||plan.mode!=="direct-intent")throw Error("unexpected route");
  const model=propose(spec,snapshots,"title");
  expect(model.bindings.filter(b=>b.entity==="tour.leg")).toHaveLength(2);
  expect((await evaluate(spec,snapshots,model)).evidence.length).toBe(model.bindings.length);
  const restricted=snapshots.map(s=>({...s,effectiveLens:{entities:["tour.leg"],fields:{"tour.leg":["alias"]}}}));
  await expect(evaluate(spec,restricted,model)).rejects.toThrow();
- const stale=snapshots.map(s=>({...s,projection:{...s.projection!,lastSeq:s.projection!.lastSeq+1}}));
+ await target.dispatchIntent({intentId:plan.intentId,effectiveDate:"2027-01-16",actor,payload:{__eventId:"leg-2",alias:"#second",title:"Second leg",island:"North Island",datesText:"Feb 11–12",startDate:"2027-02-11",endDate:"2027-02-12"}});
+ const stale=snapshots.map(s=>s.cellId==="lab-a"?{...s,projection:target.computeProjection()}:s);
+ expect(stale[0].projection!.entities["tour.leg"]["leg-2"].data.title).toBe("Second leg");
+ expect(()=>checkInteraction(spec,stale.map(s=>({...s,scopes:["write"]})),actions[0].proposal)).toThrow("stale");
  await expect(evaluate(spec,stale,model)).rejects.toThrow("stale");
 });
