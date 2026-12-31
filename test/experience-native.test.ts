@@ -1,3 +1,5 @@
+import {discover} from "../lab/experience-native/discover";
+import {checkInteraction} from "../lab/experience-native/interaction";
 import {it,expect} from "vitest";
 import {createCellEngine,installApps} from "../src/apps";
 import {MemoryFactLogStore} from "../src/kernel/storage";
@@ -13,6 +15,14 @@ it("binds across real disposable Cells and rejects changed scope and revision",a
  }));
  const spec:ExperienceViewSpec={id:"lab",title:"Lab",mounts:engines.map(({cellId})=>({alias:cellId,cellId,required:true}))};
  const snapshots:MountedCellSnapshot[]=engines.map(({cellId,engine})=>({alias:cellId,cellId,status:"live",schema:engine.schema,projection:engine.computeProjection()}));
+ spec.writeRoutes=[{id:"create-leg",actionLabel:"Create leg",targetMount:"lab-a",intentId:"tour.createLeg"}];
+ const writable:MountedCellSnapshot[]=snapshots.map(s=>({...s,scopes:["write"]}));
+ const actions=discover(spec,writable,"tour.createLeg");
+ expect(actions).toHaveLength(1);
+ expect(actions[0].fields.length).toBeGreaterThan(0);
+ expect(checkInteraction(spec,writable,actions[0].proposal).status).toBe("proposal-only");
+ expect(discover(spec,snapshots,"all")).toHaveLength(0);
+ expect(()=>checkInteraction(spec,writable,{...actions[0].proposal,revision:-1})).toThrow("stale");
  const model=propose(spec,snapshots,"title");
  expect(model.bindings.filter(b=>b.entity==="tour.leg")).toHaveLength(2);
  expect((await evaluate(spec,snapshots,model)).evidence.length).toBe(model.bindings.length);
