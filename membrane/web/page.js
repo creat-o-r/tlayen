@@ -50,7 +50,7 @@ function drawProgram(program, view) {
     const frame = document.createElement("iframe");
     frame.setAttribute("sandbox", "allow-scripts");
     frame.hidden = true;
-    frame.src = "/frame.html";
+    frame.src = new URL("frame.html", import.meta.url).href;
     const done = (fn, arg) => { window.removeEventListener("message", onmsg); frame.remove(); fn(arg); };
     const onmsg = (ev) => {
       if (ev.source !== frame.contentWindow) return;
@@ -64,8 +64,17 @@ function drawProgram(program, view) {
   });
 }
 
+const here = new URL("./", import.meta.url);
 const role = new URLSearchParams(location.search).get("as") || "coordinator";
-const invitation = await (await fetch("/invitation")).json();
+const invitation = await (async () => {
+  try {
+    const live = await fetch(new URL("invitation", here));
+    if (live.ok) return live.json();
+  } catch { /* a published copy has no live server */ }
+  const published = await fetch(new URL("static-world.json", here));
+  if (!published.ok) throw new Error("No invitation and no published snapshot.");
+  return published.json();
+})();
 const membrane = new Membrane(await whoFromInvitation(invitation, role));
 let current = null;
 let knobs = {};
@@ -250,20 +259,21 @@ async function offer(name, rowKey) {
 
 async function load(name) {
   if (name === "ask") {
+    if (invitation.published) { notice("This published copy has no generator. Open a file, or use the live server."); return; }
     const objective = prompt("What do you want to know or do?");
     if (!objective) return;
     const how = confirm("Use the local model? Cancel uses the rules generator, which is not AI.") ? "model" : "rules";
     notice(how === "model" ? "Asking the local model…" : "Working it out from the schema…");
-    const res = await fetch("/generate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ objective, how, as: role }) });
+    const res = await fetch(new URL("generate", here), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ objective, how, as: role }) });
     const out = await res.json();
     if (!out.doc) { notice(out.error || "Nothing usable came back."); return; }
     notice(out.note);
     await openDoc(out.doc);
     return;
   }
-  const doc = await (await fetch(`/experiences/${name}.json`)).json();
+  const doc = await (await fetch(new URL(`experiences/${name}.json`, here))).json();
   if (doc.from) {
-    const base = await (await fetch("/experiences/shelves.json")).json();
+    const base = await (await fetch(new URL("experiences/shelves.json", here))).json();
     const { identify } = await import("./claims.js");
     doc.from = await identify(base);
     await openDoc(doc, base);
@@ -277,7 +287,7 @@ $("file").addEventListener("change", async () => {
   if (!file) return;
   const doc = JSON.parse(await file.text());
   if (!doc.from) return openDoc(doc);
-  const base = await (await fetch("/experiences/shelves.json")).json();
+  const base = await (await fetch(new URL("experiences/shelves.json", here))).json();
   const { identify } = await import("./claims.js");
   if (doc.from === "REPLACED_AT_OPEN") doc.from = await identify(base);
   await openDoc(doc, base);
@@ -286,6 +296,10 @@ for (const button of document.querySelectorAll("[data-open]")) button.addEventLi
 
 await membrane.refresh();
 showWho();
+if (invitation.note) {
+  $("published").hidden = false;
+  $("published").textContent = invitation.note;
+}
 await load("shelves");
 setInterval(async () => {
   if (await membrane.moved()) {

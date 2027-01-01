@@ -129,7 +129,7 @@ export class NativeSource {
    * @param {{key?: object, fetch?: typeof fetch}} [as]
    */
   constructor(at, as = {}) {
-    this.url = at.url.replace(/\/+$/, "");
+    this.url = (at.url ?? "").replace(/\/+$/, "");
     this.cell = at.cell;
     this.id = at.id ?? at.cell;
     this.name = at.name ?? at.cell;
@@ -138,6 +138,7 @@ export class NativeSource {
     this.alias = this.grant?.alias ?? at.alias ?? "@guest";
     this.key = as.key ?? null;
     this.fetch = as.fetch ?? ((...a) => fetch(...a));
+    this.frozen = at.snapshot ?? null;
   }
 
   async call(path, body, headers = {}) {
@@ -164,11 +165,13 @@ export class NativeSource {
 
   /** Cheap check for "has anything happened", including things this credential may not see. */
   async pulse() {
+    if (this.frozen) return this.frozen.count ?? -1;
     const { json } = await this.call("events?limit=1");
     return json.totalCount ?? -1;
   }
 
   async look() {
+    if (this.frozen) return structuredClone(this.frozen);
     const { status, json } = await this.call("state");
     if (status !== 200) throw new Unavailable(status === 403 ? "withdrawn" : "unreachable", json.error ?? `HTTP ${status}`);
     return this.shape(json.schema, json.projection, {
@@ -263,6 +266,7 @@ export class NativeSource {
 
   /** Ask the authority what would happen, by its own rules, without anything happening. */
   async rehearse(action, values) {
+    if (this.frozen) return { ok: false, why: "This is a published snapshot. Nothing can be written from it." };
     const { json } = await this.call("dry-run", { intentId: action, payload: values, actor: { id: this.key?.did, alias: this.alias } });
     if (!json.ok) return { ok: false, why: json.error ?? "The source refused.", issues: json.issues ?? {} };
     return { ok: true, projection: json.projection };
@@ -273,6 +277,7 @@ export class NativeSource {
    * `head` makes the source refuse if anything at all happened since we last looked.
    */
   async act(deed) {
+    if (this.frozen) return { ok: false, refused: true, why: "This is a published snapshot. Nothing can be written from it." };
     const effectiveDate = deed.values.effectiveDate ?? new Date().toISOString().slice(0, 10);
     const signed = this.key
       ? {
