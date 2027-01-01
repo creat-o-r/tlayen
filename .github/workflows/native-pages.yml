@@ -25,6 +25,27 @@ jobs:
       - run: npx tsc --noEmit
       - run: npx vitest run test/experience-native.test.ts test/experience-session.test.ts
       - run: npx --yes vite build lab/experience-native --base=./ --outDir ../../native-site
+      - run: |
+          npm install --no-save --package-lock=false playwright
+          npx playwright install --with-deps chromium
+          python3 -m http.server 8080 --directory native-site &
+          node --input-type=module <<'JS'
+          import {chromium} from 'playwright';
+          const browser=await chromium.launch({headless:true});
+          try {
+            const page=await browser.newPage();
+            await page.goto('http://localhost:8080');
+            await page.waitForFunction(()=>document.querySelector('#certificate').textContent.includes('local-projection-checked'));
+            await page.click('#fixed');
+            await page.waitForSelector('#generated ol');
+            await page.locator('summary').filter({hasText:'Portable experience model'}).click();
+            await page.click('#export');
+            const model=JSON.parse(await page.locator('#portable').inputValue());
+            if(model.layout!=='timeline')throw Error('Wrong exported model');
+            await page.click('#import');
+            await page.waitForFunction(()=>document.querySelector('#certificate').textContent.includes('local-projection-checked'));
+          } finally {await browser.close()}
+          JS
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
