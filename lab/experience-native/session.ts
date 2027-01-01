@@ -4,11 +4,12 @@ import type {ExperienceViewSpec,MountedCellSnapshot} from "../../src/kernel/moun
 import {propose,evaluate} from "./model";
 import {discover} from "./discover";
 import {checkInteraction,type Interaction} from "./interaction";
-export async function createLabSession(){
+export async function createLabSession(seed=false){
  const actor={id:"actor-1",alias:"@steward",role:"owner" as const};
  const cells=await Promise.all(["lab-a","lab-b"].map(async cellId=>{
  const engine=createCellEngine(cellId,new MemoryFactLogStore());
  await installApps(engine,["core","tour"],actor);
+ if(seed){const north=cellId==="lab-a";await engine.dispatchIntent({intentId:"tour.createLeg",actor,effectiveDate:"2027-01-15",payload:{alias:north?"#northland":"#waikato",title:north?"Northland":"Waikato",island:"North Island",datesText:north?"Feb 1–10":"Feb 11–20",startDate:north?"2027-02-01":"2027-02-11",endDate:north?"2027-02-10":"2027-02-20"}});}
  return {cellId,engine};
  }));
  const spec:ExperienceViewSpec={id:"lab",title:"Disposable lab",mounts:cells.map(({cellId})=>({alias:cellId,cellId,required:true})),writeRoutes:cells.map(({cellId})=>({id:"create-"+cellId,actionLabel:"Create leg",targetMount:cellId,intentId:"tour.createLeg"}))};
