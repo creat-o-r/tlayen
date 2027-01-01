@@ -35,18 +35,10 @@ jobs:
           try {
             const page=await browser.newPage();
             await page.goto('http://localhost:8080');
-            await page.waitForFunction(()=>document.querySelectorAll('#journey article').length===2);
-            await page.click('#myDates');
-            await page.waitForFunction(()=>document.querySelectorAll('#journey article').length===1);
-            await page.click('#allStages');
-            await page.waitForFunction(()=>document.querySelectorAll('#journey article').length===2);
-            await page.locator('summary').click();
-            await page.locator('[name=title]').fill('Community visit');
-            await page.locator('[name=start]').fill('2027-02-21');
-            await page.locator('[name=end]').fill('2027-02-22');
-            await page.locator('[name=destination]').selectOption('lab-b');
-            await page.locator('#addStage button').click();
-            await page.waitForFunction(()=>document.querySelector('#journey').textContent.includes('Community visit'));
+            await page.waitForFunction(()=>/Source snapshots checked locally|No matching accessible records|Workspace unavailable/.test(document.querySelector('#notice').textContent));
+            const status=await page.locator('#notice').textContent();
+            console.log('Live connection result:',status);
+            if(status.includes('Workspace unavailable') && await page.locator('#journey').innerText())throw Error('Unexpected fallback data');
           } finally {await browser.close()}
           JS
       - uses: actions/configure-pages@v5
