@@ -1,0 +1,31 @@
+{
+  "convention": "membrane/1",
+  "title": "Short title",
+  "objective": "the objective",
+  "by": {
+    "kind": "ai",
+    "name": "local model"
+  },
+  "claims": {
+    "found": {
+      "say": "What this is about",
+      "of": "inventory.stockLedger",
+      "show": [
+        "itemAlias",
+        "sku",
+        "warehouse",
+        "onHand",
+        "avgCost",
+        "totalValue",
+        "status",
+        "lastDate",
+        "productId",
+        "moves"
+      ]
+    }
+  },
+  "offers": {},
+  "body": {
+    "html": "<ul data-each=\"found\"><li><span data-field=\"itemAlias\"></span><span data-field=\"sku\"></span><span data-field=\"warehouse\"></span><span data-field=\"onHand\"></span><span data-field=\"avgCost\"></span><span data-field=\"totalValue\"></span><span data-field=\"status\"></span><span data-field=\"lastDate\"></span><span data-field=\"productId\"></span><span data-field=\"moves\"></span></li></ul>"
+  }
+}

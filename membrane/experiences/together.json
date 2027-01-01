@@ -1,0 +1,19 @@
+{
+  "convention": "membrane/1",
+  "title": "All three pantries",
+  "objective": "See the same item across every pantry that will show it.",
+  "by": { "kind": "living", "name": "a pantry coordinator" },
+  "claims": {
+    "across": {
+      "say": "On hand, kept separate by pantry and by unit",
+      "of": "inventory.stockLedger",
+      "per": ["itemAlias", "source"],
+      "work": { "add": "onHand" },
+      "sort": ["itemAlias", "up"]
+    }
+  },
+  "offers": {},
+  "body": {
+    "html": "<article><h2>Across the pantries</h2><p>Each row is one pantry. Units are not added together.</p><table><thead><tr><th>Item</th><th>Where</th><th>On hand</th></tr></thead><tbody data-each=\"across\"><tr><td data-field=\"itemAlias\"></td><td data-field=\"source\"></td><td data-field=\"total\"></td></tr></tbody></table><p data-empty=\"across\">Nothing to show.</p></article>"
+  }
+}

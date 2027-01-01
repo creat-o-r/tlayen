@@ -1,0 +1,28 @@
+{
+  "convention": "membrane/1",
+  "title": "The river",
+  "objective": "See stock as a flow through time, and compare a chosen day with now.",
+  "by": { "kind": "living", "name": "a pantry volunteer" },
+  "knobs": {
+    "day": { "say": "Day", "type": "text", "start": "2026-12-20" }
+  },
+  "claims": {
+    "then": {
+      "say": "On hand on the chosen day, worked out from each movement",
+      "of": "inventory.stockLedger/history",
+      "where": [["when", "atMost", { "knob": "day" }]],
+      "per": ["productId", "source"],
+      "work": { "add": "quantity", "takeAwayWhen": [["direction", "is", "out"]] }
+    },
+    "now": {
+      "say": "What the ledger says is on hand now",
+      "of": "inventory.stockLedger",
+      "per": ["productId", "itemAlias", "source"],
+      "work": { "add": "onHand" }
+    }
+  },
+  "offers": {},
+  "body": {
+    "program": "function draw(view) {\n  return '<article class=\"river\"><h2>Stock as a river</h2><p>Choose a day. Then is worked out from movements up to that day. Now is the ledger.</p><label>Day <input data-knob=\"day\" type=\"date\"></label><h3>Then</h3><div data-each=\"then\"><p><span data-field=\"productId\"></span> · <span data-field=\"source\"></span> · <span data-field=\"total\"></span></p></div><h3>Now</h3><div data-each=\"now\"><p><span data-field=\"itemAlias\"></span> · <span data-field=\"source\"></span> · <span data-field=\"total\"></span></p></div></article>';\n}"
+  }
+}

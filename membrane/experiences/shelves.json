@@ -1,0 +1,44 @@
+{
+  "convention": "membrane/1",
+  "title": "Walk the shelves",
+  "objective": "Deal with the lowest item first, then the next.",
+  "by": { "kind": "living", "name": "a pantry volunteer" },
+  "claims": {
+    "low": {
+      "say": "The item furthest below where it should be",
+      "of": "inventory.stockLedger",
+      "where": [["status", "not", "In Stock"]],
+      "show": ["itemAlias", "onHand", "status", "warehouse", "productId", "source", "lastDate"],
+      "sort": ["onHand", "up"],
+      "take": 1
+    }
+  },
+  "offers": {
+    "arrived": {
+      "say": "Record that this arrived",
+      "do": "inventory.receiveGoods",
+      "for": "low",
+      "set": {
+        "productId": { "row": "productId" },
+        "warehouse": { "row": "warehouse" },
+        "quantity": { "ask": "How many arrived" },
+        "unitCost": { "ask": "What one cost" },
+        "effectiveDate": { "today": 0 }
+      }
+    },
+    "left": {
+      "say": "Record that this left",
+      "do": "inventory.shipGoods",
+      "for": "low",
+      "set": {
+        "productId": { "row": "productId" },
+        "warehouse": { "row": "warehouse" },
+        "quantity": { "ask": "How many left" },
+        "effectiveDate": { "today": 0 }
+      }
+    }
+  },
+  "body": {
+    "html": "<article class=\"shelf\"><p>Lowest first. When this one is no longer low, the next takes its place.</p><div data-each=\"low\"><div><h2 data-field=\"itemAlias\"></h2><p class=\"count\"><span data-field=\"onHand\"></span></p><p><span data-field=\"status\"></span> · <span data-field=\"source\"></span> · last moved <span data-field=\"lastDate\"></span></p><p><button data-offer=\"arrived\">Record what arrived</button> <button data-offer=\"left\">Record what left</button></p></div></div><p data-empty=\"low\">Nothing on these shelves is low.</p></article>"
+  }
+}

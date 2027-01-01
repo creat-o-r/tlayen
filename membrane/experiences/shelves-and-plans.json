@@ -1,0 +1,26 @@
+{
+  "convention": "membrane/1",
+  "title": "Shelves, and what is planned",
+  "by": { "kind": "living", "name": "a second volunteer" },
+  "from": "REPLACED_AT_OPEN",
+  "claims": {
+    "soon": {
+      "say": "Planned work due within a week",
+      "of": "activity.task",
+      "where": [["status", "is", "planned"], ["dueDate", "atMost", { "today": 7 }]],
+      "show": ["id", "summary", "dueDate", "assigneeAlias", "priority", "source"],
+      "sort": ["dueDate", "up"]
+    }
+  },
+  "offers": {
+    "done": {
+      "say": "Record that this work is done",
+      "do": "activity.complete",
+      "for": "soon",
+      "set": { "activityId": { "row": "id" }, "outcome": { "ask": "What happened" } }
+    }
+  },
+  "adds": [
+    { "html": "<section><h2>Also planned</h2><ul data-each=\"soon\"><li><span data-field=\"summary\"></span> · <span data-field=\"dueDate\"></span> · <span data-field=\"source\"></span> <button data-offer=\"done\">Done</button></li></ul><p data-empty=\"soon\">Nothing planned in the next week.</p></section>" }
+  ]
+}

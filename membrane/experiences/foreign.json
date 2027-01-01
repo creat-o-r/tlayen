@@ -1,0 +1,6 @@
+{
+  "convention": "membrane/2",
+  "title": "A later convention",
+  "by": { "kind": "living", "name": "someone else" },
+  "body": { "html": "<p>This should not be guessed at.</p>" }
+}
