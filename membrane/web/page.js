@@ -65,6 +65,9 @@ function drawProgram(program, view) {
 }
 
 const here = new URL("./", import.meta.url);
+const experiences = here.pathname.endsWith("/membrane/web/")
+  ? new URL("../experiences/", here)
+  : new URL("experiences/", here);
 const role = new URLSearchParams(location.search).get("as") || "coordinator";
 const invitation = await (async () => {
   try {
@@ -271,9 +274,9 @@ async function load(name) {
     await openDoc(out.doc);
     return;
   }
-  const doc = await (await fetch(new URL(`experiences/${name}.json`, here))).json();
+  const doc = await (await fetch(new URL(`${name}.json`, experiences))).json();
   if (doc.from) {
-    const base = await (await fetch(new URL("experiences/shelves.json", here))).json();
+    const base = await (await fetch(new URL("shelves.json", experiences))).json();
     const { identify } = await import("./claims.js");
     doc.from = await identify(base);
     await openDoc(doc, base);
@@ -287,7 +290,7 @@ $("file").addEventListener("change", async () => {
   if (!file) return;
   const doc = JSON.parse(await file.text());
   if (!doc.from) return openDoc(doc);
-  const base = await (await fetch(new URL("experiences/shelves.json", here))).json();
+  const base = await (await fetch(new URL("shelves.json", experiences))).json();
   const { identify } = await import("./claims.js");
   if (doc.from === "REPLACED_AT_OPEN") doc.from = await identify(base);
   await openDoc(doc, base);
