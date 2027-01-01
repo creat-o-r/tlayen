@@ -35,15 +35,18 @@ jobs:
           try {
             const page=await browser.newPage();
             await page.goto('http://localhost:8080');
-            await page.waitForFunction(()=>document.querySelector('#certificate').textContent.includes('local-projection-checked'));
-            await page.click('#fixed');
-            await page.waitForSelector('#generated ol');
-            await page.locator('summary').filter({hasText:'Portable experience model'}).click();
-            await page.click('#export');
-            const model=JSON.parse(await page.locator('#portable').inputValue());
-            if(model.layout!=='timeline')throw Error('Wrong exported model');
-            await page.click('#import');
-            await page.waitForFunction(()=>document.querySelector('#certificate').textContent.includes('local-projection-checked'));
+            await page.waitForFunction(()=>document.querySelectorAll('#journey article').length===2);
+            await page.click('#myDates');
+            await page.waitForFunction(()=>document.querySelectorAll('#journey article').length===1);
+            await page.click('#allStages');
+            await page.waitForFunction(()=>document.querySelectorAll('#journey article').length===2);
+            await page.locator('summary').click();
+            await page.locator('[name=title]').fill('Community visit');
+            await page.locator('[name=start]').fill('2027-02-21');
+            await page.locator('[name=end]').fill('2027-02-22');
+            await page.locator('[name=destination]').selectOption('lab-b');
+            await page.locator('#addStage button').click();
+            await page.waitForFunction(()=>document.querySelector('#journey').textContent.includes('Community visit'));
           } finally {await browser.close()}
           JS
       - uses: actions/configure-pages@v5
