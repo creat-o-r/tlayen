@@ -17,10 +17,10 @@ import {
 } from "./runtime/routing";
 import { parseFederationConfigFromEnv } from "./runtime/federation";
 import { handleSurfaceRequest } from "./runtime/surface-router";
-import { hasDataRestrictionOnLens } from "./kernel/lens";
+import { hasDataRestrictionOnLens, lensCoversAppStorage } from "./kernel/lens";
 import type { CellProjection, CompiledCellSchema } from "./kernel/ir";
 import { formatCdcStreamResponse, formatCellExportResponse } from "./runtime/cell-coordinator";
-import { APP_STORAGE_LIMITS, parseHttpByteRange } from "./runtime/app-storage";
+import { APP_STORAGE_LIMITS, APP_STORAGE_OUTSIDE_LENS, parseHttpByteRange } from "./runtime/app-storage";
 
 export { SovereignCellDO, normalizeCellId };
 
@@ -503,12 +503,14 @@ async function handleWorkerFetch(request: Request, env: Env): Promise<Response> 
         if (!blobKey && request.method === "DELETE") {
           const auth = await stub.authorize(cellId, "admin", rawToken);
           if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+          if (!lensCoversAppStorage(auth.lens, appId)) return jsonResponse(APP_STORAGE_OUTSIDE_LENS, 403);
           const result = await stub.clearAppBlobs(cellId, appId);
           return rawJsonResponse(result.body, result.status);
         }
         if (blobKey && request.method === "POST") {
           const auth = await stub.authorize(cellId, "write", rawToken);
           if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+          if (!lensCoversAppStorage(auth.lens, appId)) return jsonResponse(APP_STORAGE_OUTSIDE_LENS, 403);
           const contentLen = Number(request.headers.get("Content-Length") ?? "0");
           if (contentLen > APP_STORAGE_LIMITS.MAX_BLOB_BYTES) {
             return jsonResponse({ ok: false, error: "Blob exceeds 4 MB limit." }, 413);
@@ -541,6 +543,7 @@ async function handleWorkerFetch(request: Request, env: Env): Promise<Response> 
         if (blobKey && request.method === "GET") {
           const auth = await stub.authorize(cellId, "read", rawToken);
           if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+          if (!lensCoversAppStorage(auth.lens, appId)) return jsonResponse(APP_STORAGE_OUTSIDE_LENS, 403);
           const blob = await stub.getAppBlob(cellId, appId, blobKey);
           if (!blob.ok || !blob.bytes) {
             return jsonResponse({ ok: false, error: blob.error || "Blob not found." }, blob.status);
@@ -581,6 +584,7 @@ async function handleWorkerFetch(request: Request, env: Env): Promise<Response> 
         if (blobKey && request.method === "DELETE") {
           const auth = await stub.authorize(cellId, "admin", rawToken);
           if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+          if (!lensCoversAppStorage(auth.lens, appId)) return jsonResponse(APP_STORAGE_OUTSIDE_LENS, 403);
           const result = await stub.deleteAppBlob(cellId, appId, blobKey);
           return rawJsonResponse(result.body, result.status);
         }
@@ -610,6 +614,7 @@ async function handleWorkerFetch(request: Request, env: Env): Promise<Response> 
         if (!streamKey && request.method === "GET") {
           const auth = await stub.authorize(cellId, "read", rawToken);
           if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+          if (!lensCoversAppStorage(auth.lens, appId)) return jsonResponse(APP_STORAGE_OUTSIDE_LENS, 403);
           const limitParam = Number(url.searchParams.get("limit") ?? "80");
           const result = await stub.listAppStreams(
             cellId,
@@ -622,12 +627,14 @@ async function handleWorkerFetch(request: Request, env: Env): Promise<Response> 
         if (!streamKey && request.method === "DELETE") {
           const auth = await stub.authorize(cellId, "admin", rawToken);
           if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+          if (!lensCoversAppStorage(auth.lens, appId)) return jsonResponse(APP_STORAGE_OUTSIDE_LENS, 403);
           const result = await stub.clearAppNamespace(cellId, appId, namespace);
           return rawJsonResponse(result.body, result.status);
         }
         if (streamKey === "_items" && request.method === "GET") {
           const auth = await stub.authorize(cellId, "read", rawToken);
           if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+          if (!lensCoversAppStorage(auth.lens, appId)) return jsonResponse(APP_STORAGE_OUTSIDE_LENS, 403);
           const kindParam = url.searchParams.get("kind") || undefined;
           const limitParam = Number(url.searchParams.get("limit") ?? "2000");
           const result = await stub.listAppStreamItems(
@@ -642,6 +649,7 @@ async function handleWorkerFetch(request: Request, env: Env): Promise<Response> 
         if (streamKey && request.method === "POST") {
           const auth = await stub.authorize(cellId, "write", rawToken);
           if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+          if (!lensCoversAppStorage(auth.lens, appId)) return jsonResponse(APP_STORAGE_OUTSIDE_LENS, 403);
           const input = await readJsonBody(request);
           const result = await stub.appendAppStream(cellId, appId, namespace, streamKey, JSON.stringify(input));
           return rawJsonResponse(result.body, result.status);
@@ -649,6 +657,7 @@ async function handleWorkerFetch(request: Request, env: Env): Promise<Response> 
         if (streamKey && request.method === "GET") {
           const auth = await stub.authorize(cellId, "read", rawToken);
           if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+          if (!lensCoversAppStorage(auth.lens, appId)) return jsonResponse(APP_STORAGE_OUTSIDE_LENS, 403);
           const kindParam = url.searchParams.get("kind") || undefined;
           const result = await stub.getAppStream(cellId, appId, namespace, streamKey, kindParam);
           return rawJsonResponse(result.body, result.status);
@@ -656,6 +665,7 @@ async function handleWorkerFetch(request: Request, env: Env): Promise<Response> 
         if (streamKey && request.method === "DELETE") {
           const auth = await stub.authorize(cellId, "admin", rawToken);
           if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+          if (!lensCoversAppStorage(auth.lens, appId)) return jsonResponse(APP_STORAGE_OUTSIDE_LENS, 403);
           const result = await stub.deleteAppStream(cellId, appId, namespace, streamKey);
           return rawJsonResponse(result.body, result.status);
         }

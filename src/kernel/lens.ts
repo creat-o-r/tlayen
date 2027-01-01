@@ -5,7 +5,7 @@
  * browser UI surfaces, <sc-sandbox-frame> embeds, and multi-agent delegations.
  */
 
-import type { CellProjection, CompiledCellSchema, EntityRecord } from "./ir";
+import type { CellProjection, CompiledCellSchema, EntityRecord, RegisterRow } from "./ir";
 import type { EventCausality, StoredEvent } from "./storage";
 
 export type LensAccessScope = "read" | "write" | "admin";
@@ -15,6 +15,8 @@ export type WherePrimitive = string | number | boolean;
 export interface WhereOp {
   eq?: WherePrimitive;
   ne?: WherePrimitive;
+  /** Every value excluded by any grant in a delegation chain. */
+  notIn?: readonly WherePrimitive[];
   in?: readonly WherePrimitive[];
   gt?: number | string;
   gte?: number | string;
@@ -236,6 +238,7 @@ function cloneWhereClause(clause: WhereClause): WhereClause {
   return {
     ...(op.eq !== undefined ? { eq: op.eq } : {}),
     ...(op.ne !== undefined ? { ne: op.ne } : {}),
+    ...(op.notIn !== undefined ? { notIn: [...op.notIn] } : {}),
     ...(op.in !== undefined ? { in: [...op.in] } : {}),
     ...(op.gt !== undefined ? { gt: op.gt } : {}),
     ...(op.gte !== undefined ? { gte: op.gte } : {}),
@@ -281,9 +284,12 @@ function intersectWhereClauses(parent: WhereClause, child: WhereClause): WhereCl
     if (!out.in.includes(out.eq)) return { in: [] };
   }
 
-  if (p.ne !== undefined) out.ne = p.ne;
-  if (c.ne !== undefined) out.ne = c.ne;
-  if (out.eq !== undefined && (out.eq === p.ne || out.eq === c.ne)) return { in: [] };
+  const excluded = Array.from(
+    new Set([p.ne, c.ne, ...(p.notIn ?? []), ...(c.notIn ?? [])].filter((v) => v !== undefined)),
+  );
+  if (excluded.length === 1) out.ne = excluded[0];
+  else if (excluded.length > 1) out.notIn = excluded;
+  if (out.eq !== undefined && excluded.includes(out.eq)) return { in: [] };
 
   if (p.gt !== undefined && c.gt !== undefined) out.gt = p.gt > c.gt ? p.gt : c.gt;
   else if (p.gt !== undefined) out.gt = p.gt;
@@ -365,8 +371,10 @@ export function narrowScopeLens(
       ...Object.keys(child.fields ?? {}),
     ]);
     for (const k of keys) {
-      const pv = cleanStringList(parent.fields?.[k]);
-      const cv = cleanStringList(child.fields?.[k]);
+      // A kind-specific list replaces "*" when read, so each side's "*" must be folded in here
+      // or a child could name a kind and see fields its parent's "*" withheld.
+      const pv = cleanStringList(parent.fields?.[k] ?? parent.fields?.["*"]);
+      const cv = cleanStringList(child.fields?.[k] ?? child.fields?.["*"]);
       if (pv && cv) {
         const pSet = new Set(pv);
         const inter = cv.filter((f) => pSet.has(f));
@@ -1028,6 +1036,7 @@ function valueMatchesWhereClause(value: unknown, clause: WhereClause): boolean {
   }
   if (op.eq !== undefined && value !== op.eq) return false;
   if (op.ne !== undefined && value === op.ne) return false;
+  if (op.notIn !== undefined && op.notIn.includes(value as WherePrimitive)) return false;
   if (op.in !== undefined && !op.in.includes(value as WherePrimitive)) return false;
   if (op.gt !== undefined && !(typeof value === typeof op.gt && (value as number | string) > op.gt)) {
     return false;
@@ -1054,6 +1063,111 @@ function recordMatchesWhere(
     }
   }
   return true;
+}
+
+/**
+ * Registers are derived from records, so a row that points at a record the lens hides, or that
+ * itself carries a value the lens excludes, would disclose what the record view withholds.
+ */
+function registerRowFilter(
+  projection: CellProjection,
+  lens: ScopeLensSpec | undefined,
+  refSet: ReadonlySet<string> | null,
+): (values: Record<string, unknown>) => boolean {
+  const where = lens?.where;
+  if (!where && !refSet) return () => true;
+  const hidden = new Set<string>();
+  const shown = new Set<string>();
+  for (const bucket of Object.values(projection.entities)) {
+    for (const [id, rec] of Object.entries(bucket)) {
+      const visible =
+        (!where || recordMatchesWhere(rec, where)) && (!refSet || recordMatchesScopeRefs(rec, refSet));
+      (visible ? shown : hidden).add(id);
+    }
+  }
+  return (values) => {
+    const refs = Object.values(values).filter((v): v is string => typeof v === "string");
+    if (refs.some((v) => hidden.has(v))) return false;
+    if (where && Object.entries(where).some(([f, clause]) => f in values && !valueMatchesWhereClause(values[f], clause))) {
+      return false;
+    }
+    return !refSet || refs.some((v) => shown.has(v) || refSet.has(v.trim().toLowerCase()));
+  };
+}
+
+/** Anything the engine returns about a real or rehearsed write, before a restricted caller sees it. */
+export interface LensableDispatchResult {
+  projection?: CellProjection;
+  entityDiffs?: { entityId: string; addedIds: string[]; updatedIds: string[] }[];
+  registerDiffs?: { registerId: string; beforeCount: number; afterCount: number; changedRows: RegisterRow[] }[];
+  sandboxViolationsDelta?: unknown;
+  event?: StoredEvent;
+  events?: StoredEvent[];
+  simulatedEvents?: StoredEvent[];
+  missedEvents?: StoredEvent[];
+}
+
+export function filterDispatchResultThroughLens<T extends LensableDispatchResult>(
+  result: T,
+  input: {
+    schema: CompiledCellSchema;
+    projection: CellProjection;
+    lens?: ScopeLensSpec;
+    scopes?: readonly LensAccessScope[];
+    allowedIntents?: readonly string[];
+  },
+): T {
+  if (!hasDataRestrictionOnLens(input.lens)) return result;
+  const lensed = projectCellThroughLens({ ...input, projection: result.projection ?? input.projection });
+  const filterEvents = (events: readonly StoredEvent[]) =>
+    filterEventsThroughLens(events, {
+      fullSchema: input.schema,
+      lensedSchema: lensed.schema,
+      lensedProjection: lensed.projection,
+      lens: input.lens,
+    });
+  const out: T = { ...result };
+  delete out.sandboxViolationsDelta;
+  if (result.projection) out.projection = { ...lensed.projection, sandboxViolations: [] };
+  if (result.event) {
+    const [event] = filterEvents([result.event]);
+    if (event) out.event = event;
+    else delete out.event;
+  }
+  for (const key of ["events", "simulatedEvents", "missedEvents"] as const) {
+    const events = result[key];
+    if (events) out[key] = filterEvents(events);
+  }
+  if (result.entityDiffs) {
+    out.entityDiffs = result.entityDiffs.flatMap((d) => {
+      const bucket = lensed.projection.entities[d.entityId] ?? {};
+      const addedIds = d.addedIds.filter((id) => bucket[id]);
+      const updatedIds = d.updatedIds.filter((id) => bucket[id]);
+      return addedIds.length + updatedIds.length > 0 ? [{ ...d, addedIds, updatedIds }] : [];
+    });
+  }
+  if (result.registerDiffs) {
+    out.registerDiffs = result.registerDiffs.flatMap((d) => {
+      const visible = new Map((lensed.projection.registers[d.registerId] ?? []).map((r) => [r.groupKey, r]));
+      const changedRows = d.changedRows.flatMap((r) => visible.get(r.groupKey) ?? []);
+      if (changedRows.length === 0) return [];
+      return [{ registerId: d.registerId, beforeCount: d.beforeCount, afterCount: d.afterCount, changedRows }];
+    });
+  }
+  return out;
+}
+
+/**
+ * App files and streams are opaque bytes that cannot be masked, so a lens opens an app's storage
+ * only when it admits something of that app. Kinds are namespaced `<appId>.*` by the app registry.
+ */
+export function lensCoversAppStorage(lens: ScopeLensSpec | undefined, appId: string): boolean {
+  if (!lens) return true;
+  if (lens.mode === "projection-only" || lens.mode === "register-only") return false;
+  if (lens.entities === undefined && lens.registers === undefined && lens.withTraits === undefined) return true;
+  return [...(lens.entities ?? []), ...(lens.registers ?? [])].some(
+    (pattern) => pattern.trim() === "*" || pattern.trim().startsWith(`${appId}.`),
+  );
 }
 
 export function projectCellThroughLens(input: {
@@ -1109,7 +1223,11 @@ export function projectCellThroughLens(input: {
   const nextRegistersSchema: CompiledCellSchema["registers"] = {};
   for (const [rid, def] of Object.entries(schema.registers)) {
     if (matchesScopePattern(lens?.registers, rid)) {
-      nextRegistersSchema[rid] = def;
+      const { allow, deny } = resolveEntityFieldFilter(rid, lens);
+      nextRegistersSchema[rid] =
+        allow || deny.size > 0
+          ? { ...def, columns: def.columns.filter((c) => (!allow || allow.has(c.key)) && !deny.has(c.key)) }
+          : def;
     }
   }
 
@@ -1167,9 +1285,15 @@ export function projectCellThroughLens(input: {
 
   const nextRegistersProj: CellProjection["registers"] = {};
   const nextRegisterHistory: CellProjection["registerHistory"] = {};
+  const isVisibleRow = registerRowFilter(projection, lens, refSet);
   for (const rid of Object.keys(nextRegistersSchema)) {
-    nextRegistersProj[rid] = projection.registers[rid] ?? [];
-    const hist = projection.registerHistory[rid] ?? [];
+    const { allow, deny } = resolveEntityFieldFilter(rid, lens);
+    nextRegistersProj[rid] = (projection.registers[rid] ?? [])
+      .filter((row) => isVisibleRow(row.values))
+      .map((row) => ({ ...row, values: redactObjectFields(row.values, allow, deny) as RegisterRow["values"] }));
+    const hist = (projection.registerHistory[rid] ?? [])
+      .filter((entry) => isVisibleRow(entry.data))
+      .map((entry) => ({ ...entry, data: redactObjectFields(entry.data, allow, deny) }));
     nextRegisterHistory[rid] =
       lens?.window?.sinceDate || lens?.window?.untilDate
         ? hist.filter((entry) => {
@@ -1287,6 +1411,17 @@ export function checkIntentAgainstLens(
   }
 
   if (lens.where) {
+    const targetBucket = (targetEid && entities[targetEid]) || {};
+    for (const val of Object.values(input.payload ?? {})) {
+      const target = typeof val === "string" ? targetBucket[val] : undefined;
+      if (target && !recordMatchesWhere(target, lens.where)) {
+        return {
+          ok: false,
+          message: "Intent targets a record outside the active Scope Lens.",
+          issues: { where: "Target record is outside the active Scope Lens." },
+        };
+      }
+    }
     for (const [field, clause] of Object.entries(lens.where)) {
       if (Object.prototype.hasOwnProperty.call(input.payload ?? {}, field)) {
         const val = input.payload[field];

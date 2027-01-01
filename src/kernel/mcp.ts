@@ -12,8 +12,11 @@ import { CausalConflictError, IntentValidationError, type CellEngine, type Dispa
 import { GENESIS_HASH, type Principal } from "./identity";
 import {
   checkIntentAgainstLens,
+  filterDispatchResultThroughLens,
+  filterEventsThroughLens,
   matchesScopePattern,
   projectCellThroughLens,
+  type LensableDispatchResult,
   type ScopeLensSpec,
 } from "./lens";
 import type { EventCausality } from "./storage";
@@ -115,7 +118,13 @@ function buildCompactStateSummary(
   const last = engine.store.getLastEvent();
   const tailLimit = Math.max(0, Math.min(50, Number(filter?.tailLimit ?? 10)));
   const allEvents = engine.store.getAllEvents();
-  const tailEvents = tailLimit > 0 ? allEvents.slice(-tailLimit) : [];
+  const visibleEvents = filterEventsThroughLens(allEvents, {
+    fullSchema: engine.schema,
+    lensedSchema: lensed.schema,
+    lensedProjection: proj,
+    lens: caller?.lens,
+  });
+  const tailEvents = tailLimit > 0 ? visibleEvents.slice(-tailLimit) : [];
   const entityCounts: Record<string, number> = {};
   for (const [eid, recs] of Object.entries(proj.entities)) {
     entityCounts[eid] = Object.keys(recs).length;
@@ -436,6 +445,14 @@ export async function handleCellMcpJsonRpc(
       params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
         ? (params.arguments as Record<string, unknown>)
         : {};
+    const throughLens = <T extends LensableDispatchResult>(result: T): T =>
+      filterDispatchResultThroughLens(result, {
+        schema: engine.schema,
+        projection: engine.computeProjection(),
+        lens: caller.lens,
+        scopes: caller.scopes,
+        allowedIntents: caller.allowedIntents,
+      });
 
     if (toolName === "cell_get_state") {
       if (!hasRequiredScope(caller.scopes, "read")) {
@@ -480,7 +497,7 @@ export async function handleCellMcpJsonRpc(
         };
       });
       const sim = await engine.simulateIntents({ intents: requests });
-      return wrapToolResult(id, sim, !sim.ok);
+      return wrapToolResult(id, throughLens(sim), !sim.ok);
     }
 
     if (toolName === "cell_query_federated") {
@@ -577,32 +594,32 @@ export async function handleCellMcpJsonRpc(
 
     if (_dryRun === true) {
       const sim = await engine.simulateIntents({ intents: [dispatchReq] });
-      return wrapToolResult(id, sim, !sim.ok);
+      return wrapToolResult(id, throughLens(sim), !sim.ok);
     }
 
     if (hooks?.dispatchIntent) {
-      const res = await hooks.dispatchIntent(dispatchReq);
-      return wrapToolResult(id, res, !res.ok);
+      const { projection: _projection, ...res } = await hooks.dispatchIntent(dispatchReq);
+      return wrapToolResult(id, throughLens(res as LensableDispatchResult), !res.ok);
     }
 
     try {
       const res = await engine.dispatchIntent(dispatchReq);
       return wrapToolResult(
         id,
-        {
+        throughLens({
           ok: true,
           ...(res.deduplicated ? { deduplicated: true } : {}),
           event: res.event,
           lastSeq: res.projection.lastSeq,
           headHash: (await engine.verifyChain({ fromCheckpoint: true })).headHash,
-        },
+        }),
         false,
       );
     } catch (err) {
       if (err instanceof CausalConflictError) {
         return wrapToolResult(
           id,
-          {
+          throughLens({
             ok: false,
             conflict: true,
             error: err.message,
@@ -611,7 +628,7 @@ export async function handleCellMcpJsonRpc(
             currentSeq: err.currentSeq,
             currentHeadHash: err.currentHeadHash,
             missedEvents: err.missedEvents,
-          },
+          }),
           true,
         );
       }

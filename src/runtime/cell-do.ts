@@ -67,6 +67,7 @@ import { normalizeHandle, type Principal } from "../kernel/identity";
 import { findLiveDraftEntity, type CellProjection, type CompiledCellSchema, type InstalledAppPin } from "../kernel/ir";
 import {
   checkEnvelopeAgainstLens,
+  filterDispatchResultThroughLens,
   filterEnvelopesThroughLens,
   filterEventsThroughLens,
   hasDataRestrictionOnLens,
@@ -2134,27 +2135,14 @@ export class SovereignCellDO extends DurableObject<Env> {
     }));
     const sim = await engine.simulateIntents({ intents: requests });
     const status = sim.ok ? 200 : sim.conflict ? 409 : 400;
-    if (parsed.lens && hasDataRestrictionOnLens(parsed.lens) && sim.projection) {
-      const lensed = projectCellThroughLens({
-        schema: engine.schema,
-        projection: sim.projection,
-        lens: parsed.lens,
-        scopes: parsed.scopes,
-        allowedIntents: parsed.allowedIntents,
-      });
-      const visibleEntities = new Set(Object.keys(lensed.schema.entities));
-      const filteredDiffs = (sim.entityDiffs ?? []).filter((d) => visibleEntities.has(d.entityId));
-      return {
-        ok: sim.ok,
-        status,
-        body: JSON.stringify({
-          ...sim,
-          projection: lensed.projection,
-          entityDiffs: filteredDiffs,
-        }),
-      };
-    }
-    return { ok: sim.ok, status, body: JSON.stringify(sim) };
+    const visible = filterDispatchResultThroughLens(sim, {
+      schema: engine.schema,
+      projection: engine.computeProjection(),
+      lens: parsed.lens,
+      scopes: parsed.scopes,
+      allowedIntents: parsed.allowedIntents,
+    });
+    return { ok: sim.ok, status, body: JSON.stringify(visible) };
   }
 
   async handleMcpPost(

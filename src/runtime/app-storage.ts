@@ -19,6 +19,11 @@ export const APP_STORAGE_LIMITS = {
   MAX_META_BYTES: 16 * 1024,
 } as const;
 
+export const APP_STORAGE_OUTSIDE_LENS = {
+  ok: false,
+  error: "This app's files are outside the active Scope Lens.",
+} as const;
+
 export interface AppStreamRecord {
   appId: string;
   namespace: string;

@@ -71,8 +71,10 @@ import {
 import { findLiveDraftEntity } from "../kernel/ir";
 import {
   checkEnvelopeAgainstLens,
+  filterDispatchResultThroughLens,
   filterEventsThroughLens,
   hasDataRestrictionOnLens,
+  lensCoversAppStorage,
   projectCellThroughLens,
   type ScopeLensSpec,
 } from "../kernel/lens";
@@ -89,6 +91,7 @@ import {
 } from "./access-policy";
 import {
   APP_STORAGE_LIMITS,
+  APP_STORAGE_OUTSIDE_LENS,
   parseHttpByteRange,
   sanitizeMetaObject,
   sanitizeSafeBlobMime,
@@ -1034,12 +1037,14 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       if (!blobKey && request.method === "DELETE") {
         const auth = await authorizeCell(cell, "admin", request.headers, url);
         if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+        if (!lensCoversAppStorage(auth.lens, appId)) return jsonResponse(APP_STORAGE_OUTSIDE_LENS, 403);
         const res = cell.store.clearAppBlobs?.(appId) ?? { blobsDeleted: 0 };
         return jsonResponse({ ok: true, cellId: cell.id, ...res });
       }
       if (blobKey && request.method === "POST") {
         const auth = await authorizeCell(cell, "write", request.headers, url);
         if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+        if (!lensCoversAppStorage(auth.lens, appId)) return jsonResponse(APP_STORAGE_OUTSIDE_LENS, 403);
         if (!cell.store.saveAppBlob) {
           return jsonResponse({ ok: false, error: "Blob storage not supported on this store." }, 501);
         }
@@ -1072,6 +1077,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       if (blobKey && request.method === "GET") {
         const auth = await authorizeCell(cell, "read", request.headers, url);
         if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+        if (!lensCoversAppStorage(auth.lens, appId)) return jsonResponse(APP_STORAGE_OUTSIDE_LENS, 403);
         const blob = cell.store.getAppBlob?.(appId, blobKey) ?? null;
         if (!blob) return jsonResponse({ ok: false, error: "Blob not found." }, 404);
         const total = blob.bytes.byteLength;
@@ -1106,6 +1112,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       if (blobKey && request.method === "DELETE") {
         const auth = await authorizeCell(cell, "admin", request.headers, url);
         if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+        if (!lensCoversAppStorage(auth.lens, appId)) return jsonResponse(APP_STORAGE_OUTSIDE_LENS, 403);
         const deleted = cell.store.deleteAppBlob?.(appId, blobKey) ?? false;
         if (!deleted) return jsonResponse({ ok: false, error: "Blob not found." }, 404);
         return jsonResponse({ ok: true, cellId: cell.id, blobKey, deleted: true });
@@ -1132,6 +1139,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       if (!streamKey && request.method === "GET") {
         const auth = await authorizeCell(cell, "read", request.headers, url);
         if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+        if (!lensCoversAppStorage(auth.lens, appId)) return jsonResponse(APP_STORAGE_OUTSIDE_LENS, 403);
         const limit = Number(url.searchParams.get("limit") ?? "80");
         const streams = cell.store.listAppStreams?.(appId, namespace, Number.isFinite(limit) ? limit : 80) ?? [];
         return jsonResponse({ ok: true, cellId: cell.id, appId, namespace, streams });
@@ -1139,12 +1147,14 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       if (!streamKey && request.method === "DELETE") {
         const auth = await authorizeCell(cell, "admin", request.headers, url);
         if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+        if (!lensCoversAppStorage(auth.lens, appId)) return jsonResponse(APP_STORAGE_OUTSIDE_LENS, 403);
         const res = cell.store.clearAppNamespace?.(appId, namespace) ?? { streamsDeleted: 0 };
         return jsonResponse({ ok: true, cellId: cell.id, ...res });
       }
       if (streamKey === "_items" && request.method === "GET") {
         const auth = await authorizeCell(cell, "read", request.headers, url);
         if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+        if (!lensCoversAppStorage(auth.lens, appId)) return jsonResponse(APP_STORAGE_OUTSIDE_LENS, 403);
         const kind = url.searchParams.get("kind") || undefined;
         const limit = Number(url.searchParams.get("limit") ?? "2000");
         const items =
@@ -1157,6 +1167,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       if (streamKey && request.method === "POST") {
         const auth = await authorizeCell(cell, "write", request.headers, url);
         if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+        if (!lensCoversAppStorage(auth.lens, appId)) return jsonResponse(APP_STORAGE_OUTSIDE_LENS, 403);
         if (!cell.store.appendAppStream) {
           return jsonResponse({ ok: false, error: "Stream storage not supported on this store." }, 501);
         }
@@ -1189,6 +1200,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       if (streamKey && request.method === "GET") {
         const auth = await authorizeCell(cell, "read", request.headers, url);
         if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+        if (!lensCoversAppStorage(auth.lens, appId)) return jsonResponse(APP_STORAGE_OUTSIDE_LENS, 403);
         const kind = url.searchParams.get("kind") || undefined;
         const found = cell.store.getAppStream?.(appId, namespace, streamKey, kind) ?? null;
         if (!found) return jsonResponse({ ok: false, error: "Stream not found." }, 404);
@@ -1197,6 +1209,7 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
       if (streamKey && request.method === "DELETE") {
         const auth = await authorizeCell(cell, "admin", request.headers, url);
         if (!auth.ok) return jsonResponse({ ok: false, error: auth.error }, auth.status ?? 401);
+        if (!lensCoversAppStorage(auth.lens, appId)) return jsonResponse(APP_STORAGE_OUTSIDE_LENS, 403);
         const deleted = cell.store.deleteAppStream?.(appId, namespace, streamKey) ?? false;
         if (!deleted) return jsonResponse({ ok: false, error: "Stream not found." }, 404);
         return jsonResponse({ ok: true, cellId: cell.id, streamKey, deleted: true });
@@ -2177,25 +2190,16 @@ export function createStandaloneHost(opts: StandaloneHostOptions) {
           ],
         });
         const status = result.ok ? 200 : result.conflict ? 409 : 400;
-        if (auth.lens && hasDataRestrictionOnLens(auth.lens) && result.projection) {
-          const lensed = projectCellThroughLens({
+        return jsonResponse(
+          filterDispatchResultThroughLens(result, {
             schema: engine.schema,
-            projection: result.projection,
+            projection: engine.computeProjection(),
             lens: auth.lens,
             scopes: auth.scopes,
             allowedIntents: auth.allowedIntents,
-          });
-          const visibleEntities = new Set(Object.keys(lensed.schema.entities));
-          return jsonResponse(
-            {
-              ...result,
-              projection: lensed.projection,
-              entityDiffs: (result.entityDiffs ?? []).filter((d) => visibleEntities.has(d.entityId)),
-            },
-            status,
-          );
-        }
-        return jsonResponse(result, status);
+          }),
+          status,
+        );
       }
 
       if (action === "intents" && request.method === "POST") {
