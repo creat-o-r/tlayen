@@ -2,8 +2,11 @@ import {synthesize,inspectExperience,renderers} from "./experience";
 import type {ExperienceViewSpec,MountedCellSnapshot} from "../../src/kernel/mount-graph";
 const $=(id:string)=>document.getElementById(id)!;
 let generation=0;
+let active=false;
+let lastCheck=0;
 async function explore(){
  const ticket=++generation;
+ active=true;
  $("journey").replaceChildren();$("notice").textContent="Connecting to requested workspace…";
  try{
  const origin=new URL(($("origin") as HTMLInputElement).value);
@@ -21,9 +24,13 @@ async function explore(){
  const model=synthesize(spec,snapshots,($("goal") as HTMLInputElement).value);
  const evidence=await inspectExperience(spec,snapshots,model);
  if(ticket!==generation)return;
+ lastCheck=Date.now();
  renderers[model.layout]($("journey"),evidence);
  $("notice").textContent=evidence.evidence.length? "Source snapshots checked locally · "+snapshots.map(s=>s.cellId+" revision "+s.projection?.lastSeq).join(" · ")+" · read-only, not independently authenticated":"No matching accessible records";
- }catch(e){if(ticket===generation)$("notice").textContent="Workspace unavailable: "+String(e)+" · No substitute data displayed."}
+ }catch(e){if(ticket===generation){$("journey").replaceChildren();$("notice").textContent="Workspace unavailable: "+String(e)+" · No substitute data displayed."}}finally{if(ticket===generation)active=false}
 }
 $("explore").onclick=()=>void explore();
 void explore();
+
+setInterval(()=>{if(!active&&document.visibilityState==="visible"&&Date.now()-lastCheck>=30000)void explore()},30000);
+document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible"&&!active&&Date.now()-lastCheck>=30000)void explore()});
