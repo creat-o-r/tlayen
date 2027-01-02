@@ -43,6 +43,12 @@ jobs:
             await page.locator('#goal').fill('compare all');
             await page.click('#explore');
             await page.waitForSelector('#journey table tr');
+            await page.locator('summary').click();
+            await page.click('#checkHistory');
+            await page.waitForFunction(()=>/History replay reproduced scene|History verification unavailable or rejected/.test(document.querySelector('#historyStatus').textContent),{},{timeout:60000});
+            const history=await page.locator('#historyStatus').textContent();
+            console.log('Live history result:',history.startsWith('History replay reproduced scene')?'reproduced':'not established');
+            if(!history.startsWith('History replay reproduced scene'))throw Error('Live history verification not established');
           } finally {await browser.close()}
           JS
       - uses: actions/configure-pages@v5
