@@ -29,3 +29,16 @@ it("reproduces a semantic scene and rejects altered claims and revisions",async(
  await session.execute(action.proposal,{alias:"#test-extra",title:"Another leg",island:"North Island",datesText:"Feb 23–24",startDate:"2027-02-23",endDate:"2027-02-24"});
  await expect(verifyScene(session.spec,session.snapshots(),scene)).rejects.toThrow("differs");
 });
+
+import {replayEvidence} from "../lab/experience-native/replay-evidence";
+it("reconstructs a scene from fact history and rejects falsified evidence",async()=>{
+ const session=await createLabSession(true);
+ const snapshots=session.snapshots(),scene=await composeScene(session.spec,snapshots,"Northland");
+ const bundles=await session.exportProofHistories();
+ expect((await replayEvidence(session.spec,snapshots,scene,bundles)).status).toBe("history-replayed-scene-reproduced");
+ const fake=structuredClone(snapshots);
+ const row=Object.values(fake[0].projection!.entities["tour.leg"])[0];row.data.title="False";
+ await expect(replayEvidence(session.spec,fake,scene,bundles)).rejects.toThrow("differs");
+ const tampered=structuredClone(bundles);tampered[0].events[0].hash="fake";
+ await expect(replayEvidence(session.spec,snapshots,scene,tampered)).rejects.toThrow();
+});
