@@ -14,3 +14,18 @@ it("executes a generated native proposal and invalidates it",async()=>{
  expect(session.actions("all")).toHaveLength(0);
  await expect(session.execute(next.proposal,payload)).rejects.toThrow();
 });
+
+import {composeScene,verifyScene} from "../lab/experience-native/semantic";
+it("reproduces a semantic scene and rejects altered claims and revisions",async()=>{
+ const session=await createLabSession(true);
+ const snapshots=session.snapshots();
+ const scene=await composeScene(session.spec,snapshots,"Northland");
+ expect(scene.rows.some(r=>r.title==="Northland")).toBe(true);
+ expect(scene.rows.some(r=>r.title==="Waikato")).toBe(false);
+ await expect(verifyScene(session.spec,snapshots,scene)).resolves.toEqual(scene);
+ const changed=structuredClone(scene);changed.rows[0].title="Fabricated";
+ await expect(verifyScene(session.spec,snapshots,changed)).rejects.toThrow("differs");
+ const action=session.actions("all")[0];
+ await session.execute(action.proposal,{alias:"#test-extra",title:"Another leg",island:"North Island",datesText:"Feb 23–24",startDate:"2027-02-23",endDate:"2027-02-24"});
+ await expect(verifyScene(session.spec,session.snapshots(),scene)).rejects.toThrow("differs");
+});
