@@ -1,4 +1,5 @@
-import {composeScene,verifyScene,presentScene} from "./semantic";
+import {composeScene,verifyScene} from "./semantic";
+import {presentScene} from "./semantic-render";
 import type {ExperienceViewSpec,MountedCellSnapshot} from "../../src/kernel/mount-graph";
 const $=(id:string)=>document.getElementById(id)!;
 let generation=0;
