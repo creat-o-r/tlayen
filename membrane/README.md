@@ -17,6 +17,8 @@ Open `http://127.0.0.1:8820/?as=coordinator`. Other invitations: `volunteer`, `h
 
 The three pantries are disposable fixtures. Their credentials open nothing else.
 
+The GitHub Pages copy has no pantry server. It reads the live demo cell at `https://tlayen-sovereign-cell.tlayenplatform.workers.dev` and refuses every write. If that cell cannot be reached, the page says so and falls back to a saved snapshot.
+
 ## Check
 
 ```bash

@@ -1,0 +1,45 @@
+{
+  "live": true,
+  "note": "Reading the live demo cell as it is now. This page will not write to it. A saved snapshot is used only if that cell cannot be reached.",
+  "people": {
+    "coordinator": {
+      "alias": "@visitor",
+      "being": "living",
+      "sources": [
+        {
+          "id": "demo",
+          "name": "Live demo cell",
+          "url": "https://tlayen-sovereign-cell.tlayenplatform.workers.dev",
+          "cell": "demo",
+          "readOnly": true
+        }
+      ]
+    },
+    "volunteer": {
+      "alias": "@visitor",
+      "being": "living",
+      "sources": [
+        {
+          "id": "demo",
+          "name": "Live demo cell",
+          "url": "https://tlayen-sovereign-cell.tlayenplatform.workers.dev",
+          "cell": "demo",
+          "readOnly": true
+        }
+      ]
+    },
+    "helper": {
+      "alias": "@visitor-helper",
+      "being": "ai",
+      "sources": [
+        {
+          "id": "demo",
+          "name": "Live demo cell",
+          "url": "https://tlayen-sovereign-cell.tlayenplatform.workers.dev",
+          "cell": "demo",
+          "readOnly": true
+        }
+      ]
+    }
+  }
+}

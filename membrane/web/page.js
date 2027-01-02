@@ -74,11 +74,13 @@ const invitation = await (async () => {
     const live = await fetch(new URL("invitation", here));
     if (live.ok) return live.json();
   } catch { /* a published copy has no live server */ }
+  const liveWorld = await fetch(new URL("live-world.json", here));
+  if (liveWorld.ok) return liveWorld.json();
   const published = await fetch(new URL("static-world.json", here));
-  if (!published.ok) throw new Error("No invitation and no published snapshot.");
+  if (!published.ok) throw new Error("No invitation, no live reading, and no published snapshot.");
   return published.json();
 })();
-const membrane = new Membrane(await whoFromInvitation(invitation, role));
+let membrane = new Membrane(await whoFromInvitation(invitation, role));
 let current = null;
 let knobs = {};
 
@@ -298,6 +300,16 @@ $("file").addEventListener("change", async () => {
 for (const button of document.querySelectorAll("[data-open]")) button.addEventListener("click", () => load(button.dataset.open));
 
 await membrane.refresh();
+if (invitation.live && membrane.places.every((p) => p.state !== "current")) {
+  const saved = await fetch(new URL("static-world.json", here));
+  if (saved.ok) {
+    const snapshot = await saved.json();
+    invitation.note = "The live cell could not be reached. This is a saved snapshot, not the current state.";
+    invitation.published = true;
+    membrane = new Membrane(await whoFromInvitation(snapshot, role in snapshot.people ? role : "coordinator"));
+    await membrane.refresh();
+  }
+}
 showWho();
 if (invitation.note) {
   $("published").hidden = false;

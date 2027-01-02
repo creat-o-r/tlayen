@@ -139,6 +139,7 @@ export class NativeSource {
     this.key = as.key ?? null;
     this.fetch = as.fetch ?? ((...a) => fetch(...a));
     this.frozen = at.snapshot ?? null;
+    this.readOnly = at.readOnly === true;
   }
 
   async call(path, body, headers = {}) {
@@ -267,6 +268,7 @@ export class NativeSource {
   /** Ask the authority what would happen, by its own rules, without anything happening. */
   async rehearse(action, values) {
     if (this.frozen) return { ok: false, why: "This is a published snapshot. Nothing can be written from it." };
+    if (this.readOnly) return { ok: false, why: "This reading is of a live cell this page is not allowed to change." };
     const { json } = await this.call("dry-run", { intentId: action, payload: values, actor: { id: this.key?.did, alias: this.alias } });
     if (!json.ok) return { ok: false, why: json.error ?? "The source refused.", issues: json.issues ?? {} };
     return { ok: true, projection: json.projection };
@@ -278,6 +280,7 @@ export class NativeSource {
    */
   async act(deed) {
     if (this.frozen) return { ok: false, refused: true, why: "This is a published snapshot. Nothing can be written from it." };
+    if (this.readOnly) return { ok: false, refused: true, why: "This reading is of a live cell this page is not allowed to change." };
     const effectiveDate = deed.values.effectiveDate ?? new Date().toISOString().slice(0, 10);
     const signed = this.key
       ? {

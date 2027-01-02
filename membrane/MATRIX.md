@@ -22,5 +22,27 @@ Commands assume the pantries and the membrane are running as in `README.md`. A r
 | P16 | pass | Open `foreign.json` | Incompatibility stated | Refused, and said it would not guess |
 | P17 | untested | Build a new experience from inside one | No extra authority | Not built |
 | P18 | untested | Copy the files elsewhere and open them | Works without this server | Not run |
+| P19 | untested | Two sources offering the same capability | Coherent interaction, source and authority kept | Not run |
+| P20 | untested | Change the objective of an open experience | The experience reshapes usefully | Not run |
+| P21 | untested | Switch from one experience to another | Context and authority carry over | Not run |
+| P22 | untested | Combine two experiences that were not written to combine | A useful result neither one states alone | Not run |
+| P23 | partial | Open the Pages copy, which reads `demo` on the live host | Actual native state, not a fixture | Shelves showed `@temp-sensor` at 12, Low Stock, from the live demo cell. A write was refused and the cell stayed at 172 events. Mutations were shown earlier on isolated pantries, not in that same live reading |
+| P24 | untested | A paradigm other than a generated form or screen | A useful interaction | The river is a time reading, not yet judged against this row |
+| P25 | untested | Fork or challenge an experience | Provenance stays identifiable | Not run |
+| P26 | untested | Several sources become one participant interaction | The participant can act without losing which source | Not run |
+| P27 | untested | Two participants shape one experience | No mandatory controller | Not run |
+| P28 | untested | Transform an experience | Semantics, evidence and authority survive | Not run |
+| V01 | untested | A derived claim that does not follow from authentic inputs | Detected | Not run |
+| V02 | untested | Presentation that diverges from the model | Detected | Not run |
+| V03 | untested | A valid field read with the wrong meaning | Detected | Not run |
+| V04 | untested | State changes during generation or execution | Detected | Not run |
+| V05 | untested | Two different experiences checked against each other | Same state, same answer where they claim the same thing | Not run |
+| V06 | untested | A transformed experience checked independently | The check does not trust the experience | Not run |
+| V07 | untested | Add a verifier without editing the experience | The new verifier runs | `verify.py` and `talk.py` exist; this row was not re-run as an addition |
+| V08 | untested | Challenge a verdict with other evidence | The challenge is recorded | Not run |
+| V09 | untested | Remove the original verifier and reproduce | Evidence can be checked again | Not run |
+| V10 | untested | Objective fulfilled versus technically correct | The two are reported separately | Not run |
+| V11 | untested | Composition that adds authority | Detected | Not run |
+| V12 | untested | Verification while the participant keeps working | Interaction continues | Not run |
 
 Native probes: unmodified baseline, 12 of 14 open. With the lens fixes, 3 of 14 remain open: idempotency key reuse, dropped unknown fields, and a self-reported hop count. The membrane checks the event it gets back, and does not treat hop count as evidence.
