@@ -38,7 +38,11 @@ jobs:
             await page.waitForFunction(()=>/Source snapshots checked locally|No matching accessible records|Workspace unavailable/.test(document.querySelector('#notice').textContent));
             const status=await page.locator('#notice').textContent();
             console.log('Live connection result:',status);
-            if(status.includes('Workspace unavailable') && await page.locator('#journey').innerText())throw Error('Unexpected fallback data');
+            if(!status.includes('Source snapshots checked locally'))throw Error('Actual native state required: '+status);
+            if(!(await page.locator('#journey').innerText()).trim())throw Error('No actual records rendered');
+            await page.locator('#goal').fill('compare all');
+            await page.click('#explore');
+            await page.waitForSelector('#journey table tr');
           } finally {await browser.close()}
           JS
       - uses: actions/configure-pages@v5
