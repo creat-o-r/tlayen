@@ -42,3 +42,14 @@ it("reconstructs a scene from fact history and rejects falsified evidence",async
  const tampered=structuredClone(bundles);tampered[0].events[0].hash="fake";
  await expect(replayEvidence(session.spec,snapshots,scene,tampered)).rejects.toThrow();
 });
+
+import {buildNetwork,verifyNetwork} from "../lab/experience-native/relational";
+it("reproduces native relationship model and rejects invented edges",async()=>{
+ const session=await createLabSession(true),snapshots=session.snapshots();
+ const lens={format:"native-relations/v1" as const,query:"Northland",depth:1 as const,categories:[]};
+ const network=await buildNetwork(session.spec,snapshots,lens);
+ expect(network.nodes.some(n=>n.title==="Northland")).toBe(true);
+ await expect(verifyNetwork(session.spec,snapshots,JSON.parse(JSON.stringify(network)))).resolves.toEqual(network);
+ const fabricated=structuredClone(network);fabricated.nodes[0].title="Invented";
+ await expect(verifyNetwork(session.spec,snapshots,fabricated)).rejects.toThrow("differ");
+});
