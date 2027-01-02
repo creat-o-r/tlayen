@@ -15,7 +15,7 @@ export async function createLabSession(seed=false){
  const spec:ExperienceViewSpec={id:"lab",title:"Disposable lab",mounts:cells.map(({cellId})=>({alias:cellId,cellId,required:true})),writeRoutes:cells.map(({cellId})=>({id:"create-"+cellId,actionLabel:"Create leg",targetMount:cellId,intentId:"tour.createLeg"}))};
  let writable=true,busy=false;
  const snapshots=():MountedCellSnapshot[]=>cells.map(({cellId,engine})=>({alias:cellId,cellId,status:"live",schema:engine.schema,projection:engine.computeProjection(),scopes:writable?["write"]:["read"]}));
- return {spec, snapshots, generate:(objective:string)=>propose(spec,snapshots(),objective),inspect:(model:ReturnType<typeof propose>)=>evaluate(spec,snapshots(),model),actions:(objective:string)=>discover(spec,snapshots(),objective),revoke:()=>{writable=false},
+ return {spec, snapshots, exportProofHistories:()=>Promise.all(cells.map(c=>c.engine.exportBundle())), generate:(objective:string)=>propose(spec,snapshots(),objective),inspect:(model:ReturnType<typeof propose>)=>evaluate(spec,snapshots(),model),actions:(objective:string)=>discover(spec,snapshots(),objective),revoke:()=>{writable=false},
  async execute(proposal:Interaction,payload:Record<string,unknown>){
  if(busy)throw Error("session busy");
  busy=true;
