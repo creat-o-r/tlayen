@@ -1,4 +1,4 @@
-import {synthesize,inspectExperience,renderers} from "./experience";
+import {composeScene,verifyScene,presentScene} from "./semantic";
 import type {ExperienceViewSpec,MountedCellSnapshot} from "../../src/kernel/mount-graph";
 const $=(id:string)=>document.getElementById(id)!;
 let generation=0;
@@ -21,12 +21,12 @@ async function explore(){
  return {alias:cellId,cellId,status:"live",schema:data.schema,projection:data.projection,scopes:["read"]};
  }));
  const spec:ExperienceViewSpec={id:"live-exploration",title:"Workspace exploration",mounts:cells.map(cellId=>({alias:cellId,cellId,required:true}))};
- const model=synthesize(spec,snapshots,($("goal") as HTMLInputElement).value);
- const evidence=await inspectExperience(spec,snapshots,model);
+ const scene=await composeScene(spec,snapshots,($("goal") as HTMLInputElement).value);
+ await verifyScene(spec,snapshots,scene);
  if(ticket!==generation)return;
  lastCheck=Date.now();
- renderers[model.layout]($("journey"),evidence);
- $("notice").textContent=evidence.evidence.length? "Source snapshots checked locally · "+snapshots.map(s=>s.cellId+" revision "+s.projection?.lastSeq).join(" · ")+" · read-only, not independently authenticated":"No matching accessible records";
+ const claims=presentScene($("journey"),scene);
+ $("notice").textContent=scene.rows.length? "Source snapshots checked locally · "+snapshots.map(s=>s.cellId+" revision "+s.projection?.lastSeq).join(" · ")+" · "+claims+" rendered text checks · read-only, not independently authenticated":"No matching accessible records";
  }catch(e){if(ticket===generation){$("journey").replaceChildren();$("notice").textContent="Workspace unavailable: "+String(e)+" · No substitute data displayed."}}finally{if(ticket===generation)active=false}
 }
 $("explore").onclick=()=>void explore();
