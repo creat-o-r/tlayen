@@ -1,14 +1,16 @@
 import {composeScene,verifyScene} from "./semantic";
+import {replayEvidence} from "./replay-evidence";
 import {presentScene} from "./semantic-render";
 import type {ExperienceViewSpec,MountedCellSnapshot} from "../../src/kernel/mount-graph";
 const $=(id:string)=>document.getElementById(id)!;
 let generation=0;
 let active=false;
 let lastCheck=0;
+let verifyHistory=false;
 async function explore(){
  const ticket=++generation;
  active=true;
- $("journey").replaceChildren();$("notice").textContent="Connecting to requested workspace…";
+ $("journey").replaceChildren();$("historyStatus").textContent="";$("notice").textContent="Connecting to requested workspace…";
  try{
  const origin=new URL(($("origin") as HTMLInputElement).value);
  if(origin.protocol!=="https:")throw Error("HTTPS required");
@@ -26,11 +28,16 @@ async function explore(){
  await verifyScene(spec,snapshots,scene);
  if(ticket!==generation)return;
  lastCheck=Date.now();
+ let replayStatus="History not checked";
+ if(verifyHistory){try{const bundles=await Promise.all(cells.map(async cellId=>{const res=await fetch(new URL("/api/cells/"+encodeURIComponent(cellId)+"/export",origin),{cache:"no-store",credentials:"omit"});if(!res.ok)throw Error("Export HTTP "+res.status);return res.json()}));const result=await replayEvidence(spec,snapshots,scene,bundles);replayStatus="History replay reproduced scene · "+result.heads.map(h=>h.cell+" "+h.head.slice(0,12)).join(" · ")}catch(e){replayStatus="History verification unavailable or rejected: "+String(e)}}
+ if(ticket!==generation)return;
+ $("historyStatus").textContent=replayStatus;
  const claims=presentScene($("journey"),scene);
  $("notice").textContent=scene.rows.length? "Source snapshots checked locally · "+snapshots.map(s=>s.cellId+" revision "+s.projection?.lastSeq).join(" · ")+" · "+claims+" rendered text checks · read-only, not independently authenticated":"No matching accessible records";
  }catch(e){if(ticket===generation){$("journey").replaceChildren();$("notice").textContent="Workspace unavailable: "+String(e)+" · No substitute data displayed."}}finally{if(ticket===generation)active=false}
 }
 $("explore").onclick=()=>void explore();
+$("checkHistory").onclick=()=>{verifyHistory=true;void explore()};
 void explore();
 
 setInterval(()=>{if(!active&&document.visibilityState==="visible"&&Date.now()-lastCheck>=30000)void explore()},30000);
